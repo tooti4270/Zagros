@@ -1,14 +1,18 @@
 """Five-second scheduler tick for independent source-IP enforcement.
 
 The service reads the configured review interval and skips intermediate ticks
-when an operator chooses a value above five seconds. HWID enrollment is
-request-time and therefore needs no polling job.
+when an operator chooses a value above five seconds. The *default* review
+interval is 30 s (optimize/perf P1 — see DEFAULT_REVIEW_SECONDS in
+app.platform.ip_limits), so on a stock install the expensive observation
+pass runs every 30 s and the 5 s ticks in between are a single settings
+read; the 5 s floor remains available to operators who set it explicitly.
+HWID enrollment is request-time and therefore needs no polling job.
 """
 from __future__ import annotations
 
-import asyncio
 
 from app import logger, scheduler
+from app.utils import job_loop
 
 
 def review_ip_limits() -> None:
@@ -21,7 +25,7 @@ def review_ip_limits() -> None:
         return
     try:
         from app.platform.ip_limits import run_once
-        asyncio.run(run_once(runtime))
+        job_loop.run(run_once(runtime))
     except Exception as exc:  # noqa: BLE001
         logger.warning("IP-limit pass failed: %s", exc)
 

@@ -1,15 +1,26 @@
+import logging
+import time
 from collections import deque
 from datetime import datetime as dt
 from enum import Enum
 from typing import Type
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from config import WEBHOOK_ADDRESS
 from app.models.admin import Admin
 from app.models.user import UserResponse
 
-queue = deque()
+logger = logging.getLogger(__name__)
+
+# Bug hunt §4 H4: the queue was an unbounded deque — while the webhook
+# job was stuck on a dead receiver, notify() kept appending until the
+# process ran out of memory. Bound it; when full, the oldest pending
+# notification is dropped and counted (and logged) instead of the
+# process dying silently later.
+QUEUE_MAXLEN = 10_000
+queue = deque(maxlen=QUEUE_MAXLEN)
+dropped_notifications = 0
 
 
 class Notification(BaseModel):
@@ -28,8 +39,12 @@ class Notification(BaseModel):
         reached_usage_percent = "reached_usage_percent"
         reached_days_left = "reached_days_left"
 
-    enqueued_at: float = dt.utcnow().timestamp()
-    send_at: float = dt.utcnow().timestamp()
+    # §4 L1: default_factory=time.time — the old class-level
+    # dt.utcnow().timestamp() was evaluated ONCE at import and, being
+    # naive, interpreted in the host's LOCAL timezone, shifting every
+    # notification's send/retry times on non-UTC hosts.
+    enqueued_at: float = Field(default_factory=time.time)
+    send_at: float = Field(default_factory=time.time)
     tries: int = 0
 
 
@@ -107,5 +122,11 @@ class UserSubscriptionRevoked(UserNotification):
 
 
 def notify(message: Type[Notification]) -> None:
+    global dropped_notifications
     if WEBHOOK_ADDRESS:
+        if len(queue) >= QUEUE_MAXLEN:
+            dropped_notifications += 1
+            logger.warning(
+                "Notification queue full (%d); dropping oldest notification "
+                "(%d dropped so far)", QUEUE_MAXLEN, dropped_notifications)
         queue.append(message)

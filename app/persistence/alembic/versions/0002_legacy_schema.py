@@ -111,4 +111,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:  # noqa: D103 — data-safety: never drop legacy data
-    pass
+    raise RuntimeError(
+        "downgrade unsupported: this revision is intentionally "
+        "non-destructive (see above) — refusing to report a "
+        "successful downgrade that changes nothing (§4 L8)")
+

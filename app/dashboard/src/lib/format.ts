@@ -10,9 +10,9 @@ dayjs.extend(relativeTime);
 // UI locale has to be pushed into it — otherwise Persian pages render English
 // time phrases. applyUiState() calls this on boot and on every locale switch.
 let current: "en" | "fa" = "en";
-export function setFormatLocale(locale: "en" | "fa") {
-  current = locale;
-  dayjs.locale(locale);
+export function setFormatLocale(locale: string) {
+  current = locale === "fa" ? "fa" : "en";
+  dayjs.locale(locale === "fa" ? "fa" : "en");
 }
 
 const UNITS: Record<"en" | "fa", { d: string; h: string; m: string; s: string; now: string }> = {

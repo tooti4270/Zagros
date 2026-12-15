@@ -25,7 +25,7 @@ export function TrafficChart({ points }: { points: TrafficPoint[] }) {
           points.map((point) => point.upload_bytes),
           points.map((point) => point.total_bytes),
         ]}
-        colors={["var(--brand)", "var(--warn)", "var(--info)"]}
+        colors={["var(--chart-down)", "var(--chart-up)", "var(--chart-total)"]}
         labels={[t("statistics.download"), t("statistics.upload"), t("statistics.total")]} />
       <div className="flex justify-between gap-3 text-[11px] text-content-3 tabular-nums">
         <span>{formatDate(points[0].bucket_start, digits)}</span>

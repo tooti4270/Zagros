@@ -85,13 +85,17 @@ class TestBackupCaption:
             delivery_caption,
         )
 
-        assert delivery_caption(
-            BackupServiceSettings(), "2026-10-06T12:00:00Z", 4096) == (
-            "Zagros backup 2026-10-06T12:00:00Z (4 KB)")
+        # Persian caption: Tehran wall-clock, size, integrity line.
+        plain = delivery_caption(
+            BackupServiceSettings(), "2026-10-06T12:00:00Z", 4096)
+        assert "پشتیبان پنل" in plain and "2026-10-06 15:30 (تهران)" in plain
+        assert "4 KB" in plain and "سلامت فایل" in plain
         caption = delivery_caption(
             BackupServiceSettings(caption="P1", description="main db"),
-            "2026-10-06T12:00:00Z", 4096)
-        assert caption == "P1\nmain db\nZagros backup 2026-10-06T12:00:00Z (4 KB)"
+            "2026-10-06T12:00:00Z", 4096, sha256="a" * 64)
+        assert caption.startswith("P1\nmain db\n🗄 پشتیبان پنل")
+        assert "SHA-256: " + "a" * 16 in caption
+        assert len(caption) <= 1024
 
     def test_normalization_caps_and_validate(self, store):
         from app.platform.backup_service import BackupServiceSettings

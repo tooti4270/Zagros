@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="fa" dir="rtl" class="dark">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="./statics/zagros.svg" />
@@ -16,13 +16,13 @@
         try {
           var p = JSON.parse(localStorage.getItem("zagros.ui") || "{}");
           var theme = (p.state && p.state.theme) || "dark";
-          var locale = (p.state && p.state.locale) || "en";
+          var locale = (p.state && p.state.locale) || "fa";
           var root = document.documentElement;
           root.classList.toggle("dark", theme !== "light");
           root.classList.toggle("light", theme === "light");
           root.setAttribute("dir", locale === "fa" ? "rtl" : "ltr");
           root.setAttribute("lang", locale);
-        } catch (e) { /* ignore — default dark LTR */ }
+        } catch (e) { /* ignore — default dark RTL (fa) */ }
       })();
     </script>
   </head>

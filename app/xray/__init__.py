@@ -94,6 +94,12 @@ def hosts(storage: dict):
                     "noise_setting": host.noise_setting,
                     "random_user_agent": host.random_user_agent,
                     "use_sni_as_host": host.use_sni_as_host,
+                    "address_selection_mode": getattr(host, "address_selection_mode", None) or "random",
+                    "address_selection_ttl": getattr(host, "address_selection_ttl", None),
+                    "sni_selection_mode": getattr(host, "sni_selection_mode", None) or "random",
+                    "sni_selection_ttl": getattr(host, "sni_selection_ttl", None),
+                    "host_selection_mode": getattr(host, "host_selection_mode", None) or "random",
+                    "host_selection_ttl": getattr(host, "host_selection_ttl", None),
                 } for host in inbound_hosts if not host.is_disabled
             ]
 

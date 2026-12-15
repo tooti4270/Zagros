@@ -10,8 +10,12 @@ from app.utils.system import readable_size
 bot.add_custom_filter(ChatFilter())
 
 
-@bot.message_handler(commands=['usage'])
+@bot.message_handler(commands=['usage'], is_admin=True)
 def usage_command(message):
+    # §4 M1: this handler had NO filter — anyone who could message the
+    # bot could pull any user's status/quota/expiry by username. Panel
+    # users carry no telegram_id link, so there is no ownership check
+    # to fall back to: admins only (env list or Admin.telegram_id).
     username = extract_arguments(message.text)
     if not username:
         return bot.reply_to(message, 'Usage: `/usage <username>`', parse_mode='MarkdownV2')
@@ -27,7 +31,9 @@ def usage_command(message):
             'active': '✅',
             'expired': '🕰',
             'limited': '📵',
-            'disabled': '❌'}
+            'disabled': '❌',
+            'on_hold': '🔌',
+            'deleted': '🗑'}
 
         text = f'''\
 ┌─{statuses[user.status]} <b>Status:</b> <code>{user.status.title()}</code>

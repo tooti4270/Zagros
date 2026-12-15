@@ -89,8 +89,17 @@ async def default_core_access(runtime) -> dict[str, list[str]] | None:
     except Exception as exc:  # noqa: BLE001 - a bot's create must not 500 here
         logger.warning("default core_access skipped — catalog unavailable: %s", exc)
         return None
-    live = {g.core_id: [i.tag for i in g.inbounds] for g in groups
-            if g.core_id != LEGACY_CORE_ID and g.enabled and g.inbounds}
+    # Site-to-site inbounds (e.g. GRE) take no per-user accounts — they
+    # must never enter a default grant, or plain API user creation would
+    # try to provision an account the driver rightly refuses.
+    live = {}
+    for g in groups:
+        if g.core_id == LEGACY_CORE_ID or not g.enabled or not g.inbounds:
+            continue
+        accountless = provisioning.accountless_protocols(runtime, g.core_id)
+        tags = [i.tag for i in g.inbounds if i.protocol not in accountless]
+        if tags:
+            live[g.core_id] = tags
 
     if mode == "none":
         return None

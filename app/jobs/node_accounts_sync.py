@@ -15,9 +15,9 @@ converges on the forced cycle.
 """
 from __future__ import annotations
 
-import asyncio
 
 from app import logger, scheduler
+from app.utils import job_loop
 from app.nodes.service import fanout_accounts
 
 # Short enough that a user created in the dashboard can connect right away,
@@ -52,7 +52,7 @@ def node_accounts_sync() -> None:
         return
     _cycles += 1
     try:
-        asyncio.run(_tick(runtime, force=_cycles % _FORCE_EVERY_CYCLES == 0))
+        job_loop.run(_tick(runtime, force=_cycles % _FORCE_EVERY_CYCLES == 0))
     except Exception as exc:  # noqa: BLE001
         logger.warning("node accounts sync tick failed: %s", exc)
 

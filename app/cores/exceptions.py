@@ -34,6 +34,17 @@ class CoreStateError(CoreError):
     """Illegal lifecycle transition for the current state of a core."""
 
 
+class ListenerCollisionError(CoreError):
+    """A studio apply would make one core bind a socket another core owns.
+
+    Bug hunt §3 M5: listener claims existed for display only, so two
+    cores could be configured onto the same port and the failure only
+    surfaced as a dead listener at start time. The message names BOTH
+    owners (core + inbound label + socket) so the operator can resolve
+    it without guessing.
+    """
+
+
 class CapabilityNotSupportedError(CoreError):
     """The driver does not implement a requested capability."""
 

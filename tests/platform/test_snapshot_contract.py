@@ -34,7 +34,9 @@ pytestmark = pytest.mark.skipif(not _HAS, reason="full panel requirements not in
 # (app/dashboard/src/lib/types.ts::Snapshot + Overview.tsx usage).
 SNAPSHOT_TOP_KEYS = {
     "generated_at", "users_total", "users_online", "users_active",
-    "usage_total_bytes", "usage_by_core", "cores", "nodes",
+    "users_on_hold", "users_limited", "users_expired", "users_disabled",
+    "usage_total_bytes", "usage_upload_bytes", "usage_download_bytes",
+    "usage_by_core", "cores", "nodes",
     "devices_active", "sessions_active",
     "routing_status", "outbound_status", "alerts",
 }

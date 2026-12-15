@@ -12,7 +12,14 @@ if CUSTOM_TEMPLATES_DIRECTORY:
     # User's templates have priority over default templates
     template_directories.insert(0, CUSTOM_TEMPLATES_DIRECTORY)
 
-env = jinja2.Environment(loader=jinja2.FileSystemLoader(template_directories))
+# §4 M6: autoescape ON for HTML/XML templates (it defaulted to off,
+# so every {{ }} interpolation into the subscription/home pages was
+# raw). JSON/YAML config templates keep raw rendering via
+# select_autoescape's extension list.
+env = jinja2.Environment(
+    loader=jinja2.FileSystemLoader(template_directories),
+    autoescape=jinja2.select_autoescape(enabled_extensions=("html", "xml")),
+)
 env.filters.update(CUSTOM_FILTERS)
 env.globals['now'] = datetime.utcnow
 

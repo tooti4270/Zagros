@@ -20,6 +20,7 @@ from app.nodes.client import (
     fetch_pinned_certificate,
 )
 from app.nodes.service import (
+    bootstrap_script,
     core_lifecycle,
     core_logs,
     core_settings,
@@ -40,6 +41,7 @@ from app.nodes.service import (
 __all__ = [
     "NodeClientError", "ZagrosNodeClient", "fetch_node_info",
     "fetch_pinned_certificate", "create_node", "installer_command",
+    "bootstrap_script",
     "list_nodes", "get_node", "discover", "pair", "heartbeat", "node_cores",
     "core_lifecycle", "core_logs", "core_settings", "update_core_settings",
     "sync_node", "update_node", "delete_node",

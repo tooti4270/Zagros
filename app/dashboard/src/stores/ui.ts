@@ -3,7 +3,7 @@ import { persist } from "zustand/middleware";
 import { setFormatLocale } from "../lib/format";
 
 export type Theme = "dark" | "light";
-export type Locale = "en" | "fa";
+export type Locale = "fa" | "en" | "ar" | "ru" | "tr";
 
 interface UiState {
   theme: Theme;
@@ -20,7 +20,7 @@ export const useUI = create<UiState>()(
   persist(
     (set) => ({
       theme: "dark",
-      locale: "en",
+      locale: "fa",
       sidebarCollapsed: false,
       advancedMode: false,
       setTheme: (theme) => set({ theme }),
@@ -31,7 +31,7 @@ export const useUI = create<UiState>()(
     {
       name: "zagros.ui",
       onRehydrateStorage: () => (state) => {
-        applyUiState(state?.theme ?? "dark", state?.locale ?? "en");
+        applyUiState(state?.theme ?? "dark", state?.locale ?? "fa");
       },
     },
   ),
@@ -42,6 +42,6 @@ export function applyUiState(theme: Theme, locale: Locale) {
   const root = document.documentElement;
   root.classList.toggle("dark", theme === "dark");
   root.classList.toggle("light", theme === "light");
-  root.setAttribute("dir", locale === "fa" ? "rtl" : "ltr");
+  root.setAttribute("dir", locale === "fa" || locale === "ar" ? "rtl" : "ltr");
   root.setAttribute("lang", locale);
 }

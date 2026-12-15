@@ -2,18 +2,43 @@
 
 A lightweight tick decides *whether* the configured schedule is due — the
 archive itself is built by :mod:`app.platform.backup_service`. Presets and
-operator-written cron expressions go through the same matcher, so "daily at 3"
-and ``0 3 * * *`` are the same thing to us.
+operator-written cron expressions go through the same matcher, read in the
+configured wall-clock zone (Asia/Tehran by default), so "daily at 3" means
+03:00 Tehran.  Delivery credentials are NOT part of due-ness: with no
+alert bot configured the archive is still built and kept locally.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from app import logger, scheduler
 from app.platform.backup_service import cron_matches
 
 _TICK_SECONDS = 60
 _GRACE_MINUTES = 5   # a late tick must still fire the due run
+
+
+def due_minute(settings, now: datetime) -> datetime | None:
+    """The schedule minute this tick answers, or None when not due.
+
+    ``now`` is UTC; matching happens in the settings zone.  A tick up to
+    ``_GRACE_MINUTES`` late still answers the same minute, and that
+    minute's epoch is what the double-fire guard records — so the grace
+    window can never produce a second archive.
+    """
+    if not settings.enabled:
+        return None
+    expression = settings.cron_expression()
+    local = now.astimezone(settings.tzinfo()).replace(second=0, microsecond=0)
+    for offset in range(_GRACE_MINUTES):
+        moment = local - timedelta(minutes=offset)
+        if cron_matches(expression, moment):
+            return moment
+    return None
+
+
+def _due(settings, now: datetime) -> bool:
+    return due_minute(settings, now) is not None
 
 
 def run_scheduled_backup() -> None:
@@ -32,42 +57,29 @@ def run_scheduled_backup() -> None:
         logger.error(f"backup service tick failed: {exc}")
 
 
-def _due(settings, now: datetime) -> bool:
-    """True when the schedule wants a run in this (or a very recent) minute."""
-    if not settings.enabled or not settings.bot_token or not settings.chat_id:
-        return False
-    expression = settings.cron_expression()
-    for offset in range(_GRACE_MINUTES):
-        moment = now.replace(second=0, microsecond=0) - \
-            __import__("datetime").timedelta(minutes=offset)
-        if cron_matches(expression, moment):
-            return True
-    return False
-
-
-def _already_ran(state, now: datetime) -> bool:
-    """Guard against double-firing within the same minute window."""
-    if not state.last_run_at:
-        return False
-    return (now.timestamp() - state.last_run_at) < _TICK_SECONDS * 2
-
-
-def _tick(runtime) -> None:
+def _tick(runtime, now: datetime | None = None) -> dict | None:
     from app.platform.backup_service import run_once
 
     store = getattr(runtime, "backup_service", None)
     if store is None:
-        return
+        return None
     settings, state = store.load()
     if not settings.enabled:
-        return
-    now = datetime.now(timezone.utc)
-    if not _due(settings, now) or _already_ran(state, now):
-        return
+        return None
+    now = now or datetime.now(timezone.utc)
+    minute = due_minute(settings, now)
+    if minute is None:
+        return None
+    scheduled_for = minute.timestamp()
+    if state.last_scheduled_for and \
+            abs(float(state.last_scheduled_for) - scheduled_for) < 1:
+        return None  # this schedule minute already ran (grace re-tick)
     logger.info("backup service: scheduled run starting")
-    result = run_once(runtime)
+    result = run_once(runtime, scheduled_for=scheduled_for)
     logger.info(f"backup service: run finished — {result.get('ok')} "
-                f"{result.get('archive', '')} delivered={result.get('delivered')}")
+                f"{result.get('archive', '')} delivered={result.get('delivered')} "
+                f"source={result.get('delivery_source', '')}")
+    return result
 
 
 scheduler.add_job(run_scheduled_backup, "interval", seconds=_TICK_SECONDS,

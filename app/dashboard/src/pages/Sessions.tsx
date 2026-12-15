@@ -1,12 +1,13 @@
 // Monitoring · Live Connections — current authenticated core/node sessions.
 // The API reads the existing IP-limit poll snapshot; opening this tab does not
 // trigger a second driver scan.
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, RefreshCcw } from "lucide-react";
 import { useState } from "react";
 import { DataTable } from "../components/DataTable";
 import { PaginationBar } from "../components/PaginationBar";
 import { Badge, Button, EmptyState, Skeleton } from "../components/ui";
+import { toast } from "../components/feedback";
 import { api } from "../lib/api";
 import { formatBytes, formatDate, formatDuration, useDigits } from "../lib/format";
 import { useT } from "../lib/i18n";
@@ -28,6 +29,16 @@ export default function LiveConnections({ embedded = false }: { embedded?: boole
     placeholderData: (previous) => previous,
   });
 
+  const qc = useQueryClient();
+  const act = useMutation({
+    mutationFn: (body: { path: string; user_id: number; ip: string; minutes?: number }) =>
+      api.post(body.path, { user_id: body.user_id, ip: body.ip, minutes: body.minutes ?? 60 }),
+    onSuccess: (_data, vars) => {
+      toast.ok(t(vars.path.endsWith("block") ? "batch2.blocked" : "batch2.disconnected"));
+      void qc.invalidateQueries({ queryKey: ["zagros", "monitoring"] });
+    },
+    onError: () => toast.error(t("common.error")),
+  });
   const columns = [
     { id: "user", header: t("user"), cell: (row: MonitoringConnection) => <span className="font-medium">{row.username ?? `#${row.user_id}`}</span> },
     { id: "core", header: t("core"), cell: (row: MonitoringConnection) => <Badge tone="brand">{row.core_id}</Badge> },
@@ -38,6 +49,21 @@ export default function LiveConnections({ embedded = false }: { embedded?: boole
     { id: "duration", header: t("duration"), cell: (row: MonitoringConnection) => <span className="text-[12px] tabular-nums text-content-2">{formatDuration(row.duration_seconds, digits)}</span> },
     { id: "traffic", header: t("traffic"), cell: (row: MonitoringConnection) => <span className="text-[12px] tabular-nums">{formatBytes(row.download_bytes, digits)} ↓ / {formatBytes(row.upload_bytes, digits)} ↑</span> },
     { id: "status", header: t("common.status"), cell: () => <Badge tone="ok" dot>{t("active")}</Badge> },
+    { id: "actions", header: "", cell: (row: MonitoringConnection) => row.ip ? (
+      <span className="flex gap-1">
+        <Button size="sm" variant="ghost" loading={act.isPending}
+          onClick={() => act.mutate({ path: "/zagros/monitoring/disconnect", user_id: row.user_id, ip: row.ip! })}>
+          {t("batch2.disconnect")}
+        </Button>
+        <Button size="sm" variant="danger" loading={act.isPending}
+          onClick={() => {
+            const minutes = Number(window.prompt(t("batch2.blockMinutes"), "60") ?? "0");
+            if (minutes > 0) act.mutate({ path: "/zagros/monitoring/block", user_id: row.user_id, ip: row.ip!, minutes });
+          }}>
+          {t("batch2.block")}
+        </Button>
+      </span>
+    ) : null },
   ];
 
   return (

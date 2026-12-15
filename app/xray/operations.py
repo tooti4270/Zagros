@@ -131,4 +131,5 @@ def update_user(dbuser: "DBUser"):
 __all__ = [
     "add_user",
     "remove_user",
+    "update_user",
 ]

@@ -87,4 +87,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     # Non-destructive for the same reason as 0015: dropping user/grant binding
     # would turn scoped tickets into ambiguous Application-wide credentials.
-    pass
+    raise RuntimeError(
+        "downgrade unsupported: this revision is intentionally "
+        "non-destructive (see above) — refusing to report a "
+        "successful downgrade that changes nothing (§4 L8)")
+

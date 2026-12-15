@@ -51,10 +51,13 @@ _LONG_QUERY_VALUE = re.compile(
     r"(=)(?!" + _UUID + r"(?=[&\s\"']|$))([A-Za-z0-9_-]{30,})(?=[&\s\"']|$)"
 )
 
+_API_KEY = re.compile(r"zgk_[A-Za-z0-9_-]{16,}")
+
 
 def redact_subscription_tokens(text: str) -> str:
     """Return [text] with subscription bearer tokens replaced."""
-    redacted = _JWT.sub(_REPLACEMENT, text)
+    redacted = _API_KEY.sub(_REPLACEMENT, text)
+    redacted = _JWT.sub(_REPLACEMENT, redacted)
     redacted = _SUB_FILE.sub(r"\1" + _REPLACEMENT, redacted)
     redacted = _SUB_CANON.sub(r"\1" + _REPLACEMENT, redacted)
     redacted = _LONG_SEGMENT.sub(r"\1" + _REPLACEMENT, redacted)

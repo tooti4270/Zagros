@@ -182,3 +182,8 @@ support-bot/
 .env.local
 *.local.env
 *.tsbuildinfo
+
+# Large prebuilt binaries (downloaded/pinned at runtime, not stored in git)
+app/cores/assets/singbox-vendor/sing-box-*
+app/cores/assets/xray-naive/xray-linux-*
+app/nodes/assets/*.tar.gz

@@ -9,9 +9,17 @@ from app.models.proxy import ProxyHost, ProxyInbound, ProxyTypes
 from app.models.system import SystemStats
 from app.models.user import UserStatus
 from app.utils import responses
-from app.utils.system import cpu_usage, memory_usage, realtime_bandwidth
+from app.utils.system import cpu_usage, disk_usage, memory_usage, realtime_bandwidth
 
 router = APIRouter(tags=["System"], prefix="/api", responses={401: responses._401})
+
+
+def journal_traffic_totals(db: Session, admin_id: int | None) -> tuple[int, int] | None:
+    """Thin alias — the implementation lives with the other journal
+    aggregates in ``app.platform.statistics`` (light to import/test)."""
+    from app.platform.statistics import journal_traffic_totals as _impl
+
+    return _impl(db, admin_id)
 
 
 @router.get("/system", response_model=SystemStats)
@@ -42,6 +50,15 @@ def get_system_stats(
     )
     online_users = crud.count_online_users(db)
     realtime_bandwidth_stats = realtime_bandwidth()
+    disk = disk_usage()
+
+    totals = journal_traffic_totals(
+        db, None if admin.is_sudo else (dbadmin.id if dbadmin else -1))
+    if totals is None:
+        # Legacy-only database: the old Xray-only row is all there is.
+        totals = (int(system.uplink or 0) if system else 0,
+                  int(system.downlink or 0) if system else 0)
+    incoming_total, outgoing_total = totals
 
     return SystemStats(
         version=__version__,
@@ -56,17 +73,43 @@ def get_system_stats(
         users_expired=users_expired,
         users_limited=users_limited,
         users_on_hold=users_on_hold,
-        incoming_bandwidth=system.uplink,
-        outgoing_bandwidth=system.downlink,
+        incoming_bandwidth=incoming_total,
+        outgoing_bandwidth=outgoing_total,
         incoming_bandwidth_speed=realtime_bandwidth_stats.incoming_bytes,
         outgoing_bandwidth_speed=realtime_bandwidth_stats.outgoing_bytes,
+        disk_total=disk.total,
+        disk_used=disk.used,
+        total_traffic=incoming_total + outgoing_total,
     )
 
 
 @router.get("/inbounds", response_model=Dict[ProxyTypes, List[ProxyInbound]])
 def get_inbounds(admin: Admin = Depends(Admin.get_current)):
-    """Retrieve inbound configurations grouped by protocol."""
-    return xray.config.inbounds_by_protocol
+    """Retrieve inbound configurations grouped by protocol.
+
+    Bug hunt §1 M4 (read half, Block C C-6): a non-sudo admin's inbound
+    allow-list applies here exactly as on the mirrored
+    ``GET /zagros/inbounds`` surface — a restricted reseller must not
+    enumerate inbound tags they may not grant. Protocols left with no
+    visible inbound are dropped, mirroring the platform surface's
+    empty-group rule.
+    """
+    inbounds = xray.config.inbounds_by_protocol
+    if admin.is_sudo:
+        return inbounds
+    from app import admin_permissions as _ap
+
+    allowed = _ap.allowed_inbounds(admin.permissions)
+    if allowed is None:
+        return inbounds
+    allowed_set = set(allowed)
+    return {
+        protocol: [inbound for inbound in rows
+                   if getattr(inbound, "tag", None) in allowed_set]
+        for protocol, rows in inbounds.items()
+        if any(getattr(inbound, "tag", None) in allowed_set
+               for inbound in rows)
+    }
 
 
 @router.get(

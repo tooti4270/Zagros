@@ -34,6 +34,26 @@ def memory_usage() -> MemoryStat:
 
 
 @dataclass
+class DiskStat():
+    total: int
+    used: int
+    free: int
+
+
+def disk_usage() -> DiskStat:
+    """Host disk gauge.  Inside the panel container ``/`` is the overlay
+    on the host root filesystem, so this is the real server disk; an
+    operator with data on another mount can point ZAGROS_DISK_PATH at it."""
+    import os
+
+    try:
+        disk = psutil.disk_usage(os.environ.get("ZAGROS_DISK_PATH") or "/")
+    except OSError:
+        return DiskStat(total=0, used=0, free=0)
+    return DiskStat(total=disk.total, used=disk.used, free=disk.free)
+
+
+@dataclass
 class RealtimeBandwidth:
     def __post_init__(self):
         io = psutil.net_io_counters()

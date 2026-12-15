@@ -14,6 +14,7 @@ import json
 import threading
 
 from app import logger, scheduler
+from app.utils import job_loop
 from app.nodes.service import bandwidth_limits_payload, sync_bandwidth_limits
 
 # A minute is well inside "the user noticed the limit is missing" and far
@@ -42,11 +43,16 @@ async def _tick(runtime) -> None:
         _cycles += 1
         unchanged = digest == _last_digest
         forced = _cycles % _FORCE_EVERY_CYCLES == 0
-        _last_digest = digest
         if unchanged and not forced:
             return
         reason = "forced" if forced else "changed"
     result = await sync_bandwidth_limits(runtime)
+    # §2 M7: only advance the digest once the push actually succeeded —
+    # advancing it before the sync marked failed pushes as delivered
+    # and they were never retried until the payload changed.
+    if not (result.get("errors")):
+        with _lock:
+            _last_digest = digest
     pushed = result.get("pushed") or []
     if pushed or result.get("errors"):
         logger.info("node bandwidth sync (%s): %d node(s) updated%s", reason,
@@ -66,7 +72,7 @@ def node_bandwidth_sync() -> None:
     if runtime is None:
         return
     try:
-        asyncio.run(_tick(runtime))
+        job_loop.run(_tick(runtime))
     except Exception as exc:  # noqa: BLE001
         logger.warning("node bandwidth sync tick failed: %s", exc)
 

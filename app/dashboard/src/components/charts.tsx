@@ -2,13 +2,15 @@
 // Values are plain numbers; colors come from design tokens.
 import { useId } from "react";
 
-export function AreaChart({ series, height = 120, colors = ["var(--brand)", "var(--info)"], labels }: {
+export function AreaChart({ series, height = 120, colors = ["var(--brand)", "var(--info)"], labels, maxValue }: {
   series: number[][]; height?: number; colors?: string[]; labels?: string[];
+  /** Fixed scale ceiling (e.g. 100 for percent charts); default auto. */
+  maxValue?: number;
 }) {
   const id = useId().replace(/:/g, "");
   const w = 600;
   const n = Math.max(series[0]?.length ?? 2, 2);
-  const max = Math.max(1, ...series.flat());
+  const max = maxValue ?? Math.max(1, ...series.flat());
   const pathFor = (values: number[]) => {
     const pts = values.map((v, i) => [
       (i / (n - 1)) * w,

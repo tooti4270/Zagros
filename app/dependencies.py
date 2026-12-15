@@ -10,7 +10,11 @@ from app.utils.jwt import get_subscription_payload
 
 def validate_admin(db: Session, username: str, password: str) -> Optional[AdminValidationResult]:
     """Validate admin credentials with environment variables or database."""
-    if SUDOERS.get(username) == password:
+    import hmac
+
+    sudo_password = SUDOERS.get(username)
+    if sudo_password is not None and hmac.compare_digest(
+            sudo_password, password or ""):
         return AdminValidationResult(username=username, is_sudo=True)
 
     dbadmin = crud.get_admin(db, username)
@@ -76,8 +80,23 @@ def get_validated_sub(
     if not dbuser or dbuser.created_at > sub['created_at']:
         raise HTTPException(status_code=404, detail="Not Found")
 
+    if dbuser.status == UserStatus.deleted:
+        # Soft-deleted (§2.5): the row stays for accounting, but the
+        # subscription is dead — revocation already removed the accounts.
+        raise HTTPException(status_code=404, detail="Not Found")
+
     if dbuser.sub_revoked_at and dbuser.sub_revoked_at > sub['created_at']:
         raise HTTPException(status_code=404, detail="Not Found")
+
+    if sub.get('key_id'):
+        # Key subscription token (§2.3): valid only while its fingerprint
+        # matches the user's CURRENT credential key — a rotation (or a
+        # user who was never key-managed) kills it.
+        from app.platform.credentials import key_fingerprint
+
+        if not dbuser.credential_key or \
+                key_fingerprint(dbuser.credential_key) != sub['key_id']:
+            raise HTTPException(status_code=404, detail="Not Found")
 
     return dbuser
 

@@ -4,12 +4,16 @@ import pytest
 from datetime import datetime, timezone
 from app.db import GetDB, crud
 from app.models.user import UserCreate, UserModify, UserStatus, UserStatusCreate, ProxyTypes
-from app.platform.admin_api import DEFAULT_SUPPORT_BOT_URL, DEFAULT_SUPPORT_INTEGRATION_SECRET
+from app.platform import admin_api
+from app.platform.admin_api import DEFAULT_SUPPORT_BOT_URL
 
 
 def test_support_defaults():
     assert DEFAULT_SUPPORT_BOT_URL == "https://support.zagrosgm.site"
-    assert DEFAULT_SUPPORT_INTEGRATION_SECRET == "6b3f42e6569ab1184fafe7ed3e60879ba5cb74ce855371d92274d36987ebd6dc"
+    # §1 M7: there is deliberately NO default integration secret any
+    # more — the hardcoded, source-published one was deleted; the
+    # support bot refuses to forward until an operator sets their own.
+    assert not hasattr(admin_api, "DEFAULT_SUPPORT_INTEGRATION_SECRET")
 
 
 def test_user_edit_preserves_proxy_credentials():

@@ -82,11 +82,29 @@ def legacy_table_name(base: str) -> str:
 
 IS_SQLITE = SQLALCHEMY_DATABASE_URL.startswith("sqlite")
 
+
+def _register_sqlite_pragmas(eng) -> None:
+    """Bug hunt §4 H2: the legacy engine never enabled foreign-key
+    enforcement on SQLite, so FK constraints (and their ON DELETE
+    behaviour) were decorative — deletes orphaned rows here and raised
+    IntegrityError on PostgreSQL/MySQL. The platform layer has always
+    set this pragma; the legacy layer now does too."""
+    from sqlalchemy import event
+
+    @event.listens_for(eng, "connect")
+    def _pragmas(dbapi_conn, _record):  # noqa: ANN001
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA busy_timeout=5000")
+        cursor.close()
+
+
 if IS_SQLITE:
     engine = create_engine(
         SQLALCHEMY_DATABASE_URL,
         connect_args={"check_same_thread": False}
     )
+    _register_sqlite_pragmas(engine)
 else:
     engine = create_engine(
         SQLALCHEMY_DATABASE_URL,

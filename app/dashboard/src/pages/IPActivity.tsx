@@ -1,11 +1,12 @@
 // Monitoring · IP Activity — authenticated source addresses observed by the
 // same cross-core poll that enforces IP limits.
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Globe2, RefreshCcw } from "lucide-react";
 import { useState } from "react";
 import { DataTable } from "../components/DataTable";
 import { PaginationBar } from "../components/PaginationBar";
 import { Badge, Button, EmptyState, Skeleton } from "../components/ui";
+import { toast } from "../components/feedback";
 import { api } from "../lib/api";
 import { formatDate, formatRelative, useDigits } from "../lib/format";
 import { useT } from "../lib/i18n";
@@ -27,6 +28,16 @@ export default function IPActivity({ embedded = false }: { embedded?: boolean })
     refetchInterval: 10000,
     placeholderData: (previous) => previous,
   });
+  const qc = useQueryClient();
+  const act = useMutation({
+    mutationFn: (body: { path: string; user_id: number; ip: string; minutes?: number }) =>
+      api.post(body.path, { user_id: body.user_id, ip: body.ip, minutes: body.minutes ?? 60 }),
+    onSuccess: (_data, vars) => {
+      toast.ok(t(vars.path.endsWith("unblock") ? "batch2.unblocked" : "batch2.blocked"));
+      void qc.invalidateQueries({ queryKey: ["zagros", "monitoring"] });
+    },
+    onError: () => toast.error(t("common.error")),
+  });
   const columns = [
     { id: "user", header: t("user"), cell: (row: IPActivityRow) => <span className="font-medium">{row.username}</span> },
     { id: "ip", header: t("monitoring.ipAddress"), cell: (row: IPActivityRow) => <code className="font-mono text-[11px]" dir="ltr">{row.ip}</code> },
@@ -35,6 +46,20 @@ export default function IPActivity({ embedded = false }: { embedded?: boolean })
     { id: "first", header: t("monitoring.firstSeen"), cell: (row: IPActivityRow) => <span className="text-[12px] text-content-3">{formatDate(row.first_seen, digits)}</span> },
     { id: "last", header: t("last seen"), cell: (row: IPActivityRow) => <span className="text-[12px] text-content-3">{formatRelative(row.last_seen, digits)}</span> },
     { id: "status", header: t("common.status"), cell: (row: IPActivityRow) => <Badge tone={TONE[row.status]} dot={row.status === "active"}>{t(row.status)}</Badge> },
+    { id: "actions", header: "", cell: (row: IPActivityRow) => row.status === "banned" ? (
+      <Button size="sm" variant="ghost" loading={act.isPending}
+        onClick={() => act.mutate({ path: "/zagros/monitoring/unblock", user_id: row.user_id, ip: row.ip })}>
+        {t("batch2.unblock")}
+      </Button>
+    ) : (
+      <Button size="sm" variant="danger" loading={act.isPending}
+        onClick={() => {
+          const minutes = Number(window.prompt(t("batch2.blockMinutes"), "60") ?? "0");
+          if (minutes > 0) act.mutate({ path: "/zagros/monitoring/block", user_id: row.user_id, ip: row.ip, minutes });
+        }}>
+        {t("batch2.block")}
+      </Button>
+    ) },
   ];
   return (
     <div className="space-y-3">

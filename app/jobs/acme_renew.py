@@ -28,6 +28,19 @@ def renew_acme_certificates() -> None:
         for r in results:
             if not r["ok"]:
                 logger.warning("acme renewal failed for %s: %s", r["domain"], r["error"])
+        # One-click domain+SSL: if the PANEL certificate was renewed, the
+        # running TLS listener still serves the old one from memory —
+        # ask the host agent to reload the identical binding.
+        renewed = [r["domain"] for r in results if r["ok"]]
+        if renewed:
+            try:
+                from app.platform.domain_ssl import (
+                    maybe_reload_panel_after_renew)
+
+                maybe_reload_panel_after_renew(
+                    webapp.state.zagros.session_factory, renewed)
+            except Exception as exc:  # noqa: BLE001 — never crash the sweep
+                logger.warning("acme panel reload after renew failed: %s", exc)
     except Exception as exc:  # noqa: BLE001 — jobs must never crash the scheduler
         logger.warning("acme renewal sweep failed: %s", exc)
 

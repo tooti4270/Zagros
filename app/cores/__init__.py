@@ -36,6 +36,7 @@ from app.cores.exceptions import (
     CoreStateError,
     DriverNotFoundError,
     DriverRegistrationError,
+    ListenerCollisionError,
     ProvisioningError,
 )
 from app.cores.delivery import (
@@ -157,5 +158,6 @@ __all__ = [
     "CoreStateError",
     "DriverNotFoundError",
     "DriverRegistrationError",
+    "ListenerCollisionError",
     "ProvisioningError",
 ]

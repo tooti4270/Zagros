@@ -38,4 +38,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     # dropping migrated data (host attributes) on downgrade would be a
     # silent data-loss foot-gun; keep the column, matching 0002's policy.
-    pass
+    raise RuntimeError(
+        "downgrade unsupported: this revision is intentionally "
+        "non-destructive (see above) — refusing to report a "
+        "successful downgrade that changes nothing (§4 L8)")
+

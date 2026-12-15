@@ -8,6 +8,7 @@ compose it instead of inheriting or copying it.
 from __future__ import annotations
 
 import logging
+import signal
 import subprocess
 import threading
 from collections import deque
@@ -57,6 +58,9 @@ class ManagedProcess:
                     stderr=subprocess.STDOUT,
                     stdin=subprocess.DEVNULL,
                     text=True,
+                    # §3 M1: own session/process group so stop() can
+                    # signal the whole tree, not just the main PID.
+                    start_new_session=True,
                 )
             except FileNotFoundError as exc:
                 raise CoreError(f"Executable not found: '{self.argv[0]}'.") from exc
@@ -67,12 +71,40 @@ class ManagedProcess:
         with self._lock:
             proc = self._process
             if proc is not None and proc.poll() is None:
-                proc.terminate()
+                # §3 M1: signal the process GROUP (helpers a daemon
+                # spawned must not survive holding its ports) and WAIT
+                # after the kill as well — an unreaped kill leaves a
+                # zombie and a still-dying process racing restart().
+                self._signal_group(proc, signal.SIGTERM)
                 try:
                     proc.wait(timeout=self.stop_timeout)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    self._signal_group(proc, signal.SIGKILL)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        logger.warning(
+                            "process %s did not exit after SIGKILL", proc.pid)
+            elif proc is not None:
+                try:
+                    proc.wait(timeout=0)  # reap an already-dead child
+                except Exception:  # noqa: BLE001
+                    pass
             self._process = None
+
+    @staticmethod
+    def _signal_group(proc: subprocess.Popen, sig: int) -> None:
+        import os
+
+        try:
+            os.killpg(os.getpgid(proc.pid), sig)
+            return
+        except Exception:  # noqa: BLE001 — no group (fake/adopted proc)
+            pass
+        try:
+            proc.send_signal(sig)
+        except Exception:  # noqa: BLE001 — already gone
+            pass
 
     def restart(self) -> None:
         self.stop()

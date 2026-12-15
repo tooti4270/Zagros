@@ -78,7 +78,7 @@ def test_monitoring_statistics_navigation_and_lazy_user_contract() -> None:
     monitoring = (src / "pages/Monitoring.tsx").read_text()
     statistics = (src / "pages/Statistics.tsx").read_text()
     users = (src / "pages/Users.tsx").read_text()
-    drawer = (src / "components/UserStatisticsDrawer.tsx").read_text()
+    dialogs = (src / "pages/UserDialogs.tsx").read_text()
     logs = (src / "pages/Logs.tsx").read_text()
 
     assert 'to: "/sessions"' not in layout
@@ -97,11 +97,13 @@ def test_monitoring_statistics_navigation_and_lazy_user_contract() -> None:
     assert '"/zagros/statistics/overview"' in statistics
     assert "/zagros/statistics/traffic-history?" in statistics
     assert '"/api/users"' not in statistics and '"/users"' not in statistics
-    assert "usageUser && <UserStatisticsDrawer" in users
-    assert "setUsageUser(mu)" in users
-    assert "/statistics/users/by-username/${username}" in drawer
-    assert "enabled: customReady" in drawer
-    # The selected-user component is mounted only by its row action; system
-    # Statistics cannot accidentally fetch or render the complete user list.
+    # Block B (Rebecca Clients): the usage-history row action opens the
+    # user dialog on its Usage tab, fed by the Clients API — the old
+    # statistics drawer is gone with the replaced section.
+    assert "setDialogTab" in users and "setDialogTab(1)" in users
+    assert "/zagros/users/${username}/usage?days=" in dialogs
+    assert not (src / "components/UserStatisticsDrawer.tsx").exists()
+    # System Statistics cannot accidentally fetch or render the complete
+    # user list.
     assert "UserStatisticsDrawer" not in statistics
     assert "max-w-xl" in (src / "components/overlays.tsx").read_text()

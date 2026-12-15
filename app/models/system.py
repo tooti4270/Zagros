@@ -18,3 +18,9 @@ class SystemStats(BaseModel):
     outgoing_bandwidth: int
     incoming_bandwidth_speed: int
     outgoing_bandwidth_speed: int
+    # Rebecca-parity item 5: disk gauge + the all-core traffic total the
+    # dashboard cards show (incoming + outgoing, spelled out for API
+    # consumers that should not have to know the legacy field meanings).
+    disk_total: int = 0
+    disk_used: int = 0
+    total_traffic: int = 0

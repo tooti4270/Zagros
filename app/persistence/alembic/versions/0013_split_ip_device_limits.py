@@ -126,4 +126,8 @@ def downgrade() -> None:
     # Deliberately no destructive downgrade: copying ip_limit back would
     # overwrite real HWID limits created after this migration, and dropping
     # enrollment/ban history would silently weaken access control.
-    pass
+    raise RuntimeError(
+        "downgrade unsupported: this revision is intentionally "
+        "non-destructive (see above) — refusing to report a "
+        "successful downgrade that changes nothing (§4 L8)")
+

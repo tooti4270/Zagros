@@ -105,9 +105,21 @@ class SessionUsageTracker:
         or double-counted traffic afterwards.
         """
         last = self._sessions.pop(key, _SessionState(0, 0))
+        # §2 L2: a session FINAL is authoritative for its own session.
+        # DeltaTracker._delta treats a lower value as a fresh counter
+        # generation and re-emits it whole — right for cumulative
+        # polls, wrong here: the interim deltas already reported stand,
+        # so a final below the last interim value (provider restarted
+        # its counters mid-session) contributes 0 remaining, never a
+        # second billing of the new generation's whole total.
+        def _final_delta(final: int, previous: int) -> int:
+            final = max(0, int(final))
+            previous = max(0, int(previous))
+            return final - previous if final >= previous else 0
+
         return (
-            DeltaTracker._delta(final_uplink, last.uplink),
-            DeltaTracker._delta(final_downlink, last.downlink),
+            _final_delta(final_uplink, last.uplink),
+            _final_delta(final_downlink, last.downlink),
         )
 
     def active_sessions(self) -> list[object]:

@@ -120,6 +120,7 @@ if __name__ == "__main__":
             **bind_args,
             workers=1,
             reload=DEBUG,
+            server_header=False,
             proxy_headers=bool(TRUSTED_PROXIES),
             forwarded_allow_ips=",".join(TRUSTED_PROXIES) if TRUSTED_PROXIES else "",
             log_level=logging.DEBUG if DEBUG else logging.INFO

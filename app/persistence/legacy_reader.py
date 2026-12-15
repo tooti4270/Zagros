@@ -30,6 +30,15 @@ class LegacySnapshot:
     #: spec: {tag, protocol, port, listen, settings{transport, security,
     #: path, host, service_name, sni, ...}, remark, enabled, notes[]}.
     inbounds: list[dict[str, Any]] = field(default_factory=list)
+    #: Rebecca-shaped extras (empty for Marzban/3x-ui snapshots): services
+    #: with their host memberships and per-admin links, plus queued next
+    #: plans. Source ids are kept on every row so the applier can rebuild
+    #: the graph in this panel's id space; user rows carry ``service_id`` /
+    #: ``admin_id`` in the SOURCE id space for the same reason.
+    services: list[dict[str, Any]] = field(default_factory=list)
+    service_hosts: list[dict[str, Any]] = field(default_factory=list)
+    service_admins: list[dict[str, Any]] = field(default_factory=list)
+    next_plans: list[dict[str, Any]] = field(default_factory=list)
 
 
 _TABLES: dict[str, str] = {

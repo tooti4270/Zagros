@@ -2,7 +2,7 @@
   "schema": 1,
   "distribution": "Debian 13 (trixie)",
   "architecture": "amd64",
-  "captured_at": "2026-09-09T00:35:00Z",
+  "captured_at": "2026-12-10T06:45:00Z",
   "repository": "https://deb.debian.org/debian trixie/main and https://deb.debian.org/debian-security trixie-security/main",
   "packages": [
     {
@@ -39,27 +39,75 @@
     },
     {
       "package": "strongswan-charon",
-      "version": "6.0.1-6+deb13u7",
-      "filename": "strongswan-charon_6.0.1-6+deb13u7_amd64.deb",
-      "sha256": "732e382c607023e782fe985298dc2b676619566b5c05c51cfc1a4fccaeab2c46",
+      "version": "6.0.1-6+deb13u9",
+      "filename": "strongswan-charon_6.0.1-6+deb13u9_amd64.deb",
+      "sha256": "e12a25f2f8679a5c6e05c558977704be495d5241b1b21c60916b88d452b5e0ab",
       "upstream": "https://www.strongswan.org/",
       "license": "GPL-2+ with OpenSSL exception plus documented component licenses"
     },
     {
       "package": "strongswan-swanctl",
-      "version": "6.0.1-6+deb13u7",
-      "filename": "strongswan-swanctl_6.0.1-6+deb13u7_amd64.deb",
-      "sha256": "2d3c77dfe953d20a53b731afce72093cb8b1ffa28af9a6b953711d8d396f91f3",
+      "version": "6.0.1-6+deb13u9",
+      "filename": "strongswan-swanctl_6.0.1-6+deb13u9_amd64.deb",
+      "sha256": "bea11eb8e946900070865bc04bb7301f8eb27394522bdb98ac8a7391b4bd5cea",
       "upstream": "https://www.strongswan.org/",
       "license": "GPL-2+ with OpenSSL exception plus documented component licenses"
     },
     {
       "package": "libstrongswan-standard-plugins",
-      "version": "6.0.1-6+deb13u7",
-      "filename": "libstrongswan-standard-plugins_6.0.1-6+deb13u7_amd64.deb",
-      "sha256": "3e7734276e9f548be33f7a651312964c2668f9b38bfee993fa0f7f3205123e05",
+      "version": "6.0.1-6+deb13u9",
+      "filename": "libstrongswan-standard-plugins_6.0.1-6+deb13u9_amd64.deb",
+      "sha256": "5543f90e912a02c9cb630b46c7201a53a41a8aae3bcab9ca5a662b69062f396f",
       "upstream": "https://www.strongswan.org/",
       "license": "GPL-2+ with OpenSSL exception plus documented component licenses"
+    },
+    {
+      "package": "libstrongswan",
+      "version": "6.0.1-6+deb13u9",
+      "filename": "libstrongswan_6.0.1-6+deb13u9_amd64.deb",
+      "sha256": "05080e316c550f0516803bd06615dea50842284c05920088dc5b9de549c1c7bc",
+      "upstream": "https://www.strongswan.org/",
+      "license": "GPL-2+ with OpenSSL exception plus documented component licenses"
+    },
+    {
+      "package": "strongswan-libcharon",
+      "version": "6.0.1-6+deb13u9",
+      "filename": "strongswan-libcharon_6.0.1-6+deb13u9_amd64.deb",
+      "sha256": "de9d2ecc724df259db54994afac7406b6407c6295b96749d18dbb9984f66faa3",
+      "upstream": "https://www.strongswan.org/",
+      "license": "GPL-2+ with OpenSSL exception plus documented component licenses"
+    },
+    {
+      "package": "strongswan-starter",
+      "version": "6.0.1-6+deb13u9",
+      "filename": "strongswan-starter_6.0.1-6+deb13u9_amd64.deb",
+      "sha256": "f61b5de9c252b4bd7f44bc8fea355b72e9b5a39f459c948fd8ed410b26b45537",
+      "upstream": "https://www.strongswan.org/",
+      "license": "GPL-2+ with OpenSSL exception plus documented component licenses"
+    },
+    {
+      "package": "libcharon-extra-plugins",
+      "version": "6.0.1-6+deb13u9",
+      "filename": "libcharon-extra-plugins_6.0.1-6+deb13u9_amd64.deb",
+      "sha256": "74475420b0531f2f7b6d742ca026c60b9209298974a1d29fceffbca3c607f069",
+      "upstream": "https://www.strongswan.org/",
+      "license": "GPL-2+"
+    },
+    {
+      "package": "libcharon-extauth-plugins",
+      "version": "6.0.1-6+deb13u9",
+      "filename": "libcharon-extauth-plugins_6.0.1-6+deb13u9_amd64.deb",
+      "sha256": "0dadb731f7c2873542446472f40c89596649e5f380e6f86c56da799d4e3bb90d",
+      "upstream": "https://www.strongswan.org/",
+      "license": "GPL-2+"
+    },
+    {
+      "package": "libstrongswan-extra-plugins",
+      "version": "6.0.1-6+deb13u9",
+      "filename": "libstrongswan-extra-plugins_6.0.1-6+deb13u9_amd64.deb",
+      "sha256": "6e5f2f306ac09bed29953a0eaeaa363dc3879a628e41d34cb7d59d707fb32d3f",
+      "upstream": "https://www.strongswan.org/",
+      "license": "GPL-2+"
     }
   ]
 }

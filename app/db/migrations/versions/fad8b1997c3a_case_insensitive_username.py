@@ -8,7 +8,7 @@ Create Date: 2023-03-17 22:46:32.833004
 
 from alembic import op
 import sqlalchemy as sa
-from sqlalchemy.sql import func, select, update
+from sqlalchemy.sql import select, update
 
 # revision identifiers, used by Alembic.
 revision = 'fad8b1997c3a'
@@ -39,27 +39,31 @@ def upgrade() -> None:
         # Identify and resolve duplicate usernames with a case-insensitive check
         connection = op.get_bind()
 
-        while True:
-            # Use SQLAlchemy Core to find duplicates with COLLATE NOCASE
-            duplicate_query = (
-                select(users_table.c.username, func.count())
-                .group_by(users_table.c.username.collate("NOCASE"))
-                .having(func.count() > 1)
+        # §4 M5: ONE bounded pass. Keep the lowest-id row of each
+        # case-insensitive group untouched (its subscription links
+        # survive) and rename only the extra rows, suffixing with the
+        # row id — unique by construction. The old while loop renamed
+        # EVERY row of a group to the same new name and re-scanned:
+        # exact-case duplicates never converged (an infinite loop —
+        # SQLite does not enforce the 34-char length), and the
+        # surviving original was renamed too.
+        rows = connection.execute(
+            select(users_table.c.id, users_table.c.username)
+            .order_by(users_table.c.id)
+        ).fetchall()
+        seen: set[str] = set()
+        for row_id, username in rows:
+            key = str(username).lower()
+            if key not in seen:
+                seen.add(key)
+                continue
+            suffix = f"_{row_id}"
+            base = str(username)[:34 - len(suffix)]
+            connection.execute(
+                update(users_table)
+                .where(users_table.c.id == row_id)
+                .values(username=f"{base}{suffix}")
             )
-            duplicates = connection.execute(duplicate_query).fetchall()
-
-            if not duplicates:
-                break  # No duplicates, exit the loop
-
-            # Resolve duplicates
-            for username, count in duplicates:
-                # Update rows with duplicate usernames
-                update_stmt = (
-                    update(users_table)
-                    .where(users_table.c.username == username)
-                    .values(username=f"{username}_{count}")
-                )
-                connection.execute(update_stmt)
 
         # Alter column to enforce case-insensitivity
         with op.batch_alter_table('users') as batch_op:

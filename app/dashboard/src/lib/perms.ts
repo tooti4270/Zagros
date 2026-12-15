@@ -6,7 +6,7 @@ import { api } from "./api";
 
 export const PERM_SECTIONS = [
   "overview", "users", "templates", "subscriptions", "applications",
-  "nodes", "cores", "routing", "outbounds", "inbounds", "hosts", "dns",
+  "nodes", "cores", "routing", "outbounds", "inbounds", "hosts", "services", "dns",
   "certificates", "monitoring", "statistics", "support", "settings",
   "advanced",
 ] as const;

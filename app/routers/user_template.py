@@ -38,7 +38,7 @@ def add_user_template(
 @router.get("/user_template/{template_id}", response_model=UserTemplateResponse)
 def get_user_template_endpoint(
     dbuser_template: UserTemplateResponse = Depends(get_user_template),
-    admin: Admin = Depends(Admin.get_current)):
+    admin: Admin = Depends(fastapi_dep("templates", "view"))):
     """Get User Template information with id"""
     return UserTemplateResponse.of(
         dbuser_template,
@@ -83,7 +83,7 @@ def get_user_templates(
     offset: int = None,
     limit: int = None,
     db: Session = Depends(get_db),
-    admin: Admin = Depends(Admin.get_current)
+    admin: Admin = Depends(fastapi_dep("templates", "view"))
 ):
     """Get a list of User Templates with optional pagination"""
     from app.db.models import User as LegacyUser

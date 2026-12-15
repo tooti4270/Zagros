@@ -86,4 +86,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     # dropping host entry keys on downgrade would orphan live host
     # settings; keep the column, matching 0002/0003's no-data-loss policy.
-    pass
+    raise RuntimeError(
+        "downgrade unsupported: this revision is intentionally "
+        "non-destructive (see above) — refusing to report a "
+        "successful downgrade that changes nothing (§4 L8)")
+

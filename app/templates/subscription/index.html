@@ -97,7 +97,7 @@
         {% for link in user.links %}
         <li>
             <input type="text" value="{{ link }}" readonly>
-            <button class="copy-button" onclick="copyLink('{{ link }}', this)">Copy</button>
+            <button class="copy-button" data-link="{{ link }}">Copy</button>
             <button class="qr-button" data-link="{{ link }}">QR Code</button>
         </li>
         {% endfor %}
@@ -124,6 +124,13 @@
                 button.textContent = 'Copy';
             }, 1500);
         }
+
+        const copyButtons = document.querySelectorAll('.copy-button');
+        copyButtons.forEach((copyButton) => {
+            copyButton.addEventListener('click', () => {
+                copyLink(copyButton.dataset.link, copyButton);
+            });
+        });
 
         const qrButtons = document.querySelectorAll('.qr-button');
         const qrPopup = document.getElementById('qrPopup');

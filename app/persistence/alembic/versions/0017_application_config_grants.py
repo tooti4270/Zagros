@@ -68,4 +68,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     # Keep consumed/revoked delivery history and its security audit linkage.
     # Forward replay is safe because upgrade() is schema-inspection guarded.
-    pass
+    raise RuntimeError(
+        "downgrade unsupported: this revision is intentionally "
+        "non-destructive (see above) — refusing to report a "
+        "successful downgrade that changes nothing (§4 L8)")
+

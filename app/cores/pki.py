@@ -44,3 +44,64 @@ def ensure_self_signed_cert(
         raise CoreError(f"openssl self-signed cert failed: {proc.stderr.strip()}")
     os.chmod(key_path, 0o600)
     return cert_path, key_path
+
+import ipaddress
+import re
+import socket
+
+
+def desired_sans(identities) -> list[str]:
+    """OpenSSL SAN entries for identities + resolved IPs of hostnames.
+
+    Clients dial either the advertised domain or the server IP and verify
+    the certificate against whichever they dialled, so the cert must carry
+    both, plus the core's stable fallback name.
+    """
+    sans: list[str] = []
+    def add(entry: str) -> None:
+        if entry not in sans:
+            sans.append(entry)
+    for raw in identities:
+        value = str(raw or "").strip().rstrip(".")
+        if not value:
+            continue
+        try:
+            add(f"IP:{ipaddress.ip_address(value)}")
+            continue
+        except ValueError:
+            pass
+        add(f"DNS:{value}")
+        if "." not in value:
+            continue
+        try:
+            for info in socket.getaddrinfo(value, None):
+                add(f"IP:{info[4][0]}")
+        except OSError:
+            pass
+    return sans
+
+
+def cert_sans(cert_path: str) -> set[str]:
+    """Existing SAN entries of a PEM cert (empty set if unreadable)."""
+    try:
+        proc = subprocess.run(
+            ["openssl", "x509", "-in", cert_path, "-noout", "-ext",
+             "subjectAltName"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    out: set[str] = set()
+    for dns in re.findall(r"DNS:([^,\s]+)", proc.stdout or ""):
+        out.add(f"DNS:{dns.rstrip('.')}")
+    for ip in re.findall(r"IP Address:([^,\s]+)", proc.stdout or ""):
+        try:
+            out.add(f"IP:{ipaddress.ip_address(ip)}")
+        except ValueError:
+            out.add(f"IP:{ip}")
+    return out
+
+
+def san_drift(cert_path: str, identities) -> bool:
+    """True when the cert is missing any desired SAN (reissue needed)."""
+    if not os.path.isfile(cert_path):
+        return True
+    return not set(desired_sans(identities)).issubset(cert_sans(cert_path))

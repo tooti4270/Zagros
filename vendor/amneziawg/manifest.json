@@ -1,0 +1,51 @@
+{
+  "awg31": {
+    "protocol": "3.1",
+    "tools": {
+      "binaries": [
+        "awg",
+        "awg-quick"
+      ],
+      "license": "GPL-2.0-only",
+      "sha256": "dbd8ce0748d835d18f30bb76720246b7bfc80bd09cd17c379b1c59f683a18493",
+      "source": "https://codeload.github.com/amnezia-vpn/amneziawg-tools/tar.gz/refs/tags/v3.1.20260812",
+      "tag": "v3.1.20260812",
+      "version": "3.1.20260812"
+    },
+    "userspace": {
+      "binaries": [
+        "amneziawg-go"
+      ],
+      "go_version": "1.26.12",
+      "license": "MIT",
+      "sha256": "5390f79949b9972669d006de95778ea9883fc16f7712a8b9ebfe63f96b52cf57",
+      "source": "https://codeload.github.com/amnezia-vpn/amneziawg-go/tar.gz/refs/tags/v3.1.20261116",
+      "tag": "v3.1.20261116",
+      "version": "3.1.20261116"
+    }
+  },
+  "engine": "amneziawg",
+  "provider": "wireguard",
+  "tools": {
+    "binaries": [
+      "awg",
+      "awg-quick"
+    ],
+    "license": "GPL-2.0-only",
+    "sha256": "cbda09c90d0740b6c3d39622da9f96cfdc2b83459d45973aadd7bf77518fdf10",
+    "source": "https://codeload.github.com/amnezia-vpn/amneziawg-tools/tar.gz/refs/tags/v1.0.20260618-2",
+    "tag": "v1.0.20260618-2",
+    "version": "1.0.20260618-2"
+  },
+  "userspace": {
+    "binaries": [
+      "amneziawg-go"
+    ],
+    "go_version": "1.24.4",
+    "license": "MIT",
+    "sha256": "d2fde8df81199e2350b43f387fe79b3056a2278457504fa1f91cd170cb0f474b",
+    "source": "https://codeload.github.com/amnezia-vpn/amneziawg-go/tar.gz/refs/tags/v0.2.19",
+    "tag": "v0.2.19",
+    "version": "0.2.19"
+  }
+}

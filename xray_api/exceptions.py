@@ -11,7 +11,9 @@ class XrayError(Exception):
 
 
 class EmailExistsError(XrayError):
-    REGEXP = re.compile(r"User (.*) already exists.")
+    # Stock Xray: "User <email> already exists." — the NAIVE track's
+    # validator words it "naive: Basic username <name> already exists".
+    REGEXP = re.compile(r"(?:User|Basic username) (.*) already exists\.?")
 
     def __init__(self, details, email):
         self.email = email
@@ -19,7 +21,13 @@ class EmailExistsError(XrayError):
 
 
 class EmailNotFoundError(XrayError):
-    REGEXP = re.compile(r"User (.*) not found.")
+    # Stock Xray: "User <email> not found." — the NAIVE track's
+    # validator words it "naive: user <email> not found" (lowercase, no
+    # trailing period). Without a match the error fell through to
+    # UnknownError, which operations._alter_inbound_user does NOT
+    # swallow — a resume-after-suspend died in the remove step and the
+    # user was never re-added (live proof, cores16).
+    REGEXP = re.compile(r"[Uu]ser (.*) not found\.?")
 
     def __init__(self, details, email):
         self.email = email

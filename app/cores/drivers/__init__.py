@@ -11,7 +11,17 @@ Each core lives in its own subpackage and self-registers on import:
     ├── wireguard/     # WireGuardDriver  (wg syncconf, key rotation, QR)
     ├── openvpn/       # OpenVPNDriver    (management interface)
     ├── ssh/           # SSHTunnelDriver  (real unix accounts)
-    └── softether/     # SoftEtherDriver  (vpncmd hub management)
+    ├── softether/     # SoftEtherDriver  (vpncmd hub management)
+    ├── mieru/         # MieruDriver      (upstream mita server daemon)
+    ├── trusttunnel/   # TrustTunnelDriver (upstream TrustTunnel endpoint)
+    ├── strongswan/    # StrongSwanDriver (IPsec family: IKEv2 + GRE)
+    ├── openconnect/   # OpenConnectDriver (ocserv)
+    ├── webproxy/      # WebProxyDriver   (upstream GOST v3: HTTP/SOCKS5)
+    ├── veilway/       # VeilwayDriver    (upstream Veilway node: udp-obfs/ws/tls/fronted)
+    ├── telegram_web/  # TelegramWebDriver (upstream telemt WEB proxy)
+    └── hysteria2_apernet/ # Hysteria2ApernetDriver (official apernet daemon;
+                       #  external HTTP auth + Traffic Stats API + native kick —
+                       #  distinct from sing-box's built-in hysteria2 protocol)
 
 ``discover_builtin()`` imports every subpackage — no central list to maintain.
 """

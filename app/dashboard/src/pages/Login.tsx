@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
 import { Loader2, Mountain } from "lucide-react";
-import { ApiError, auth } from "../lib/api";
+import { ApiError, auth, errorCode } from "../lib/api";
 import { useT, useTDynamic } from "../lib/i18n";
 import { brandLogo, brandName, brandTagline, useBranding } from "../lib/branding";
 import { useUI } from "../stores/ui";
@@ -29,6 +29,9 @@ export default function Login() {
   }, [qc]);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [totpCode, setTotpCode] = useState("");
+  const [needsTotp, setNeedsTotp] = useState(false);
+  const onHttp = typeof location !== "undefined" && location.protocol === "http:";
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -36,23 +39,32 @@ export default function Login() {
     e.preventDefault();
     setBusy(true); setError("");
     try {
-      await auth.login(username.trim(), password);
+      const result = await auth.login(username.trim(), password, needsTotp ? totpCode.trim() : undefined);
       qc.clear();
-      navigate("/", { replace: true });
+      navigate(result.totpEnrollmentRequired ? "/settings/security" : "/", { replace: true });
     } catch (err) {
       // 401 here is the server's verdict on the credentials ("Incorrect
       // username or password", "Admin account expired") — shown as such,
       // never as an expired session.
-      setError(err instanceof ApiError
-        ? (err.status === 0 ? t("network error — the panel is unreachable") : tDyn(err.message))
-        : t("login.failed"));
+      const code = errorCode(err);
+      if (code === "totp_required") {
+        setNeedsTotp(true);
+        setError(t("login.totpRequired"));
+      } else if (code === "totp_invalid") {
+        setNeedsTotp(true);
+        setError(t("login.totpInvalid"));
+      } else {
+        setError(err instanceof ApiError
+          ? (err.status === 0 ? t("network error — the panel is unreachable") : tDyn(err.message))
+          : t("login.failed"));
+      }
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="grid min-h-dvh place-items-center bg-surface p-4">
+    <div className="grid min-h-dvh place-items-center p-4">
       <motion.div
         initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }}
         transition={{ type: "spring", stiffness: 200, damping: 22 }}
@@ -74,6 +86,14 @@ export default function Login() {
             <label className="mb-1.5 block text-xs font-medium text-content-2" htmlFor="p">{t("login.password")}</label>
             <Input id="p" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
           </div>
+          {needsTotp && (
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-content-2" htmlFor="totp">{t("login.totp")}</label>
+              <Input id="totp" value={totpCode} onChange={(e) => setTotpCode(e.target.value)}
+                inputMode="numeric" autoComplete="one-time-code" autoFocus dir="ltr" required />
+              <p className="mt-1 text-[11px] text-content-3">{t("login.totpHint")}</p>
+            </div>
+          )}
           {error && (
             <p role="alert" className="rounded-xl border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger">
               {error}
@@ -83,6 +103,11 @@ export default function Login() {
             {busy ? <Loader2 size={15} className="animate-spin" /> : <Mountain size={15} />}
             {t("login.submit")}
           </Button>
+          {onHttp && (
+            <p className="rounded-xl border border-warn/30 bg-warn-soft px-3 py-2 text-[11px] leading-5 text-warn">
+              {t("login.httpWarning")}
+            </p>
+          )}
         </form>
       </motion.div>
     </div>

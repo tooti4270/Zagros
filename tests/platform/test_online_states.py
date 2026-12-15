@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -71,7 +72,7 @@ def test_failed_core_read_is_unknown():
 
 
 def test_fresh_presence_evidence_is_online():
-    runtime = _runtime({"ts": 1.0, "failed_cores": [], "probed_cores": 1,
+    runtime = _runtime({"ts": time.time(), "failed_cores": [], "probed_cores": 1,
                         "online_user_ids": [1]})
     out = asyncio.run(admin_api.users_online_states(runtime))
     assert out["states"]["alice"] == "online"
@@ -81,7 +82,7 @@ def test_fresh_presence_evidence_is_online():
 def test_counts_match_the_per_user_states():
     """The Overview tile reads ``counts``; it must tally exactly what the
     dots show, unknown included."""
-    runtime = _runtime({"ts": 1.0, "failed_cores": [],
+    runtime = _runtime({"ts": time.time(), "failed_cores": [],
                         "probed_cores": 1, "online_user_ids": [1]},
                        usernames=("alice", "bob", "carol"))
     out = asyncio.run(admin_api.users_online_states(runtime))
@@ -89,7 +90,7 @@ def test_counts_match_the_per_user_states():
     assert sum(out["counts"].values()) == len(out["states"])
 
     # a failed read moves its users to unknown — the aggregate follows
-    runtime = _runtime({"ts": 1.0, "failed_cores": ["sing-box"],
+    runtime = _runtime({"ts": time.time(), "failed_cores": ["sing-box"],
                         "probed_cores": 1, "online_user_ids": [1]},
                        usernames=("alice", "bob", "carol"))
     out = asyncio.run(admin_api.users_online_states(runtime))
@@ -106,3 +107,13 @@ def test_legacy_snapshot_without_probe_count_is_honestly_unknown():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_stale_snapshot_does_not_pin_users_online():
+    """Item 6: if the collect pass stalls, its last snapshot decays —
+    ids from >2 collect cycles ago are not presence evidence."""
+    runtime = _runtime({"ts": time.time() - 3600, "failed_cores": [],
+                        "probed_cores": 1, "online_user_ids": [1]})
+    out = asyncio.run(admin_api.users_online_states(runtime))
+    assert out["states"]["alice"] == "offline"
+    assert out["window_seconds"] == 30
