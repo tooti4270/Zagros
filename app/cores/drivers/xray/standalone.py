@@ -12,6 +12,7 @@ import copy
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import threading
@@ -26,6 +27,54 @@ from app.cores.types import CoreMetrics
 from app.cores.drivers.xray.backend import XrayUsageStat
 
 
+def _inbound_path(row, stream):
+    net = stream.get("network", "tcp")
+    if row.get("protocol") == "masque":
+        return (stream.get("masqueSettings") or {}).get("path") or ""
+    for key in ("xhttpSettings", "splithttpSettings", "wsSettings",
+                "httpupgradeSettings", "httpSettings"):
+        val = (stream.get(key) or {}).get("path")
+        if val:
+            return val
+    if net in ("grpc", "gun"):
+        return (stream.get("grpcSettings") or {}).get("serviceName") or ""
+    return ""
+
+
+def _inbound_hosts(row, stream):
+    for key in ("xhttpSettings", "splithttpSettings", "wsSettings",
+                "httpupgradeSettings", "httpSettings"):
+        cfg = stream.get(key) or {}
+        host = cfg.get("host") or (cfg.get("headers") or {}).get("Host")
+        if host:
+            return host if isinstance(host, list) else [host]
+    auth = (stream.get("grpcSettings") or {}).get("authority")
+    return [auth] if auth else []
+
+
+def _xhttp_extra(stream):
+    cfg = stream.get("xhttpSettings") or stream.get("splithttpSettings") or {}
+    extra = {k: cfg[k] for k in (
+        "scMaxEachPostBytes", "scMaxConcurrentPosts",
+        "scMinPostsIntervalMs", "xPaddingBytes", "noGRPCHeader",
+        "keepAlivePeriod", "xmux", "headers") if cfg.get(k) not in
+        (None, "", {}, 0, False)}
+    return extra or None
+
+def _vless_client_encryption(row: Mapping[str, Any]) -> str | None:
+    if row.get("protocol") != "vless":
+        return None
+    settings = row.get("settings") or {}
+    decryption = str(settings.get("decryption") or "none")
+    if decryption == "none":
+        return None
+    if settings.get("encryption"):
+        return str(settings["encryption"])
+    from app.xray.vlessenc import client_encryption_from_decryption
+
+    return client_encryption_from_decryption(decryption) or ""
+
+
 class StandaloneXrayBackend:
     def __init__(self, settings: dict[str, Any]):
         self._settings = settings
@@ -37,6 +86,10 @@ class StandaloneXrayBackend:
         # set_routing_rules/set_outbounds survive document replacements
         # (every inbound sync rewrites the whole document) via this sidecar.
         self._managed_state = self._config.with_suffix(".managed.json")
+        # §3 M9: pidfile so a restarted agent can find (verify + sweep)
+        # the Xray its previous life started instead of spawning a
+        # second one that dies on bind while the orphan serves on.
+        self._pidfile = self._config.with_suffix(".pid")
         self._process: subprocess.Popen[str] | None = None
         self._logs: deque[str] = deque(maxlen=2000)
         self._lock = threading.RLock()
@@ -138,6 +191,8 @@ class StandaloneXrayBackend:
         document.setdefault("stats", {})
         policy = document.setdefault("policy", {})
         levels = policy.setdefault("levels", {}).setdefault("0", {})
+        levels.setdefault("bufferSize", 1024)
+        levels.setdefault("connIdle", 300)
         levels.update({"statsUserUplink": True, "statsUserDownlink": True,
                        "statsUserOnline": True})
         api_inbound = {
@@ -172,52 +227,168 @@ class StandaloneXrayBackend:
         for line in process.stdout:
             self._logs.append(line.rstrip())
 
+    # ------------------------------------------------------------------ #
+    # §3 M9: orphan adoption/sweep via a verified pidfile
+    # ------------------------------------------------------------------ #
+    def _write_pidfile(self, pid: int) -> None:
+        try:
+            self._pidfile.parent.mkdir(parents=True, exist_ok=True)
+            part = self._pidfile.with_suffix(".pid.part")
+            part.write_text(f"{pid}\n", encoding="ascii")
+            os.replace(part, self._pidfile)
+        except OSError as exc:  # noqa: BLE001 — degrade, never block start
+            self._logs.append(f"pidfile persist failed: {exc}")
+
+    def _remove_pidfile(self) -> None:
+        try:
+            self._pidfile.unlink()
+        except OSError:
+            pass
+
+    def _read_pidfile(self) -> int | None:
+        try:
+            pid = int(self._pidfile.read_text(encoding="ascii").strip())
+        except (OSError, ValueError):
+            return None
+        return pid if pid > 0 else None
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_bytes()
+        except OSError:
+            return False
+        fields = stat.rsplit(b")", 1)[-1].split()
+        return not fields or fields[0] != b"Z"  # a zombie is dead
+
+    def _verified_orphan_pid(self) -> int | None:
+        """The pidfile's PID, but only when it is verifiably THIS
+        backend's Xray from a previous life: live, not our own current
+        child, and either its exe is the configured binary or its
+        cmdline names both the binary and this backend's runtime
+        config (script-hosted binaries show the interpreter as exe).
+        A recycled PID belonging to someone else is ignored."""
+        pid = self._read_pidfile()
+        if pid is None or pid == os.getpid():
+            return None
+        if self._process is not None and self._process.pid == pid:
+            return None
+        if not self._pid_alive(pid):
+            return None
+        try:
+            if os.path.realpath(os.readlink(f"/proc/{pid}/exe")) == \
+                    os.path.realpath(self._executable):
+                return pid
+        except OSError:
+            pass
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes() \
+                .replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            return None
+        if str(self._executable) in cmdline and \
+                str(self._runtime_config) in cmdline:
+            return pid
+        return None
+
+    def _sweep_orphan(self) -> None:
+        pid = self._verified_orphan_pid()
+        if pid is None:
+            return
+        self._logs.append(
+            f"sweeping orphaned xray pid {pid} from a previous life")
+        try:
+            os.killpg(pid, signal.SIGTERM)  # it leads its own session
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                return
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self._pid_alive(pid):
+            time.sleep(0.05)
+        if self._pid_alive(pid):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
     def start(self) -> None:
         with self._lock:
-            if self.is_running():
+            if self._process is not None and self._process.poll() is None:
                 raise CoreError("standalone xray is already running")
             if not self._executable.is_file() or not os.access(self._executable, os.X_OK):
                 raise CoreError(f"xray binary is not executable: {self._executable}")
-            self._write_runtime()
+            # §3 M9: a previous life's Xray still holding the inbound
+            # ports must go before we spawn ours (it serves a stale
+            # config and would make our bind fail).
+            self._sweep_orphan()
             env = dict(os.environ)
             env["XRAY_LOCATION_ASSET"] = str(self._assets)
-            self._process = subprocess.Popen(
-                [str(self._executable), "run", "-config", str(self._runtime_config)],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                env=env, start_new_session=True,
-            )
-            threading.Thread(target=self._capture, args=(self._process,),
-                             daemon=True).start()
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                if self._process.poll() is not None:
-                    tail = "\n".join(self.logs(20))
-                    self._process = None
-                    raise CoreError(f"standalone xray exited during start: {tail[-2000:]}")
-                time.sleep(0.05)
-            if not self.is_running():
-                raise CoreError("standalone xray did not remain running")
+            for attempt in range(3):
+                self._write_runtime()
+                self._process = subprocess.Popen(
+                    [str(self._executable), "run", "-config", str(self._runtime_config)],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    env=env, start_new_session=True,
+                )
+                threading.Thread(target=self._capture, args=(self._process,),
+                                 daemon=True).start()
+                deadline = time.monotonic() + 3
+                exited = False
+                while time.monotonic() < deadline:
+                    if self._process.poll() is not None:
+                        exited = True
+                        break
+                    time.sleep(0.05)
+                if not exited and self._process.poll() is None:
+                    self._write_pidfile(self._process.pid)
+                    return
+                tail = "\n".join(self.logs(20))
+                self._process = None
+                # §3 M9: the API port was picked by bind-close-reuse
+                # (TOCTOU) — if someone grabbed it first, re-roll and
+                # retry instead of reporting the core dead.
+                if attempt < 2 and ("bind" in tail or "already in use" in tail):
+                    self._logs.append(
+                        f"port {self._api_port} unavailable at start; "
+                        "retrying with a fresh API port")
+                    self._api_port = self._free_port()
+                    continue
+                raise CoreError(f"standalone xray exited during start: {tail[-2000:]}")
+            raise CoreError("standalone xray did not remain running")
 
     def stop(self) -> None:
         with self._lock:
             process = self._process
-            if process is None or process.poll() is not None:
-                self._process = None
-                return
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
             self._process = None
+            # §3 M9: stopping must also retire a previous life's orphan
+            # (e.g. this backend never started one itself), and the
+            # pidfile must not outlive the process it names.
+            self._sweep_orphan()
+            self._remove_pidfile()
 
     def restart(self) -> None:
         self.stop()
         self.start()
 
     def is_running(self) -> bool:
-        return self._process is not None and self._process.poll() is None
+        if self._process is not None and self._process.poll() is None:
+            return True
+        # §3 M9: a verified orphan from a previous life IS this core
+        # running (with a stale config) — report it honestly instead
+        # of "down" while traffic flows through it.
+        return self._verified_orphan_pid() is not None
 
     def version(self) -> str | None:
         if not self._executable.is_file():
@@ -251,11 +422,44 @@ class StandaloneXrayBackend:
         result: dict[str, dict[str, Any]] = {}
         for row in self._read().get("inbounds", []):
             stream = row.get("streamSettings") or {}
+            _tls = stream.get("tlsSettings") or {}
+            _alpn = _tls.get("alpn") or []
+            _sni = _tls.get("serverName")
             result[str(row["tag"])] = {
                 "tag": row["tag"], "protocol": row.get("protocol"),
                 "port": row.get("port"), "network": stream.get("network", "tcp"),
                 "tls": stream.get("security", "none"),
-                "host": [], "sni": [], "path": "", "header_type": "",
+                "sni": [_sni] if _sni else [],
+                "path": _inbound_path(row, stream),
+                "host": _inbound_hosts(row, stream),
+                "mode": ((stream.get("xhttpSettings") or {}).get("mode")
+                         or "") if stream.get("network") in
+                        ("xhttp", "splithttp") else "",
+                "extra": _xhttp_extra(stream),
+                "masque_address": ((row.get("settings") or {}).get("address")
+                                   if row.get("protocol") == "masque"
+                                   else None),
+                "masque_mtu": ((row.get("settings") or {}).get("mtu")
+                               if row.get("protocol") == "masque"
+                               else None),
+                "header_type": "",
+                # NaiveProxy's wire lives in the PROTOCOL settings (the
+                # core forces its transport from there); delivery needs
+                # it to pick naive+https vs naive+quic.
+                "naive_network": (
+                    (row.get("settings") or {}).get("network") or "tcp"
+                    if row.get("protocol") == "naive" else None),
+                # MASQUE wire = ALPN; path rides masqueSettings.
+                "masque_mode": (
+                    "both" if ("h3" in _alpn and "h2" in _alpn)
+                    else "h2" if "h2" in _alpn else "h3"
+                ) if row.get("protocol") == "masque" else None,
+                # VLESS Encryption client string + XDRIVE settings —
+                # node-side delivery needs exactly what the master
+                # catalog derives (app/xray/config.py).
+                "vless_encryption": _vless_client_encryption(row),
+                "xdrive": (dict(stream.get("xdriveSettings") or {})
+                           if stream.get("network") == "xdrive" else None),
             }
         return result
 
@@ -307,7 +511,16 @@ class StandaloneXrayBackend:
                 raise CoreError(f"xray inbound '{tag}' does not serve {protocol}")
             clients = inbound.setdefault("settings", {}).setdefault("clients", [])
             clients[:] = [row for row in clients if row.get("email") != email]
-            clients.append({**settings, "email": email})
+            if protocol == "masque":
+                # JSON users are {email, pass}, not {email, password}.
+                clients.append({"email": email,
+                                "pass": settings.get("password", "")})
+            elif protocol == "hysteria":
+                # JSON users are {email, auth}, not {email, password}.
+                clients.append({"email": email,
+                                "auth": settings.get("password", "")})
+            else:
+                clients.append({**settings, "email": email})
         self._mutate(add)
 
     def remove_user(self, tag: str, email: str) -> None:

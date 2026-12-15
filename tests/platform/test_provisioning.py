@@ -613,3 +613,53 @@ def test_grant_save_with_dangling_tags_repairs_instead_of_422(runtime, monkeypat
         acc = [a for a in runtime.users.accounts_of(pid) if a["core_id"] == "rec-one"][0]
         assert acc["settings"]["inbound_tags"] == ["wg-new"]
     asyncio.run(_go())
+
+
+def test_accountless_protocol_never_provisioned_or_default_granted(
+        runtime, monkeypatch):
+    """Regression (GRE closure): a site-to-site inbound (GRE) rides along
+    in the default "all" grant and in explicit selections, but it has no
+    per-user accounts — provisioning must skip it instead of letting the
+    driver's refusal hard-fail the whole user creation."""
+    from app.cores.types import Capability, CoreMetadata
+    from app.platform import api_defaults, provisioning
+
+    class IpsecRecorder(RecordingDriver):
+        metadata = CoreMetadata(
+            id="rec-ipsec", name="Recorder IPsec",
+            protocols=["ikev2", "gre"],
+            accountless_protocols={"gre"},
+            capabilities={Capability.USER_MANAGEMENT,
+                          Capability.SUSPEND_RESUME})
+
+        async def create_account(self, account) -> None:
+            if account.protocol == "gre":
+                raise RuntimeError(
+                    "GRE is site-to-site: it has no per-user accounts")
+            await super().create_account(account)
+
+    driver = IpsecRecorder()
+    runtime.core_manager.attach("rec-ipsec", driver, enabled=True)
+    _stub_catalog(monkeypatch, _catalog(
+        ("rec-ipsec", "ikev2", ["ikev2-default"]),
+        ("rec-ipsec", "gre", ["gre-site-a"]),
+    ))
+
+    async def scenario():
+        # default "all" grant: the GRE tag must not be offered at all
+        grants = await api_defaults.default_core_access(runtime)
+        assert grants == {"rec-ipsec": ["ikev2-default"]}
+
+        user = LegacyUser("plainuser", user_id=21)
+        pid = await provisioning.sync_platform_user(runtime, user)
+        # explicit grant naming BOTH tags (dashboard pre-selection):
+        # succeeds, provisions only the IKEv2 account
+        await provisioning.apply_grants(
+            runtime, user, pid,
+            {"rec-ipsec": ["ikev2-default", "gre-site-a"]})
+        assert driver.created == ["21.plainuser.ikev2"]
+        accounts = runtime.users.accounts_of(pid)
+        assert [(a["core_id"], a["protocol"]) for a in accounts] == [
+            ("rec-ipsec", "ikev2")]
+
+    asyncio.run(scenario())

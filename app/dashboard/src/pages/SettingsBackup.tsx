@@ -21,13 +21,19 @@ interface ServiceSettings {
   enabled: boolean; schedule: string; cron: string; at_hour: number; at_minute: number;
   weekday: number; chat_id: string; bot_token: string; has_token: boolean;
   include_logs: boolean; keep: number; caption: string; description: string;
+  timezone: string;
   next_run_at: number | null; telegram_max_bytes: number;
 }
 interface ServiceState {
   last_run_at: number | null; last_status: string; last_size_bytes: number;
   last_archive: string; last_error: string; delivered: boolean;
+  last_warning?: string; delivery_source?: string;
+  integrity_ok?: boolean | null; archive_sha256?: string;
 }
-interface ServicePayload { settings: ServiceSettings; state: ServiceState }
+interface ServiceDelivery { source: string; configured: boolean; chat_id: string }
+interface ServicePayload {
+  settings: ServiceSettings; state: ServiceState; delivery?: ServiceDelivery;
+}
 interface RestoreReport {
   source: string; dry_run: boolean; ok: boolean; steps: string[]; warnings: string[];
   notes?: string[];
@@ -39,16 +45,21 @@ const SOURCES = [
   { id: "marzban", label: "Marzban" },
   { id: "pasarguard", label: "Pasarguard" },
   { id: "3x-ui", label: "3x-ui" },
+  { id: "rebecca", label: "Rebecca (.rbbackup)" },
 ] as const;
 
 const SCHEDULES = [
-  { id: "hourly", label: "hourly" },
-  { id: "daily", label: "daily" },
-  { id: "weekly", label: "weekly" },
-  { id: "cron", label: "custom cron" },
+  { id: "daily", label: "backupService.daily" },
+  { id: "hourly", label: "backupService.hourly" },
+  { id: "weekly", label: "backupService.weekly" },
+  { id: "cron", label: "backupService.cron" },
 ] as const;
 
-const WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+const WEEKDAYS = [
+  "backupService.wd0", "backupService.wd1", "backupService.wd2",
+  "backupService.wd3", "backupService.wd4", "backupService.wd5",
+  "backupService.wd6",
+] as const;
 
 function humanBytes(bytes: number): string {
   const units = ["B", "KB", "MB", "GB"];
@@ -111,16 +122,16 @@ export default function SettingsBackup() {
 
   const testService = useMutation({
     mutationFn: () => api.post("/zagros/backup/service/test", {}),
-    onSuccess: () => toast.ok("test message delivered"),
+    onSuccess: () => toast.ok(t("backupService.testOk")),
     onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
   });
 
   const runService = useMutation({
-    mutationFn: () => api.post<{ ok: boolean; archive?: string; delivered?: boolean; reason?: string }>(
+    mutationFn: () => api.post<{ ok: boolean; archive?: string; delivered?: boolean; reason?: string; warning?: string }>(
       "/zagros/backup/service/run", {}),
     onSuccess: (data) => {
-      if (data.delivered) toast.ok(`delivered: ${data.archive}`);
-      else toast.error(data.reason || "backup created but not delivered");
+      if (data.delivered) toast.ok(`${t("backupService.runNowOk")}: ${data.archive}`);
+      else toast.error(data.warning || data.reason || t("backupService.runNowLocal"));
       invalidate();
     },
     onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
@@ -172,7 +183,7 @@ export default function SettingsBackup() {
         />
         <div className="flex flex-wrap items-center gap-2">
           <Button onClick={() => create.mutate()} loading={create.isPending}>
-            <DatabaseBackup size={14} />take backup
+            <DatabaseBackup size={14} />{t("backupService.takeNow")}
           </Button>
           <Button variant="secondary" onClick={() => runService.mutate()} loading={runService.isPending}>
             <Send size={14} />{t("run scheduled job now")}</Button>
@@ -181,73 +192,122 @@ export default function SettingsBackup() {
       </Card>
 
       <Card>
-        <CardHeader title={t("settings.backup.service")} subtitle={t("build an archive on a schedule and send it to Telegram")} />
+        <CardHeader title={t("settings.backup.service")} subtitle={t("backupService.subtitle")} />
         {service.isLoading || !settings ? <Skeleton className="h-56" /> : (
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="flex items-center gap-2.5 text-sm text-content-2 sm:col-span-2">
-              <Switch checked={settings.enabled} onChange={(v) => setForm({ ...settings, enabled: v })} label={t("enabled")} />{t("enabled")}</label>
-            <Field label="schedule">
+              <Switch checked={settings.enabled} onChange={(v) => setForm({ ...settings, enabled: v })} label={t("backupService.enabled")} />{t("backupService.enabled")}</label>
+
+            {/* Delivery goes through the alert bot — say so plainly, and
+                warn (not silently skip) when it is not configured. */}
+            {service.data?.delivery?.source === "alert_bot" ? (
+              <p className="rounded-lg border border-ok/40 bg-ok-soft px-3 py-2 text-[12px] leading-5 text-content-2 sm:col-span-2">
+                ✅ {t("backupService.deliveryAlertBot")}
+              </p>
+            ) : service.data?.delivery?.source === "backup_bot" ? (
+              <p className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12px] leading-5 text-content-2 sm:col-span-2">
+                {t("backupService.deliveryLegacy")}
+              </p>
+            ) : (
+              <p className="rounded-lg border border-warn/40 bg-warn-soft px-3 py-2 text-[12px] leading-5 text-content-2 sm:col-span-2">
+                ⚠️ {t("backupService.deliveryNone")}
+              </p>
+            )}
+
+            <Field label={t("backupService.schedule")}>
               <Select value={settings.schedule} onChange={(e) => setForm({ ...settings, schedule: e.target.value })}>
-                {SCHEDULES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+                {SCHEDULES.map((s) => <option key={s.id} value={s.id}>{t(s.label)}</option>)}
               </Select>
             </Field>
             {settings.schedule === "cron" ? (
-              <Field label={t("cron (UTC)")} hint={t("minute hour day month weekday")}>
+              <Field label={t("backupService.cron")} hint="minute hour day month weekday">
                 <Input value={settings.cron} onChange={(e) => setForm({ ...settings, cron: e.target.value })} dir="ltr" placeholder="0 3 * * *" />
               </Field>
             ) : (
-              <Field label={t("at (UTC)")}>
-                <div className="flex items-center gap-2">
-                  <Input type="number" min={0} max={23} value={settings.at_hour} onChange={(e) => setForm({ ...settings, at_hour: Number(e.target.value) })} dir="ltr" />
+              <Field label={t("backupService.at")} hint={t("backupService.atHint")}>
+                <div className="flex items-center gap-2" dir="ltr">
+                  <Input type="number" min={0} max={23} value={settings.at_hour} onChange={(e) => setForm({ ...settings, at_hour: Number(e.target.value) })} />
                   <span className="text-content-3">:</span>
-                  <Input type="number" min={0} max={59} value={settings.at_minute} onChange={(e) => setForm({ ...settings, at_minute: Number(e.target.value) })} dir="ltr" />
+                  <Input type="number" min={0} max={59} value={settings.at_minute} onChange={(e) => setForm({ ...settings, at_minute: Number(e.target.value) })} />
                 </div>
               </Field>
             )}
+            <Field label={t("backupService.timezone")}>
+              <Select value={settings.timezone || "Asia/Tehran"} onChange={(e) => setForm({ ...settings, timezone: e.target.value })}>
+                <option value="Asia/Tehran">{t("backupService.tzTehran")}</option>
+                <option value="UTC">{t("backupService.tzUtc")}</option>
+                {settings.timezone && !["Asia/Tehran", "UTC"].includes(settings.timezone) && (
+                  <option value={settings.timezone}>{settings.timezone}</option>
+                )}
+              </Select>
+            </Field>
             {settings.schedule === "weekly" && (
-              <Field label="weekday">
+              <Field label={t("backupService.weekday")}>
                 <Select value={String(settings.weekday)} onChange={(e) => setForm({ ...settings, weekday: Number(e.target.value) })}>
-                  {WEEKDAYS.map((day, index) => <option key={day} value={String(index)}>{day}</option>)}
+                  {WEEKDAYS.map((day, index) => <option key={day} value={String(index)}>{t(day)}</option>)}
                 </Select>
               </Field>
             )}
-            <Field label={t("Telegram chat id")} hint={t("numeric — e.g. -1001234567890")}>
-              <Input value={settings.chat_id} onChange={(e) => setForm({ ...settings, chat_id: e.target.value })} dir="ltr" />
+            <Field label={t("backupService.keep")} hint={t("backupService.keepHint")}>
+              <Input type="number" min={0} max={365} value={settings.keep} onChange={(e) => setForm({ ...settings, keep: Number(e.target.value) })} dir="ltr" />
             </Field>
-            <Field label={t("bot token")} hint={settings.has_token ? "stored — type a new one to replace it; blank keeps it" : "from @BotFather"}>
-              <Input type="text" value={tokenDraft}
-                onChange={(e) => { setTokenDraft(e.target.value); setForm({ ...settings, bot_token: e.target.value }); }}
-                placeholder={settings.has_token ? "stored — blank keeps it" : "123456:AA…"} dir="ltr" autoComplete="off" />
-            </Field>
-            <Field label={t("archives kept")} hint={t("older ones are pruned")}>
-              <Input type="number" min={0} value={settings.keep} onChange={(e) => setForm({ ...settings, keep: Number(e.target.value) })} dir="ltr" />
-            </Field>
-            <Field label={t("Telegram caption")} hint={t("short label sent with every backup — e.g. Tehran main panel")}>
+            <Field label={t("backupService.caption")} hint={t("backupService.captionHint")}>
               <Input value={settings.caption} maxLength={200} onChange={(e) => setForm({ ...settings, caption: e.target.value })} />
             </Field>
-            <Field label={t("Telegram description")} hint={t("extra note under the caption — helps tell multiple panels apart")}>
+            <Field label={t("backupService.description")} hint={t("backupService.descriptionHint")}>
               <Input value={settings.description} maxLength={700} onChange={(e) => setForm({ ...settings, description: e.target.value })} />
             </Field>
             <label className="flex items-center gap-2.5 text-sm text-content-2">
-              <Switch checked={settings.include_logs} onChange={(v) => setForm({ ...settings, include_logs: v })} label={t("include logs")} />{t("include logs")}</label>
-            {settings.enabled && (
+              <Switch checked={settings.include_logs} onChange={(v) => setForm({ ...settings, include_logs: v })} label={t("backupService.includeLogs")} />{t("backupService.includeLogs")}</label>
+
+            {/* Legacy dedicated bot: collapsed, optional, never required. */}
+            <details className="sm:col-span-2">
+              <summary className="cursor-pointer text-[12px] text-content-3">{t("backupService.legacyBot")}</summary>
+              <p className="mt-1 text-[11.5px] leading-5 text-content-3">{t("backupService.legacyBotHint")}</p>
+              <div className="mt-2 grid gap-3 sm:grid-cols-2">
+                <Field label={t("Telegram chat id")} hint={t("numeric — e.g. -1001234567890")}>
+                  <Input value={settings.chat_id} onChange={(e) => setForm({ ...settings, chat_id: e.target.value })} dir="ltr" />
+                </Field>
+                <Field label={t("bot token")} hint={settings.has_token ? "stored — type a new one to replace it; blank keeps it" : "from @BotFather"}>
+                  <Input type="text" value={tokenDraft}
+                    onChange={(e) => { setTokenDraft(e.target.value); setForm({ ...settings, bot_token: e.target.value }); }}
+                    placeholder={settings.has_token ? "stored — blank keeps it" : "123456:AA…"} dir="ltr" autoComplete="off" />
+                </Field>
+              </div>
+            </details>
+
+            {settings.enabled && settings.next_run_at && (
               <p className="text-[11.5px] text-content-3 sm:col-span-2">
-                next run: {when(settings.next_run_at)} · effective schedule:{" "}
-                <code className="rounded bg-surface px-1 py-0.5" dir="ltr">{settings.cron}</code> (UTC)
+                {t("backupService.nextRun")}: {when(settings.next_run_at)}
               </p>
             )}
             <div className="flex flex-wrap gap-2 sm:col-span-2">
-              <Button variant="secondary" onClick={() => saveService.mutate()} loading={saveService.isPending}>save</Button>
-              <Button variant="ghost" onClick={() => testService.mutate()} loading={testService.isPending}>{t("send test message")}</Button>
+              <Button variant="secondary" onClick={() => saveService.mutate()} loading={saveService.isPending}>{t("common.save")}</Button>
+              <Button variant="ghost" onClick={() => testService.mutate()} loading={testService.isPending}>{t("backupService.test")}</Button>
             </div>
             {service.data?.state?.last_status && (
-              <p className="text-[11.5px] text-content-3 sm:col-span-2">
-                last run: {when(service.data.state.last_run_at)}{" "}
-                <Badge tone={service.data.state.last_status === "ok" ? "ok" : "warn"}>
-                  {service.data.state.delivered ? "delivered" : service.data.state.last_status}
-                </Badge>
-                {service.data.state.last_error && ` — ${service.data.state.last_error}`}
-              </p>
+              <div className="space-y-1 text-[11.5px] text-content-3 sm:col-span-2">
+                <p>
+                  {t("backupService.lastRun")}: {when(service.data.state.last_run_at)}{" "}
+                  <Badge tone={service.data.state.delivered ? "ok" : "warn"}>
+                    {service.data.state.delivered ? t("backupService.delivered") : t("backupService.keptLocal")}
+                  </Badge>{" "}
+                  {service.data.state.integrity_ok != null && (
+                    <Badge tone={service.data.state.integrity_ok ? "ok" : "warn"}>
+                      {service.data.state.integrity_ok ? t("backupService.integrityOk") : t("backupService.integrityBad")}
+                    </Badge>
+                  )}
+                  {service.data.state.last_archive && (
+                    <span dir="ltr"> {service.data.state.last_archive}</span>
+                  )}
+                </p>
+                {service.data.state.last_warning && (
+                  <p className="text-warn">⚠️ {service.data.state.last_warning}</p>
+                )}
+                {!service.data.state.last_warning && service.data.state.last_error && (
+                  <p>{service.data.state.last_error}</p>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -297,7 +357,7 @@ export default function SettingsBackup() {
           <input
             ref={fileInput}
             type="file"
-            accept=".tar.gz,.tgz,.tar,.zip,.db,.sqlite,.sqlite3,.sql"
+            accept=".tar.gz,.tgz,.tar,.zip,.db,.sqlite,.sqlite3,.sql,.rbbackup"
             className="hidden"
             onChange={(e) => { const file = e.target.files?.[0]; if (file) upload.mutate(file); e.target.value = ""; }}
           />
@@ -306,8 +366,9 @@ export default function SettingsBackup() {
               <Upload size={14} />choose backup
             </Button>
             <p className="text-[11px] text-content-3">
-              a Zagros/Marzban archive (.tar.gz or .zip), a bare database (.db/.sqlite),
-              or a SQL dump (.sql) — Marzban&apos;s own backup is a .sql inside a .zip.
+              a Zagros/Marzban archive (.tar.gz or .zip), a Rebecca backup (.rbbackup),
+              a bare database (.db/.sqlite), or a SQL dump (.sql) — Marzban&apos;s own
+              backup is a .sql inside a .zip.
             </p>
             <Button variant="secondary" onClick={() => inspect.mutate()} disabled={!staged} loading={inspect.isPending}>
               inspect

@@ -55,6 +55,11 @@ class DeliveryArtifact(BaseModel):
     fields: list[DeliveryField] = Field(default_factory=list)
     qr: bool = False                      # portal renders an inline QR of `content`
     note: str | None = None               # NOTE body or per-artifact hint
+    # Block C (C-1): which inbound produced this artifact, when the
+    # driver emits several inbounds inside ONE merged section (the xray
+    # driver). Tagless artifacts keep the section's own ``inbound_tag``.
+    # Default None = every pre-C-1 consumer sees identical shapes.
+    inbound_tag: str | None = None
 
     def validate_shape(self) -> None:
         """Shape contract, enforced by the conformance tests."""
@@ -79,6 +84,11 @@ class DeliverySection(BaseModel):
     # tagless single-inbound presenters (the engine applies the only
     # defined tag unambiguously then).
     inbound_tag: str | None = None
+    # The listener's real transport ("udp" / "tcp" / ...) when it is a
+    # property of the inbound rather than of the protocol (OpenVPN serves
+    # either). The portal's remark template renders it verbatim; ``None``
+    # falls back to the engine's per-protocol transport map.
+    transport: str | None = None
 
 
 class DeliveryProfile(BaseModel):
@@ -179,6 +189,21 @@ def _transport_params(transport: dict[str, Any], network: str,
         if isinstance(host, list):
             host = host[0] if host else None
         params["host"] = host
+    elif network in ("xhttp", "splithttp"):
+        # XHTTP: without path/host/mode/extra the client dials the
+        # listener root in auto mode — a different (dead) endpoint
+        # whenever the inbound is configured otherwise.
+        params["path"] = transport.get("path") or "/"
+        host = (transport.get("headers") or {}).get("Host") or transport.get("host")
+        if isinstance(host, list):
+            host = host[0] if host else None
+        params["host"] = host
+        params["mode"] = transport.get("mode")
+        extra = transport.get("extra")
+        if isinstance(extra, dict) and extra:
+            params["extra"] = json.dumps(extra, separators=(",", ":"))
+        elif extra:
+            params["extra"] = extra
     elif network == "grpc":
         params["serviceName"] = transport.get("service_name")
     elif network == "http":
@@ -196,6 +221,14 @@ def _transport_params(transport: dict[str, Any], network: str,
         if isinstance(host, list):
             host = host[0] if host else None
         params["host"] = host
+    elif network == "xdrive":
+        # No standard XDRIVE link exists. Emit both de-facto shapes:
+        # extra=<xdriveSettings JSON> (mihomo forks, with service/
+        # remoteFolder/secrets alongside) and xdrive=<same JSON>
+        # (hiddify ray2sing). The Xray JSON subscription is primary.
+        from app.xray.vlessenc import xdrive_link_params
+
+        params.update(xdrive_link_params(transport.get("xdrive") or {}))
 
 
 def _tcp_http_header(transport: dict[str, Any], network: str) -> bool:
@@ -226,7 +259,10 @@ def share_url_for_outbound(outbound: dict[str, Any], remark: str) -> str:
         if not uuid:
             raise ShareLinkError("vless outbound lacks uuid")
         params: dict[str, Any] = {
-            "type": network, "encryption": "none",
+            "type": network,
+            # VLESS Encryption client string when the inbound requires
+            # it, else the classic none (v2rayNG/Hiddify/Streisand).
+            "encryption": outbound.get("encryption") or "none",
         }
         if tls.get("enabled"):
             reality = tls.get("reality") or {}
@@ -244,6 +280,7 @@ def share_url_for_outbound(outbound: dict[str, Any], remark: str) -> str:
             params["security"] = "none"
         if outbound.get("flow"):
             params["flow"] = outbound["flow"]
+        # no packetEncoding: native UDP, xudp HOL-blocks game packets
         _transport_params(transport, network, params)
         return f"vless://{uuid}@{server}:{port}?{_query(params)}#{tag}"
 
@@ -303,6 +340,15 @@ def share_url_for_outbound(outbound: dict[str, Any], remark: str) -> str:
         userinfo = base64.urlsafe_b64encode(
             f"{method}:{password}".encode("utf-8")
         ).decode("ascii").rstrip("=")
+        st = outbound.get("shadowtls") or {}
+        if st.get("host") and st.get("password"):
+            # SIP003 shadow-tls plugin form — the encoding Hiddify /
+            # mihomo / sing-box-based apps import for ShadowTLS v3
+            # (v2rayNG has no ShadowTLS support at all).
+            plugin = (f"shadow-tls;host={st['host']};"
+                      f"password={st['password']};version=3")
+            return (f"ss://{userinfo}@{server}:{port}"
+                    f"?plugin={quote(plugin, safe='')}#{tag}")
         return f"ss://{userinfo}@{server}:{port}#{tag}"
 
     if otype == "hysteria2":
@@ -321,6 +367,20 @@ def share_url_for_outbound(outbound: dict[str, Any], remark: str) -> str:
             params["alpn"] = tls.get("alpn")
         if tls.get("insecure"):
             params["insecure"] = "1"
+        # Port hopping: only emitted when the inbound actually
+        # configures a hopping range (server_ports/mport) — a bare
+        # mport with no server-side redirect would break the link.
+        mport = outbound.get("mport") or outbound.get("port_hopping")
+        if not mport and outbound.get("server_ports"):
+            mport = ",".join(str(x) for x in outbound["server_ports"])
+        if mport:
+            params["mport"] = mport
+        # Task D: no caps by default (BBR, mirror known-good);
+        # only explicit operator caps are delivered, as given.
+        if int(outbound.get("up_mbps") or 0) > 0:
+            params["upmbps"] = int(outbound["up_mbps"])
+        if int(outbound.get("down_mbps") or 0) > 0:
+            params["downmbps"] = int(outbound["down_mbps"])
         return f"hy2://{quote(str(password), safe='')}@{server}:{port}?{_query(params)}#{tag}"
 
     if otype == "tuic":
@@ -328,7 +388,8 @@ def share_url_for_outbound(outbound: dict[str, Any], remark: str) -> str:
         if not uuid or password is None:
             raise ShareLinkError("tuic outbound lacks uuid/password")
         params = {"congestion_control": outbound.get("congestion_control") or "bbr",
-                  "udp_relay_mode": "native"}
+                  "udp_relay_mode": "native", "alpn": "h3",
+                  "zero_rtt_handshake": "1"}
         if tls.get("server_name"):
             params["sni"] = tls.get("server_name")
         if tls.get("alpn"):
@@ -354,13 +415,17 @@ def share_url_for_outbound(outbound: dict[str, Any], remark: str) -> str:
 
     if otype == "naive":
         # NaïveProxy proxy URL: naive+https://user:pass@host:port#name
-        # (the TLS name IS the host; there is no separate SNI parameter)
+        # (the TLS name IS the host; there is no separate SNI parameter).
+        # A udp-only wire is HTTP/3 over QUIC and must say so
+        # (naive+quic://); tcp and tcp,udp both advertise https — the
+        # same rule the patched core's own link generator uses.
         username, password = outbound.get("username"), outbound.get("password")
         if not username or password is None:
             raise ShareLinkError("naive outbound lacks username/password")
         host = (tls.get("server_name") or server) if tls.get("enabled") else server
         auth = quote(str(username), safe="") + ":" + quote(str(password), safe="")
-        return f"naive+https://{auth}@{host}:{port}#{tag}"
+        scheme = "naive+quic" if outbound.get("network") == "udp" else "naive+https"
+        return f"{scheme}://{auth}@{host}:{port}#{tag}"
 
     if otype in ("socks", "http", "mixed"):
         # plain proxy URLs (what v2rayN/Nekoray/Streisand/Shadowrocket import):
@@ -376,6 +441,27 @@ def share_url_for_outbound(outbound: dict[str, Any], remark: str) -> str:
         else:
             scheme = "socks5"
         return f"{scheme}://{auth}@{server}:{port}#{tag}"
+
+    if otype == "snell":
+        # snell://psk@host:port?version=4&userkey=…&obfs=http&obfs-host=…
+        # (the de-facto URI shape; userkey is the sing-box multi-user
+        # extension — clients without it cannot auth here, which the
+        # delivery note states plainly).
+        psk = outbound.get("psk")
+        if not psk:
+            raise ShareLinkError("snell outbound lacks psk")
+        # Real client wire version: the sing-box server runs v5 but
+        # speaks the v4 wire and its own outbound carries version=4;
+        # hardcoding 5 made every app reject the link as unsupported.
+        params = {"version": str(outbound.get("version") or 4)}
+        if outbound.get("userkey"):
+            params["userkey"] = outbound["userkey"]
+        if outbound.get("obfs_mode"):
+            params["obfs"] = outbound["obfs_mode"]
+            if outbound.get("obfs_host"):
+                params["obfs-host"] = outbound["obfs_host"]
+        return (f"snell://{quote(str(psk), safe='')}@{server}:{port}"
+                f"?{_query(params)}#{tag}")
 
     raise ShareLinkError(f"no share-link encoding implemented for '{otype}'")
 
@@ -440,6 +526,7 @@ def profile_from_client_config(
         protocol=config.protocol,
         title=config.display_name or config.protocol,
         engine=config.engine,
+        inbound_tag=config.inbound_tag,
     )
     profile = DeliveryProfile(core_id=config.core_id, sections=[section])
     base_name = account.username if account is not None else "config"
@@ -461,7 +548,7 @@ def profile_from_client_config(
         return profile
 
     fmt = payload.get("format")
-    if fmt == "share-url":
+    if fmt == "share-url" or payload.get("url"):
         section.artifacts.append(DeliveryArtifact(
             kind=ArtifactKind.LINK, label=config.display_name or config.protocol,
             content=str(payload["url"]), qr=True,

@@ -88,6 +88,10 @@ class XRayConfig(dict):
         forced_policies = {
             "levels": {
                 "0": {
+                    # 1 MB per-connection buffer (default 4 KB starved
+                    # throughput at high RTT); longer idle for tunnels.
+                    "bufferSize": 1024,
+                    "connIdle": 300,
                     "statsUserUplink": True,
                     "statsUserDownlink": True,
                     # Xray >= 24.11 tracks distinct active source IPs per
@@ -97,8 +101,8 @@ class XRayConfig(dict):
                 }
             },
             "system": {
-                "statsInboundDownlink": False,
-                "statsInboundUplink": False,
+                "statsInboundDownlink": True,
+                "statsInboundUplink": True,
                 "statsOutboundDownlink": True,
                 "statsOutboundUplink": True
             }
@@ -177,6 +181,53 @@ class XRayConfig(dict):
                 "is_fallback": False
             }
 
+            if inbound["protocol"] == "masque":
+                # MASQUE's wire is ALPN in tlsSettings (h3=HTTP/3/UDP,
+                # h2=HTTP/2/TCP, both=same port both wires); delivery
+                # and listener claims need the mode + CONNECT-IP path.
+                stream = inbound.get("streamSettings") or {}
+                alpn = ((stream.get("tlsSettings") or {}).get("alpn")
+                        or [])
+                settings["masque_mode"] = (
+                    "both" if ("h3" in alpn and "h2" in alpn)
+                    else "h2" if "h2" in alpn else "h3")
+                settings["path"] = (
+                    (stream.get("masqueSettings") or {}).get("path")
+                    or "/.well-known/masque/ip/*/*/")
+                settings["alpn"] = ",".join(alpn)
+                # Tunnel pool/MTU complete the client profile.
+                settings["masque_address"] = (
+                    inbound["settings"].get("address"))
+                settings["masque_mtu"] = inbound["settings"].get("mtu")
+
+            if inbound["protocol"] == "naive":
+                # NaiveProxy's wire (tcp=H2 / udp=H3 / tcp,udp=both) lives
+                # in the PROTOCOL settings — the stream network is the
+                # forced "naive" transport. Delivery needs the wire to
+                # pick naive+https vs naive+quic.
+                settings["naive_network"] = (
+                    inbound["settings"].get("network") or "tcp")
+
+            if inbound["protocol"] == "vless":
+                # VLESS Encryption: the client string is derived from
+                # the stored decryption (X25519 auth) or carried in
+                # settings.encryption (ML-KEM auth, operator-pasted).
+                # XDRIVE settings ride along for delivery.
+                decryption = str(
+                    inbound["settings"].get("decryption") or "none")
+                if decryption != "none":
+                    from app.xray.vlessenc import (
+                        client_encryption_from_decryption)
+
+                    settings["vless_encryption"] = (
+                        inbound["settings"].get("encryption")
+                        or client_encryption_from_decryption(decryption)
+                        or "")
+                stream = inbound.get("streamSettings") or {}
+                if stream.get("network") == "xdrive":
+                    settings["xdrive"] = dict(
+                        stream.get("xdriveSettings") or {})
+
             # port settings
             try:
                 settings['port'] = inbound['port']
@@ -208,6 +259,13 @@ class XRayConfig(dict):
                     # settings['fp']
                     # settings['alpn']
                     settings['tls'] = 'tls'
+                    # The configured serverName is the name clients must
+                    # send (MASQUE/naive TLS identity); cert SANs follow.
+                    # Without this a self-signed wizard cert (no useful
+                    # SAN) delivered the bare IP as SNI.
+                    _server_name = (tls_settings or {}).get('serverName')
+                    if _server_name:
+                        settings['sni'].append(_server_name)
                     for certificate in tls_settings.get('certificates', []):
 
                         if certificate.get("certificateFile", None):
@@ -439,10 +497,27 @@ class XRayConfig(dict):
                         if excluded_inbound_tags and inbound['tag'] in excluded_inbound_tags:
                             continue
 
-                        client = {
-                            "email": f"{user_id}.{username}",
-                            **settings
-                        }
+                        if proxy_type == "hysteria":
+                            # Hysteria JSON users are {email, auth};
+                            # stored settings spell it "password".
+                            client = {
+                                "email": f"{user_id}.{username}",
+                                "auth": settings.get("password", ""),
+                            }
+                        elif proxy_type == "masque":
+                            # MASQUE JSON users are {email, pass}; the
+                            # stored settings spell it "password" like
+                            # every other protocol. The email is the
+                            # Basic username + stats identity.
+                            client = {
+                                "email": f"{user_id}.{username}",
+                                "pass": settings.get("password", ""),
+                            }
+                        else:
+                            client = {
+                                "email": f"{user_id}.{username}",
+                                **settings
+                            }
 
                         # XTLS currently only supports transmission methods of TCP and mKCP
                         if client.get('flow') and (
@@ -491,7 +566,13 @@ class XRayConfig(dict):
                         "protocol": "freedom",
                         "settings": {},
                         "streamSettings": {
-                            "sockopt": {"mark": mark_for_user(user_id)}
+                            "sockopt": {
+                                "mark": mark_for_user(user_id),
+                                "tcpFastOpen": True,
+                                "tcpKeepAliveIdle": 30,
+                                "tcpKeepAliveInterval": 15,
+                                "tcpUserTimeout": 30000,
+                            }
                         },
                     })
                     known_tags.add(tag)

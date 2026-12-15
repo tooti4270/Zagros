@@ -343,6 +343,82 @@ class FakePptpBackend:
 
 
 # ---------------------------------------------------------------------- #
+# IPsec family / strongSwan (IKEv2 + GRE)                                #
+# ---------------------------------------------------------------------- #
+
+class FakeStrongSwanBackend:
+    def __init__(self, work_dir: str):
+        self.work_dir = work_dir
+        self.running = False
+        self.configured = None
+        self.killed = []
+        self.pki = {"ca_crt": "CA", "server_crt": "SRV", "server_key": "KEY",
+                    "ca_key": "CAKEY"}
+
+    def install_packages(self): return "installed"
+    def verify_installation(self): return None
+    def ensure_pki(self, server_id): return {"ca_crt": "CA", "server_crt": "SRV"}
+    def read_pki(self): return dict(self.pki)
+    def store_pki(self, material):
+        self.pki.update(material)
+        return sorted(material)
+    def configure(self, conf, material): self.configured = (conf, material)
+    def load_config(self): return None
+    def start(self): self.running = True
+    def stop(self): self.running = False
+    def purge(self): self.running = False
+    def is_running(self): return self.running
+    def version(self): return "5.9.14"
+    def metrics(self):
+        from app.cores.types import CoreMetrics
+        return CoreMetrics()
+    def logs(self, tail=200): return []
+    def list_sessions(self): return []
+    def terminate_account(self, account_id): self.killed.append(account_id)
+    def ensure_gre_tunnel(self, spec): return None
+    def remove_gre_tunnel(self, tag): return None
+    def gre_counters(self, tag): return None
+    def gre_is_up(self, tag): return False
+
+
+# ---------------------------------------------------------------------- #
+# OpenConnect / ocserv                                                   #
+# ---------------------------------------------------------------------- #
+
+class FakeOpenConnectBackend:
+    def __init__(self, work_dir: str):
+        import os
+        self.work_dir = work_dir
+        self.passwd_path = os.path.join(work_dir, "ocpasswd")
+        self.socket_path = os.path.join(work_dir, "ocserv.sock")
+        self.occtl_socket_path = os.path.join(work_dir, "occtl.sock")
+        self.pid_path = os.path.join(work_dir, "ocserv.pid")
+        self.hook_path = os.path.join(work_dir, "disconnect-hook.py")
+        self.accounting_path = os.path.join(work_dir, "accounting.sqlite3")
+        self.running = False
+        self.configured = None
+        self.disconnected = []
+
+    def install_packages(self): return "installed"
+    def verify_installation(self): return None
+    def ensure_server_cert(self, server_id):
+        return {"cert_path": "/srv/server.crt", "key_path": "/srv/server.key"}
+    def hash_password(self, password): return "$6$fakesalt$" + password[::-1]
+    def configure(self, config, passwd, hook): self.configured = (config, passwd, hook)
+    def start(self): self.running = True
+    def stop(self): self.running = False
+    def purge(self): self.running = False
+    def is_running(self): return self.running
+    def version(self): return "1.3.0"
+    def metrics(self):
+        from app.cores.types import CoreMetrics
+        return CoreMetrics()
+    def logs(self, tail=200): return []
+    def sessions(self): return []
+    def disconnect_account(self, account_id): self.disconnected.append(account_id)
+
+
+# ---------------------------------------------------------------------- #
 # mtproto (f-release-fix: v1.1.1 contract wiring)                        #
 # ---------------------------------------------------------------------- #
 class FakeMtprotoBackend:
@@ -400,3 +476,346 @@ class FakeMtprotoBackend:
 
     def _client_modes(self, inbound) -> tuple:
         return ({"classic", "secure", "tls"}, "www.google.com")
+
+
+# ---------------------------------------------------------------------- #
+# mieru / trusttunnel (cores expansion: managed-daemon cores)
+# ---------------------------------------------------------------------- #
+class _FakeDaemonBackend:
+    """Shared in-memory store/lifecycle for the mieru + TT fakes."""
+
+    def __init__(self, work_dir: str = "/tmp/fake-daemon") -> None:
+        self.work_dir = work_dir
+        self.running = False
+        self.accounts: dict[str, dict[str, Any]] = {}
+        self.rendered: Any = None
+        self.cert = b"fake-cert-der"
+
+    def _ensure_dir(self) -> None:
+        import os
+        os.makedirs(self.work_dir, exist_ok=True)
+
+    def accounts_on_disk(self):
+        return dict(self.accounts)
+
+    def save_accounts(self, accounts) -> None:
+        self.accounts = dict(accounts)
+
+    def write_config(self, inbounds, accounts):
+        self.rendered = (list(inbounds), list(accounts))
+        return self.rendered
+
+    def start(self) -> None:
+        self.running = True
+
+    def stop(self) -> None:
+        self.running = False
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def reload(self) -> None:
+        self.running = True
+
+    def logs(self, tail: int = 200) -> list:
+        return ["[fake-daemon] started"]
+
+    def version(self):
+        return None
+
+
+class FakeMieruBackend(_FakeDaemonBackend):
+    def __init__(self, work_dir: str = "/tmp/fake-mieru") -> None:
+        super().__init__(work_dir)
+        self.metrics: dict[str, tuple[int, int]] = {}
+
+    def fetch_metrics(self, tag):
+        return dict(self.metrics)
+
+
+class FakeTelemtBackend(_FakeDaemonBackend):
+    """In-memory telemt stand-in: metrics text + live-cut recording."""
+
+    def __init__(self, work_dir: str = "/tmp/fake-telemt") -> None:
+        super().__init__(work_dir)
+        self.metrics_text = ""
+        self.disabled: list[str] = []
+        self.enabled_calls: list[str] = []
+        self.cert_reloads = 0
+
+    def write_config(self, inbounds, accounts):
+        self.rendered = (list(inbounds), list(accounts))
+        self.metrics_text = "\n".join(
+            f'telemt_user_octets_from_client_total{{user="{a["account_id"]}"}} {1000 * (i + 1)}\n'
+            f'telemt_user_octets_to_client_total{{user="{a["account_id"]}"}} {2000 * (i + 1)}\n'
+            f'telemt_user_connections_current{{user="{a["account_id"]}"}} 1'
+            for i, a in enumerate(accounts))
+        return self.rendered
+
+    def disable_user(self, account_id):
+        self.disabled.append(account_id)
+
+    def enable_user(self, account_id):
+        self.enabled_calls.append(account_id)
+
+    def maybe_reload_certs(self):
+        self.cert_reloads += 1
+
+    def fetch_metrics(self):
+        return self.metrics_text
+
+class FakeTrustTunnelBackend(_FakeDaemonBackend):
+    def __init__(self, work_dir: str = "/tmp/fake-trusttunnel") -> None:
+        super().__init__(work_dir)
+        self.clients: dict[str, tuple[int, int]] = {}
+        self.sessions: dict[str, int] = {}
+
+    def ensure_cert(self, tag, hostname):
+        return self.cert
+
+    def cert_der(self, tag):
+        return self.cert
+
+    def fetch_clients(self, tag):
+        return dict(self.clients), dict(self.sessions)
+
+
+# ---------------------------------------------------------------------- #
+# webproxy / GOST v3                                                     #
+# ---------------------------------------------------------------------- #
+class FakeGostBackend:
+    """In-memory stand-in for the GOST API daemon.
+
+    Materialises the driver's desired object set via the REAL
+    ``build_desired`` renderer and keeps per-quota cumulative counters
+    the tests can advance with :meth:`add_traffic` — the same shape the
+    live daemon's quota status reports.
+    """
+
+    def __init__(self, work_dir: str = "/tmp/fake-gost") -> None:
+        self.work_dir = work_dir
+        self.running = False
+        self.state: dict[str, Any] = {}
+        self.objects: dict[str, dict[str, dict[str, Any]]] = {
+            "services": {}, "authers": {}, "quotas": {}}
+        self.quota_used: dict[str, int] = {}
+        self.applied: list = []
+
+    def _ensure_dir(self) -> None:
+        import os
+        os.makedirs(self.work_dir, exist_ok=True)
+
+    # state store
+    def state_on_disk(self):
+        import copy
+        return copy.deepcopy(self.state)
+
+    def save_state(self, state) -> None:
+        import copy
+        self.state = copy.deepcopy(state)
+
+    # lifecycle
+    def install_binary(self, version=None):
+        return "v3.3.3"
+
+    def version(self):
+        return "3.3.3"
+
+    def start(self) -> None:
+        self.running = True
+
+    def stop(self) -> None:
+        self.running = False
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def logs(self, tail: int = 200) -> list:
+        return ["[fake-gost] api listening"]
+
+    # reconcile + counters
+    def apply(self, inbounds, state) -> None:
+        from app.cores.drivers.webproxy.backend import build_desired
+
+        desired = build_desired(inbounds, state, self.work_dir)
+        self.applied.append(desired)
+        for kind in ("quotas", "authers", "services"):
+            self.objects[kind] = dict(desired[kind])
+        for name in list(self.quota_used):
+            if name not in self.objects["quotas"]:
+                self.quota_used.pop(name)
+        for name in self.objects["quotas"]:
+            self.quota_used.setdefault(name, 0)
+
+    def counters(self):
+        if not self.running:
+            return {}
+        return dict(self.quota_used)
+
+    # test helper: advance one account's in/out quota counters
+    def add_traffic(self, account_id: str, tag: str, up: int, down: int) -> None:
+        from app.cores.drivers.webproxy.backend import quota_name
+
+        for kind, amount in (("i", up), ("o", down), ("t", up + down)):
+            name = quota_name(kind, tag, account_id)
+            if name in self.quota_used:
+                self.quota_used[name] += amount
+
+
+# ---------------------------------------------------------------------- #
+# veilway / Veilway node                                                 #
+# ---------------------------------------------------------------------- #
+class FakeVeilwayBackend:
+    """In-memory stand-in for the Veilway node + control API.
+
+    Materialises the driver's rendered node document via the REAL
+    ``render_node_config`` and keeps per-user lifetime counters the
+    tests can advance — the same shape ``GET /v1/users`` reports.
+    """
+
+    def __init__(self, work_dir: str = "/tmp/fake-veilway") -> None:
+        import copy
+        self._copy = copy
+        self.work_dir = work_dir
+        self.running = False
+        self.state: dict[str, Any] = {}
+        self.config: dict[str, Any] | None = None
+        self.usage: dict[str, tuple[int, int]] = {}
+        self.session_rows: list[dict[str, Any]] = []
+
+    def _ensure_dir(self) -> None:
+        import os
+        os.makedirs(self.work_dir, exist_ok=True)
+
+    def state_on_disk(self):
+        return self._copy.deepcopy(self.state)
+
+    def save_state(self, state) -> None:
+        self.state = self._copy.deepcopy(state)
+
+    def install_binary(self, version=None):
+        return "v0.3.23-alpha"
+
+    def version(self):
+        return "0.3.23"
+
+    def decoy_origin(self):
+        return "http://127.0.0.1:18099"
+
+    def write_config_file(self, config) -> None:
+        self.config = self._copy.deepcopy(config)
+
+    def apply_config(self, config) -> None:
+        self.config = self._copy.deepcopy(config)
+        names = {u["name"] for u in config.get("users") or []}
+        for name in list(self.usage):
+            if name not in names:
+                self.usage.pop(name)
+        for name in names:
+            self.usage.setdefault(name, (0, 0))
+
+    def start(self) -> None:
+        self.running = True
+
+    def stop(self) -> None:
+        self.running = False
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def logs(self, tail: int = 200) -> list:
+        return ["[fake-veilway] node listening"]
+
+    def users_usage(self):
+        return dict(self.usage)
+
+    def sessions(self):
+        return list(self.session_rows)
+
+    def inbound_info(self):
+        return {}
+
+    def tls_pin(self, tag):
+        return "ZmFrZS1waW4tdmFsdWUtZm9yLXRlc3RzLW9ubHk="
+
+
+# ---------------------------------------------------------------------- #
+# hysteria2-apernet (standalone apernet daemon)
+# ---------------------------------------------------------------------- #
+class FakeHysteria2ApernetBackend:
+    """In-memory stand-in for the apernet daemon set.
+
+    Materialises identity the way the real backend's reconcile does
+    (obfs password / stats secret minted per inbound) and keeps
+    per-(inbound, account) cumulative counters + online counts the
+    tests can advance — the same shape the Traffic Stats API reports.
+    Kicks are recorded so suspend-without-restart is assertable.
+    """
+
+    def __init__(self, work_dir: str = "/tmp/fake-hy2-apernet") -> None:
+        import copy
+        self._copy = copy
+        self.work_dir = work_dir
+        self.running = False
+        self.state: dict[str, Any] = {}
+        self.traffic: dict[str, dict[str, tuple[int, int]]] = {}
+        self.online: dict[str, dict[str, int]] = {}
+        self.kicks: list[tuple[str, list[str]]] = []
+        self.reconciled: list = []
+        self._ips: dict[str, str] = {}
+
+    def _ensure_dir(self) -> None:
+        import os
+        os.makedirs(self.work_dir, exist_ok=True)
+
+    def state_on_disk(self):
+        return self._copy.deepcopy(self.state)
+
+    def save_state(self, state) -> None:
+        self.state = self._copy.deepcopy(state)
+
+    def install_binary(self, version=None):
+        return "app/v2.14.0"
+
+    def version(self):
+        return "2.14.0"
+
+    def reconcile(self, inbounds, state):
+        self.reconciled.append([dict(ib) for ib in inbounds])
+        state.setdefault("auth_token", "fake-auth-token")
+        for ib in inbounds:
+            identity = state.setdefault("inbounds", {}).setdefault(
+                ib["tag"], {})
+            identity.setdefault("stats_secret", "fake-stats-secret")
+            if ib.get("obfs_mode") == "salamander":
+                identity.setdefault("obfs_password", "fake-obfs-password")
+        self.running = bool(inbounds)
+        self.save_state(state)
+        return state
+
+    def start(self, inbounds, state):
+        return self.reconcile(inbounds, state)
+
+    def stop(self) -> None:
+        self.running = False
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def logs(self, tail: int = 200) -> list:
+        return ["[fake-hy2-apernet] server up and running"]
+
+    def fetch_traffic(self, tag):
+        return dict(self.traffic.get(tag) or {})
+
+    def fetch_online(self, tag):
+        return dict(self.online.get(tag) or {})
+
+    def kick(self, tag, account_ids) -> None:
+        self.kicks.append((tag, list(account_ids)))
+        for account_id in account_ids:
+            if tag in self.online:
+                self.online[tag].pop(account_id, None)
+
+    def last_auth_ip(self, account_id):
+        return self._ips.get(account_id)

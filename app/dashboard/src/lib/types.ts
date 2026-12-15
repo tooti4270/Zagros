@@ -79,6 +79,8 @@ export interface Node {
   status: string;        // pending | connected | error
   agent_type: string;    // zagros_native
   agent_identity?: string | null;
+  /** Deadline of the live one-time registration token (pending nodes). */
+  registration_token_expires_at?: string | null;
   certificate_fingerprint?: string | null;
   agent_version?: string | null;
   last_seen?: string | null;
@@ -147,9 +149,30 @@ export interface NodeDiscovery {
 
 export interface InstallerCommand {
   command: string;
+  /** Short form: the panel serves the bootstrap script for this token. */
+  bootstrap_command?: string | null;
   panel_id: string;
   registration_token?: string | null;
+  /** When the token stops authorising automatic pairing. */
+  token_expires_at?: string | null;
   notes: string[];
+  agent_image?: string | null;
+  prebuilt_image?: boolean;
+  firewall_ports?: number[];
+}
+
+export interface PairingStatus {
+  node_id: number;
+  stage: string; // paired|agent_up|waiting_install|token_expired|not_waiting|error
+  status: string;
+  reachable: boolean;
+  message_fa: string;
+  hint_fa: string;
+  firewall_ports: number[];
+  token_expires_at?: string | null;
+  agent_version?: string | null;
+  last_error?: string | null;
+  checked_at?: string | null;
 }
 
 export interface NodeList { nodes: Node[] }
@@ -176,10 +199,26 @@ export interface SystemStats {
   total_user: number;
   online_users: number;
   users_active: number;
+  users_on_hold: number;
+  users_disabled: number;
+  users_expired: number;
+  users_limited: number;
   incoming_bandwidth: number;
   outgoing_bandwidth: number;
   incoming_bandwidth_speed: number;
   outgoing_bandwidth_speed: number;
+  disk_total: number;
+  disk_used: number;
+  total_traffic: number;
+}
+
+export interface ResourcePoint {
+  t: number; cpu: number; mem: number; disk: number;
+  mem_used: number; mem_total: number; disk_used: number; disk_total: number;
+}
+export interface ResourceHistory {
+  generated_at: number; hours: number; sample_interval_seconds: number;
+  current: ResourcePoint; points: ResourcePoint[];
 }
 
 export interface InboundTag { tag: string; protocol: string; port: number | string; network?: string; tls?: string; sni?: string; host?: string; path?: string }
@@ -222,6 +261,11 @@ export interface CoreMetrics {
   active_sessions?: number;
 }
 
+export interface CoreGuide {
+  fa?: { purpose: string; audience: string } | null;
+  en?: { purpose: string; audience: string } | null;
+}
+
 export interface CoreView {
   id: string;
   name: string;
@@ -243,6 +287,8 @@ export interface CoreView {
   capabilities: string[];
   config_schema?: Record<string, unknown> | null;
   description?: string | null;
+  /** plain-language guidance: what this core is for / who needs it */
+  guide?: CoreGuide | null;
   homepage?: string | null;
   /** non-null ⇒ the core hosts studio inbounds (wizard-capable) */
   studio_inbounds_path?: string | null;
@@ -251,6 +297,7 @@ export interface CoreView {
 
 export interface CoreRegistryEntry {
   id: string; name: string; description?: string | null;
+  guide?: CoreGuide | null;
   protocols: string[]; capabilities: string[];
   provides: string[]; requires: string[];
   config_schema?: Record<string, unknown> | null;
@@ -268,9 +315,10 @@ export interface RoutingRule {
     domains?: string[];
     domain_suffixes?: string[];
     geoips?: string[];
-    ciders?: string[];
-    source_ciders?: string[];
-    ports?: string[];
+    ip_cidrs?: string[];
+    source_ip_cidrs?: string[];
+    ports?: number[];
+    port_ranges?: string[];
     protocols?: string[];
     networks?: string[];
     process_names?: string[];
@@ -314,6 +362,9 @@ export interface OutboundTest {
   rtt_ms: number | null;
   error?: string;
   availability?: SupportState;
+  /** help-batch2: green means a real request proved authentication */
+  auth_proven?: boolean;
+  detail?: string;
 }
 
 export type SupportState = "supported" | "unsupported" | "environment_limited" | "not_installed" | "not_applicable";
@@ -427,7 +478,7 @@ export interface Device {
 export interface MonitoringConnection {
   key: string; user_id: number; username?: string | null; core_id: string;
   node_id?: number | null; node_name?: string | null; ip?: string | null;
-  device?: string | null; started_at: string; last_activity: string;
+  device?: string | null; device_source?: string | null; started_at: string; last_activity: string;
   duration_seconds: number; upload_bytes: number; download_bytes: number;
   total_bytes: number; status: "active";
 }
@@ -488,6 +539,9 @@ export interface CertificateInfo {
   id: string;
   /** stored in the managed <data>/certs/<name>/ layout (vs scanned core cert) */
   managed: boolean;
+  /** safety batch: where this certificate is still referenced */
+  in_use?: boolean;
+  usages?: Array<{ type: string; label: string; core_id?: string; tag?: string }>;
 }
 
 export interface PanelNetworkSettings {
@@ -515,6 +569,10 @@ export interface PortalSettings {
   qr_base_url?: string | null;
   //: uploaded subscription page template (null = built-in)
   subscription_template?: string | null;
+  subscription_placeholder_enabled?: boolean;
+  expired_remark?: string;
+  limited_remark?: string;
+  disabled_remark?: string;
 }
 
 export interface SubscriptionTemplateFile {
@@ -551,7 +609,13 @@ export interface Snapshot {
   users_total: number;
   users_online: number;
   users_active?: number;
+  users_on_hold?: number;
+  users_limited?: number;
+  users_expired?: number;
+  users_disabled?: number;
   usage_total_bytes: number;
+  usage_upload_bytes?: number;
+  usage_download_bytes?: number;
   usage_by_core?: { core_id: string; uplink_bytes: number; downlink_bytes: number }[];
   cores?: SnapshotCore[];
   nodes?: SnapshotNode[];
@@ -562,10 +626,245 @@ export interface Snapshot {
   alerts?: SnapshotAlert[];
 }
 
-export interface StudioPatchOp { op: string; path: string; value?: unknown }
+export interface StudioPatchOp { op: string; path: string; from?: string; value?: unknown }
 export interface StudioPreview {
   ok: boolean; changed: boolean;
   operations?: StudioPatchOp[];
   errors?: string[];
   warnings?: string[];
+}
+
+// ------------------------------------------------------------------ //
+// Rebecca Services (Block A) — wire shapes of /zagros/services
+// ------------------------------------------------------------------ //
+
+export interface ServiceSummary {
+  id: number;
+  name: string;
+  description: string | null;
+  used_traffic: number;
+  lifetime_used_traffic: number;
+  usage_coefficient: number;
+  host_count: number;
+  user_count: number;
+  has_hosts: boolean;
+  broken: boolean;
+}
+
+export interface ServiceHost {
+  id: number;
+  core_id: string;
+  remark: string;
+  inbound_tag: string;
+  inbound_protocol: string;
+  address: string;
+  port: number | null;
+  sort: number;
+  is_disabled: boolean;
+  dangling: boolean;
+}
+
+export interface ServiceAdmin {
+  id: number;
+  username: string;
+  used_traffic: number;
+  lifetime_used_traffic: number;
+  traffic_limit_mode: "used_traffic" | "created_traffic";
+  data_limit: number | null;
+  created_traffic: number;
+  show_user_traffic: boolean;
+  users_limit: number | null;
+  delete_user_usage_limit_enabled: boolean;
+  delete_user_usage_limit: number | null;
+  usage_coefficient: number | null;
+  deleted_users_usage: number;
+}
+
+export interface ServiceDetail extends ServiceSummary {
+  users_usage: number;
+  subscription_placeholder_settings: string;
+  admins: ServiceAdmin[];
+  hosts: ServiceHost[];
+  admin_ids: number[];
+  host_ids: number[];
+}
+
+export interface ServiceListResponse {
+  services: ServiceSummary[];
+  total: number;
+}
+
+/** One membership entry as submitted: an existing rhost, or a bind spec
+ *  for a not-yet-wrapped presentation row. */
+export interface ServiceHostAssignment {
+  rhost_id?: number;
+  core_id?: string;
+  core_host_id?: number;
+  legacy_host_id?: number;
+  sort?: number;
+}
+
+export interface RHostView {
+  id: number;
+  core_id: string;
+  remark: string;
+  inbound_tag: string;
+  inbound_protocol: string;
+  address: string;
+  port: number | null;
+  is_disabled: boolean;
+  dangling: boolean;
+}
+
+export interface RHostCandidate {
+  core_id: string;
+  core_host_id?: number;
+  legacy_host_id?: number;
+  inbound_tag: string;
+  remark: string;
+  address: string;
+  port: number | null;
+  is_disabled: boolean;
+}
+
+export interface ServiceAdminDirectoryEntry {
+  id: number;
+  username: string;
+  is_sudo: boolean;
+}
+
+export interface ServiceUsagePoint {
+  timestamp: number;
+  used_traffic: number;
+}
+
+export interface ServiceUsageTimeseries {
+  service_id: number;
+  granularity: "day" | "hour";
+  points: ServiceUsagePoint[];
+}
+
+export interface ServiceAdminUsage {
+  admin_id: number | null;
+  username: string;
+  used_traffic: number;
+}
+
+export interface ServiceAdminUsageResponse {
+  service_id: number;
+  admins: ServiceAdminUsage[];
+}
+
+export interface ServiceAdminTimeseries {
+  service_id: number;
+  admin_id: number | null;
+  username: string;
+  granularity: "day" | "hour";
+  points: ServiceUsagePoint[];
+}
+
+// ---------------------------------------------------------------------------
+// Rebecca Clients (Block B) — mirrors app/platform/users_api.py payloads
+// ---------------------------------------------------------------------------
+
+export type ClientStatus =
+  | "active" | "disabled" | "limited" | "expired" | "on_hold" | "deleted";
+
+export interface ClientNextPlan {
+  id?: number;
+  user_id?: number;
+  data_limit: number | null;
+  expire: number | null;
+  add_remaining_traffic: boolean;
+  fire_on_either: boolean;
+  increase_data_limit: boolean;
+  start_on_first_connect: boolean;
+  trigger_on: string;
+  position: number;
+}
+
+export interface ClientUser {
+  id: number;
+  username: string;
+  status: ClientStatus;
+  used_traffic: number;
+  lifetime_used_traffic: number;
+  data_limit: number | null;
+  remaining_traffic: number | null;
+  data_limit_reset_strategy: string;
+  expire: number | null;
+  created_at: string | null;
+  admin_username: string | null;
+  admin: { id: number; username: string } | null;
+  service_id: number | null;
+  service_name: string | null;
+  service: { id: number; name: string | null } | null;
+  group_id: number | null;
+  group: { id: number; name: string } | null;
+  tags: string[];
+  note: string | null;
+  telegram_id: string | null;
+  contact_number: string | null;
+  online_at: string | null;
+  last_online: string | null;
+  is_online: boolean | null;
+  upload_speed: number;
+  download_speed: number;
+  speed_limit_kbps: number;
+  ip_limit: number;
+  device_limit: number;
+  links: string[];
+  link_data: {
+    uuid: string | null;
+    password: string | null;
+    password_b64: string | null;
+    protocol: string;
+  }[];
+  subscription_url: string;
+  subscription_urls: Record<string, string>;
+  key_subscription_url: string | null;
+  service_host_orders: Record<string, Record<string, number>>;
+  next_plans: ClientNextPlan[];
+  sub_updated_at: string | null;
+  sub_last_user_agent: string | null;
+  on_hold_expire_duration: number | null;
+  on_hold_timeout: string | null;
+  auto_delete_in_days: number | null;
+  credential_key: string | null;
+  flow: string;
+  // detail-only
+  proxies?: Record<string, Record<string, unknown>>;
+  core_access?: Record<string, string[]>;
+  template_id?: number | null;
+}
+
+export interface ClientListResponse {
+  users: ClientUser[];
+  total: number;
+  active_total: number;
+  users_limit: number | null;
+  status_breakdown: Record<string, number>;
+  usage_total: number;
+  online_total: number;
+  link_templates: Record<string, string>;
+}
+
+export interface LabelGroup {
+  id: number;
+  name: string;
+  created_at: string | null;
+  user_count: number;
+}
+
+export interface BulkActionResult {
+  detail: string;
+  count: number;
+  user_ids: number[];
+  action?: string;
+  dry_run?: boolean;
+  usernames?: string[];
+  targets?: Array<{ id: number; username: string; status: string; service_id: number | null }>;
+  truncated?: boolean;
+  all_users?: boolean;
+  requires_confirm_all?: boolean;
 }

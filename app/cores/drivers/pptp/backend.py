@@ -559,10 +559,30 @@ insert rule ip nat POSTROUTING ip saddr {subnet} counter masquerade comment \"{o
                 pid = int(Path(self.pid_path).read_text(encoding="ascii").strip())
                 if pid > 0:
                     os.kill(pid, 0)
-                    return True
+                    # §3 M6: a live PID is not enough — after an unclean
+                    # shutdown the pidfile's PID can be recycled by an
+                    # unrelated process. Only trust it when the process
+                    # IS the configured accel-ppp executable (SoftEther's
+                    # server_running pattern).
+                    return self._pid_is_accel(pid)
         except (OSError, ValueError):
             pass
         return False
+
+    def _pid_is_accel(self, pid: int) -> bool:
+        expected = os.path.realpath(self.executable)
+        try:
+            actual = os.path.realpath(os.readlink(f"/proc/{pid}/exe"))
+            return actual == expected
+        except OSError:
+            pass
+        # exe unreadable (permissions/exotic setup): fall back to argv0
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                argv0 = fh.read().split(b"\0", 1)[0].decode("utf-8", "replace")
+            return bool(argv0) and os.path.realpath(argv0) == expected
+        except OSError:
+            return False
 
     def metrics(self) -> CoreMetrics:
         return self._proc.metrics() if self._proc else CoreMetrics()

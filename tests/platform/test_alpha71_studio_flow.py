@@ -588,7 +588,7 @@ def test_xray_blueprint_matrix():
     bp = blueprint_for("xray")
     protos = {p["id"]: p for p in bp["protocols"]}
     assert set(protos) == {"vless", "vmess", "trojan", "shadowsocks",
-                           "socks", "http", "dokodemo-door"}
+                           "socks", "http", "dokodemo-door", "naive", "masque"}
     # reality only on vless/trojan and only on tcp/xhttp/grpc
     for name, proto in protos.items():
         for tr in proto["transports"]:
@@ -605,10 +605,22 @@ def test_xray_blueprint_matrix():
                  if f["key"] == "method"]
     for f in ss_fields:
         assert not any(o.startswith("2022-") for o in f["options"])
-    # no removed transports anywhere in the matrix
+    # no removed transports anywhere in the matrix — the exceptions
+    # are naive's and masque's own transports, which belong to the
+    # protocols themselves on the NAIVE-track core and exist for no
+    # other protocol; xdrive (storage transport) is VLESS-only with a
+    # single security=none cell (encryption is mandatory there)
     for proto in protos.values():
         for tr in proto["transports"]:
-            assert tr["id"] in ("tcp", "ws", "httpupgrade", "grpc", "xhttp", "mkcp")
+            if proto["id"] in ("naive", "masque"):
+                assert tr["id"] == proto["id"]
+                # both are TLS-only (masque: no REALITY, no none)
+                assert {s["id"] for s in tr["securities"]} == {"tls"}
+            elif tr["id"] == "xdrive":
+                assert proto["id"] == "vless"
+                assert {s["id"] for s in tr["securities"]} == {"none"}
+            else:
+                assert tr["id"] in ("tcp", "ws", "httpupgrade", "grpc", "xhttp", "mkcp")
 
 
 def test_singbox_and_os_blueprints_shape():

@@ -445,10 +445,17 @@ def build_environment(loader: Any | None = None):
     User-Agent) is escaped by the context itself (see
     :class:`app.portal.render.TemplateUser`).
     """
-    from jinja2 import ChainableUndefined, Environment
+    # Bug hunt §1 H3: operator templates are RENDERED in this process
+    # (at upload-validation time and on every subscription page view).
+    # A plain Environment lets a template traverse dunders
+    # (lipsum.__globals__, ''.__class__.__subclasses__ …) into arbitrary
+    # code execution. SandboxedEnvironment blocks unsafe attribute/item
+    # access while keeping the template language intact.
+    from jinja2 import ChainableUndefined
+    from jinja2.sandbox import SandboxedEnvironment
 
-    env = Environment(loader=loader, autoescape=False,
-                      undefined=ChainableUndefined)
+    env = SandboxedEnvironment(loader=loader, autoescape=False,
+                               undefined=ChainableUndefined)
     env.filters.update({
         "bytesformat": _bytesformat,
         "datetime": _datetimeformat,

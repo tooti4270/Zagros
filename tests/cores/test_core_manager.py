@@ -324,6 +324,34 @@ def test_restart_updates_state_and_driver() -> None:
     asyncio.run(main())
 
 
+def test_builtin_restart_reconciles_recorded_state() -> None:
+    """Built-in xray: legacy lifespan owns the process, manager records
+    INSTALLED at boot while the engine runs — restart must probe truth
+    instead of 400ing with "'xray' is 'stopped'"."""
+    async def main() -> None:
+        store, bus = InMemoryStore(), EventBus()
+        mgr = CoreManager(store=store, bus=bus,
+                          builtin_core_ids=frozenset({"fakebox"}))
+        driver = FakeDriver()
+        driver.running = True  # legacy lifespan already started it
+        mgr.attach("fakebox", driver, state=CoreState.INSTALLED)
+        status = await mgr.restart_core("fakebox")
+        assert status.state == CoreState.RUNNING
+        assert driver.starts == 1
+        # recorded RUNNING but process dead -> stop reconciles, then the
+        # honest error surfaces instead of a phantom stop
+        driver.running = False
+        mgr._states["fakebox"] = CoreState.RUNNING
+        try:
+            await mgr.stop_core("fakebox")
+            raise AssertionError("stopping a dead builtin should raise")
+        except CoreStateError:
+            pass
+        assert mgr.state_of("fakebox") == CoreState.STOPPED
+
+    asyncio.run(main())
+
+
 def test_disable_blocks_start() -> None:
     async def main() -> None:
         mgr, _, _ = _make_manager()

@@ -256,6 +256,7 @@ def list_acme(data_dir: str) -> list[dict]:
             "renewed_at": data.get("renewed_at"),
             "cert_path": str(Path(data_dir) / "certs" / domain / "fullchain.pem"),
             "key_path": str(Path(data_dir) / "certs" / domain / "key.pem"),
+            "staging": bool(data.get("staging")),
             "days_left": info.days_left if info else None,
             "expired": info.expired if info else None,
             "renew_due": (info.days_left <= 30) if info else None,
@@ -268,7 +269,8 @@ def list_acme(data_dir: str) -> list[dict]:
 # --------------------------------------------------------------------- #
 
 def _issue_commands(p: ProviderInfo, domain: str, email: str | None,
-                    dns_provider: str | None = None) -> list[list[str]]:
+                    dns_provider: str | None = None,
+                    staging: bool = False) -> list[list[str]]:
     """Command(s) a provider runs to ISSUE, in order (acme.sh registers the
     account first when a contact email is supplied).
 
@@ -277,13 +279,21 @@ def _issue_commands(p: ProviderInfo, domain: str, email: str | None,
     if dns_provider:
         # lego REQUIRES an email; the caller enforces it before building args
         assert email, "lego issue without email"
-        return [[p.path, "--accept-tos", "--email", email, "--domains", domain,
-                 "--dns", dns_provider, "--key-type", "rsa2048",
-                 "--path", _lego_home(), "run"]]
+        args = [p.path, "--accept-tos", "--email", email, "--domains", domain,
+                "--dns", dns_provider, "--key-type", "rsa2048",
+                "--path", _lego_home()]
+        if staging:
+            args += ["--server",
+                     "https://acme-staging-v02.api.letsencrypt.org/directory"]
+        return [args + ["run"]]
     if p.id == "certbot":
         args = [p.path, "certonly", "--standalone", "--non-interactive",
                 "--agree-tos", "--preferred-challenges", "http",
                 "--http-01-port", "80", "-d", domain]
+        if staging:
+            # Let's Encrypt staging CA: same protocol, untrusted cert,
+            # generous rate limits — proves the path without a real cert.
+            args.append("--staging")
         args += ["-m", email] if email else ["--register-unsafely-without-email"]
         return [args]
     if p.id == "acme.sh":
@@ -293,13 +303,18 @@ def _issue_commands(p: ProviderInfo, domain: str, email: str | None,
                           "--server", "letsencrypt"])
         steps.append([p.path, "--issue", "--standalone", "-d", domain,
                       "--server", "letsencrypt", "--httpport", "80",
-                      "--keylength", "2048"])
+                      "--keylength", "2048"]
+                     + (["--staging"] if staging else []))
         return steps
     # lego REQUIRES an email; the caller enforces it before building args
     assert email, "lego issue without email"
-    return [[p.path, "--accept-tos", "--email", email, "--domains", domain,
-             "--http", "--http.port", ":80", "--key-type", "rsa2048",
-             "--path", _lego_home(), "run"]]
+    args = [p.path, "--accept-tos", "--email", email, "--domains", domain,
+            "--http", "--http.port", ":80", "--key-type", "rsa2048",
+            "--path", _lego_home()]
+    if staging:
+        args += ["--server",
+                 "https://acme-staging-v02.api.letsencrypt.org/directory"]
+    return [args + ["run"]]
 
 
 def _lego_home(data_dir: str | None = None) -> str:
@@ -338,12 +353,49 @@ def ensure_lego(data_dir: str | None = None, run=_default_run) -> str:
            f"{version}/lego_{version}_linux_amd64.tar.gz")
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
+        import hashlib
         import tarfile
         import tempfile
         import urllib.request
         req = urllib.request.Request(url, headers={"User-Agent": "zagros-panel"})
         with urllib.request.urlopen(req, timeout=120) as resp:
             payload = resp.read()
+        # §1 L3: the tarball is extracted and EXECUTED — verify it
+        # against the publisher's checksum manifest from the same
+        # release before anything touches disk as a binary. Fail
+        # closed: no manifest entry, no install.
+        tarball_name = url.rsplit("/", 1)[-1]
+        release_dir = url.rsplit("/", 1)[0]
+        expected = None
+        for candidate in (f"lego_{version.lstrip('v')}_checksums.txt",
+                          f"lego_{version}_checksums.txt",
+                          "checksums.txt"):
+            try:
+                creq = urllib.request.Request(
+                    f"{release_dir}/{candidate}",
+                    headers={"User-Agent": "zagros-panel"})
+                with urllib.request.urlopen(creq, timeout=60) as cresp:
+                    manifest = cresp.read().decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001 — try the next candidate
+                continue
+            for line in manifest.splitlines():
+                parts = line.split()
+                if (len(parts) >= 2 and len(parts[0]) == 64
+                        and parts[-1].lstrip("*") == tarball_name):
+                    expected = parts[0].lower()
+                    break
+            if expected:
+                break
+        if not expected:
+            raise ACMEError(
+                f"no published SHA-256 checksum for {tarball_name} in the "
+                f"lego {version} release — refusing to install an "
+                f"unverifiable binary (§1 L3)")
+        actual = hashlib.sha256(payload).hexdigest()
+        if actual != expected:
+            raise ACMEError(
+                f"lego {version} tarball checksum mismatch: expected "
+                f"sha256 {expected}, got {actual} — refusing to install")
         with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as fh:
             fh.write(payload)
             archive = fh.name
@@ -384,7 +436,8 @@ def _export_paths(p: ProviderInfo, domain: str) -> tuple[Path, Path]:
 def issue(data_dir: str, domain: str, *, email: str | None = None,
           provider_id: str | None = None, force: bool = False,
           run=_default_run, dns_provider: str | None = None,
-          dns_env: dict | None = None, seal=None) -> dict:
+          dns_env: dict | None = None, seal=None,
+          staging: bool = False) -> dict:
     """Issue a REAL certificate and deploy it into the managed store.
 
     Existing ACME entries refuse duplicate issuance unless ``force`` (a
@@ -437,7 +490,8 @@ def issue(data_dir: str, domain: str, *, email: str | None = None,
         port80_probe()
 
     dns_kwargs = {"env_extra": dns_env} if is_dns_mode else {}
-    for step in _issue_commands(provider, domain, email, dns_provider):
+    for step in _issue_commands(provider, domain, email, dns_provider,
+                                staging=staging):
         proc = run(step, timeout=_ISSUE_TIMEOUT, **dns_kwargs)
         _require_ok(proc, f"{provider.name} run {step[1] if len(step) > 1 else ''} for {domain}")
     if not is_dns_mode:
@@ -453,6 +507,7 @@ def issue(data_dir: str, domain: str, *, email: str | None = None,
         _require_ok(exp, "acme.sh certificate export")
     cert_path, key_path = _export_paths(provider, domain)
     deploy_meta = dict(provider=provider.id, email=email,
+                       staging=bool(staging),
                        issued_at=datetime.now(timezone.utc).isoformat(),
                        renewed_at=None)
     if is_dns_mode:
@@ -460,6 +515,7 @@ def issue(data_dir: str, domain: str, *, email: str | None = None,
                            dns_env_sealed=sealed_env)
     _deploy(data_dir, domain, cert_path, key_path, **deploy_meta)
     return {"ok": True, "domain": domain, "provider": provider.id,
+            "staging": bool(staging),
             "message": f"issued by {provider.name} and deployed to the managed store"}
 
 
@@ -520,6 +576,7 @@ def renew(data_dir: str, domain: str, *, force: bool = False,
         cert_path, key_path = _export_paths(provider, domain)
         _deploy(data_dir, domain, cert_path, key_path, provider=provider.id,
                 email=meta.get("email"), issued_at=meta.get("issued_at"),
+                staging=bool(meta.get("staging")),
                 renewed_at=datetime.now(timezone.utc).isoformat(),
                 mode="dns-01", dns_provider=meta.get("dns_provider"),
                 dns_env_sealed=sealed)
@@ -556,6 +613,7 @@ def renew(data_dir: str, domain: str, *, force: bool = False,
     cert_path, key_path = _export_paths(provider, domain)
     _deploy(data_dir, domain, cert_path, key_path, provider=provider.id,
             email=meta.get("email"), issued_at=meta.get("issued_at"),
+            staging=bool(meta.get("staging")),
             renewed_at=datetime.now(timezone.utc).isoformat())
     return {"ok": True, "domain": domain, "provider": provider.id,
             "message": f"renewed via {provider.name} and re-deployed"}

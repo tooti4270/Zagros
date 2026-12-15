@@ -10,6 +10,7 @@ from sqlalchemy import (
     Enum,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Table,
@@ -29,6 +30,8 @@ T_USERS = legacy_table_name("users")
 T_ADMINS = legacy_table_name("admins")
 T_NODES = legacy_table_name("nodes")
 T_NEXT_PLANS = legacy_table_name("next_plans")
+T_LABEL_GROUPS = legacy_table_name("label_groups")
+T_USER_TAGS = legacy_table_name("user_tags")
 from app.models.node import NodeStatus
 
 
@@ -59,17 +62,23 @@ class Admin(Base):
     id = Column(Integer, primary_key=True)
     username = Column(String(34), unique=True, index=True)
     hashed_password = Column(String(128))
-    users = relationship("User", back_populates="admin")
+    # §4 H2: deleting an admin detaches (never deletes) their users —
+    # the FK carries ON DELETE SET NULL and the ORM leaves it to the DB.
+    users = relationship("User", back_populates="admin", passive_deletes=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     is_sudo = Column(Boolean, default=False)
     password_reset_at = Column(DateTime, nullable=True)
+    # §1 M8: per-admin token epoch — tokens embed the epoch at issuance
+    # and get_admin rejects any whose epoch no longer matches, so an
+    # admin's sessions can be revoked WITHOUT a password change.
+    token_epoch = Column(Integer, nullable=False, default=0)
     telegram_id = Column(BigInteger, nullable=True, default=None)
     discord_webhook = Column(String(1024), nullable=True, default=None)
     # f-panel-5: JSON document {"v":1,"sections":{sec:level},"inbounds":[tags]|null}
     # NULL = historical default (every non-sudo section, sudo-only areas excluded).
     permissions = Column(Text, nullable=True, default=None)
     users_usage = Column(BigInteger, nullable=False, default=0)
-    usage_logs = relationship("AdminUsageLogs", back_populates="admin")
+    usage_logs = relationship("AdminUsageLogs", back_populates="admin", cascade="all, delete-orphan")
     # ------------------------------------------------------------- #
     # Admin governance (Zagros). All four are optional; NULL
     # means "no limit". Enforced transaction-safely in crud.
@@ -98,13 +107,96 @@ class Admin(Base):
     allowed_template_ids = Column(Text, nullable=True, default=None)
     max_user_duration_days = Column(BigInteger, nullable=True, default=None)
     clamp_user_expiry = Column(Boolean, nullable=True, default=None)
+    # Rebecca Services (seam map §1.3): when ON, this admin's per-service
+    # link caps govern their in-service users (the global alloc reconciler
+    # steps back on the allocation axis only; the consumption axis never
+    # steps back — P-2). OFF (default) = today's behaviour byte-for-byte,
+    # link counters still accrue.
+    use_service_limits = Column(Boolean, nullable=False, default=False,
+                                server_default="0")
+
+
+class AdminTotp(Base):
+    """Per-admin TOTP two-factor state (Rebecca-parity item 3).
+
+    Keyed by username (not FK) so the env sudoer — who has no legacy
+    admins row — can enrol exactly like a DB admin. The secret is
+    AES-256-GCM encrypted at rest (key derived from the panel JWT
+    secret); recovery codes are stored only as salted hashes.
+    ``required`` is the sudo-enforced flag: when set (or the global
+    switch is on) an admin who has not enrolled yet may sign in but
+    can only reach the security settings until enrolment completes.
+    """
+    __tablename__ = "admin_totp"
+
+    id = Column(Integer, primary_key=True)
+    username = Column(String(64), unique=True, index=True, nullable=False)
+    secret_enc = Column(Text, nullable=True, default=None)
+    pending_secret_enc = Column(Text, nullable=True, default=None)
+    enabled = Column(Boolean, nullable=False, default=False, server_default="0")
+    required = Column(Boolean, nullable=False, default=False, server_default="0")
+    recovery_hashes = Column(Text, nullable=True, default=None)  # JSON list
+    last_counter = Column(BigInteger, nullable=True, default=None)
+    confirmed_at = Column(DateTime, nullable=True, default=None)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class AdminApiKey(Base):
+    """Scoped, expirable, revocable admin API key (item 3).
+
+    Only the SHA-256 hash is stored; the plaintext (``zgk_…``) is shown
+    once at creation. ``scopes`` is a JSON list drawn from
+    read/write/sudo (see app.admin_security).
+    """
+    __tablename__ = "admin_api_keys"
+
+    id = Column(Integer, primary_key=True)
+    username = Column(String(64), index=True, nullable=False)
+    name = Column(String(128), nullable=False, default="")
+    key_prefix = Column(String(16), nullable=False, default="")
+    key_hash = Column(String(64), unique=True, index=True, nullable=False)
+    scopes = Column(Text, nullable=False, default='["read"]')
+    expires_at = Column(DateTime, nullable=True, default=None)
+    revoked_at = Column(DateTime, nullable=True, default=None)
+    last_used_at = Column(DateTime, nullable=True, default=None)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AdminSecuritySetting(Base):
+    """Panel-wide admin-security switches (e.g. require TOTP for all)."""
+    __tablename__ = "admin_security_settings"
+
+    key = Column(String(64), primary_key=True)
+    value = Column(Text, nullable=True, default=None)
+
+
+class AdminUiState(Base):
+    """Per-admin dashboard UI state (help center + first-run tour).
+
+    Keyed by username like AdminTotp so the env sudoer is covered too.
+    ``tour_dismissed`` is the tour's "don't show again" checkbox;
+    ``tour_completed_at`` is set when the tour is finished or skipped
+    with that checkbox on. Restarting from Help/Settings clears both
+    only for the live session — the stored row is rewritten on exit.
+    """
+    __tablename__ = "admin_ui_state"
+
+    username = Column(String(64), primary_key=True)
+    tour_dismissed = Column(Boolean, nullable=False, default=False,
+                            server_default="0")
+    tour_completed_at = Column(DateTime, nullable=True, default=None)
+    checklist_dismissed = Column(Boolean, nullable=False, default=False,
+                                 server_default="0")
+    updated_at = Column(DateTime, default=datetime.utcnow,
+                        onupdate=datetime.utcnow)
 
 
 class AdminUsageLogs(Base):
     __tablename__ = "admin_usage_logs"
 
     id = Column(Integer, primary_key=True)
-    admin_id = Column(Integer, ForeignKey(T_ADMINS + ".id"))
+    admin_id = Column(Integer, ForeignKey(T_ADMINS + ".id", ondelete="CASCADE"))
     admin = relationship("Admin", back_populates="usage_logs")
     used_traffic_at_reset = Column(BigInteger, nullable=False)
     reset_at = Column(DateTime, default=datetime.utcnow)
@@ -126,9 +218,9 @@ class User(Base):
         nullable=False,
         default=UserDataLimitResetStrategy.no_reset,
     )
-    usage_logs = relationship("UserUsageResetLogs", back_populates="user")  # maybe rename it to reset_usage_logs?
+    usage_logs = relationship("UserUsageResetLogs", back_populates="user", cascade="all, delete-orphan", order_by="UserUsageResetLogs.reset_at")  # §2 L5: ordered — last_traffic_reset_time reads [-1] as the NEWEST reset
     expire = Column(Integer, nullable=True)
-    admin_id = Column(Integer, ForeignKey(T_ADMINS + ".id"))
+    admin_id = Column(Integer, ForeignKey(T_ADMINS + ".id", ondelete="SET NULL"))
     admin = relationship("Admin", back_populates="users")
     sub_revoked_at = Column(DateTime, nullable=True, default=None)
     sub_updated_at = Column(DateTime, nullable=True, default=None)
@@ -151,6 +243,13 @@ class User(Base):
     # re-activated automatically — users an operator disabled by hand are
     # never touched by the reconciler.
     admin_limit_disabled = Column(Boolean, nullable=False, default=False)
+    # Rebecca Services (seam map §1.0): the user's ONE service (plain
+    # integer → platform `services.id`, O-6; written ONLY by
+    # crud.set_user_service) and the per-service cap marker — written ONLY
+    # by the service reconcile (app/platform/services.py §1.4). The two
+    # disable markers have disjoint owners (§0.3).
+    service_id = Column(Integer, nullable=True, default=None, index=True)
+    service_limit_disabled_at = Column(DateTime, nullable=True, default=None)
     # f-templink-1 (installer FR): the template a user was created from.
     # Plain integer (no FK) on purpose — deleting a template must never
     # cascade into users; a stale id simply means "template was removed".
@@ -170,12 +269,65 @@ class User(Base):
     download_limit_mbps = Column(Integer, nullable=False, default=0, server_default="0")
     upload_limit_mbps = Column(Integer, nullable=False, default=0, server_default="0")
 
-    next_plan = relationship(
+    # Rebecca Clients (seam map §2.6, C-1): next plans are an ordered
+    # LIST of auto-renew rules. ``next_plan`` below stays as a read-only
+    # head property for legacy readers (bots, reports); writers go
+    # through the list. Plans die only when applied (consumed) or when an
+    # operator explicitly edits them away — never on a plain reset (R-4).
+    next_plans = relationship(
         "NextPlan",
-        uselist=False,
         back_populates="user",
-        cascade="all, delete-orphan"
+        cascade="all, delete-orphan",
+        order_by="NextPlan.position",
     )
+    # Rebecca Clients (seam map §2.3, C-3): the single key the Xray-family
+    # credentials derive from. NULL = pre-Block-B user (not key-managed);
+    # non-Xray credentials stay per-account sealed regardless.
+    credential_key = Column(String(64), nullable=True, default=None)
+    # Rebecca Clients (seam map §2.1, C-7): contact fields, legacy-only —
+    # no platform consumer reads them (bots/portal read the legacy row).
+    telegram_id = Column(String(64), nullable=True, default=None)
+    contact_number = Column(String(64), nullable=True, default=None)
+    # Rebecca Clients (seam map §2.7, C-6 / R-3): label group membership.
+    # Plain integer (O-6 style even inside one store): the delete funnel
+    # owns cleanup, not a cascade. Tags live in ``user_tags``.
+    group_id = Column(Integer, nullable=True, default=None, index=True)
+    # Plain-integer references (no DB FK): cleanup is owned by the
+    # funnels, so both relationships are view-only joins.
+    label_group = relationship(
+        "LabelGroup",
+        primaryjoin="foreign(User.group_id) == LabelGroup.id",
+        back_populates="users",
+        viewonly=True,
+    )
+    tag_rows = relationship(
+        "UserTag",
+        primaryjoin="foreign(UserTag.user_id) == User.id",
+        back_populates="user",
+        viewonly=True,
+    )
+
+    @property
+    def next_plan(self):
+        """Head of the ``next_plans`` list (lowest position) or None.
+
+        Read-only compatibility view — the singular relationship this
+        replaces. Writers must use ``next_plans`` (seam map §2.6)."""
+        plans = self.next_plans
+        return plans[0] if plans else None
+
+    @property
+    def group(self):
+        """Rebecca payload shape: ``{id, name}`` of the label group."""
+        grp = self.label_group
+        if grp is None:
+            return None
+        return {"id": grp.id, "name": grp.name}
+
+    @property
+    def tags(self):
+        """Rebecca payload shape: the user's label tags, sorted."""
+        return sorted(t.tag for t in (self.tag_rows or []))
 
     @hybrid_property
     def reseted_usage(self) -> int:
@@ -239,13 +391,57 @@ class NextPlan(Base):
     __tablename__ = T_NEXT_PLANS
 
     id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey(T_USERS + ".id"), nullable=False)
+    user_id = Column(Integer, ForeignKey(T_USERS + ".id", ondelete="CASCADE"), nullable=False)
     data_limit = Column(BigInteger, nullable=False)
     expire = Column(Integer, nullable=True)
     add_remaining_traffic = Column(Boolean, nullable=False, default=False, server_default='0')
     fire_on_either = Column(Boolean, nullable=False, default=True, server_default='0')
+    # Rebecca Clients (seam map §2.6, C-1): the list semantics — queue
+    # order, trigger selection, first-connect deferral, and the
+    # increase-instead-of-replace data-limit mode.
+    position = Column(Integer, nullable=False, default=0, server_default='0')
+    trigger_on = Column(String(16), nullable=False, default='either', server_default='either')
+    start_on_first_connect = Column(Boolean, nullable=False, default=False, server_default='0')
+    increase_data_limit = Column(Boolean, nullable=False, default=False, server_default='0')
 
-    user = relationship("User", back_populates="next_plan")
+    user = relationship("User", back_populates="next_plans")
+
+
+class LabelGroup(Base):
+    """Rebecca label group (seam map §2.7, C-6 / R-3) — a management-only
+    label; never affects provisioning, so it lives in the legacy store
+    with no platform mirror."""
+    __tablename__ = T_LABEL_GROUPS
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(128), unique=True, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    users = relationship(
+        "User",
+        primaryjoin="foreign(User.group_id) == LabelGroup.id",
+        back_populates="label_group",
+        viewonly=True,
+    )
+
+
+class UserTag(Base):
+    """One label tag on one user (seam map §2.7). ``user_id`` is a plain
+    integer → legacy ``users.id``; the delete/purge funnels own cleanup."""
+    __tablename__ = T_USER_TAGS
+
+    user_id = Column(Integer, primary_key=True)
+    tag = Column(String(64), primary_key=True)
+    __table_args__ = (
+        Index("ix_user_tags_tag", "tag"),
+    )
+
+    user = relationship(
+        "User",
+        primaryjoin="foreign(UserTag.user_id) == User.id",
+        back_populates="tag_rows",
+        viewonly=True,
+    )
 
 
 class UserTemplate(Base):
@@ -278,7 +474,7 @@ class UserUsageResetLogs(Base):
     __tablename__ = "user_usage_logs"
 
     id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey(T_USERS + ".id"))
+    user_id = Column(Integer, ForeignKey(T_USERS + ".id", ondelete="CASCADE"))
     user = relationship("User", back_populates="usage_logs")
     used_traffic_at_reset = Column(BigInteger, nullable=False)
     reset_at = Column(DateTime, default=datetime.utcnow)
@@ -288,7 +484,7 @@ class Proxy(Base):
     __tablename__ = "proxies"
 
     id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey(T_USERS + ".id"))
+    user_id = Column(Integer, ForeignKey(T_USERS + ".id", ondelete="CASCADE"))
     user = relationship("User", back_populates="proxies")
     type = Column(Enum(ProxyTypes), nullable=False)
     settings = Column(JSON, nullable=False)
@@ -350,6 +546,13 @@ class ProxyHost(Base):
     noise_setting = Column(String(2000), nullable=True)
     random_user_agent = Column(Boolean, nullable=False, default=False, server_default='0')
     use_sni_as_host = Column(Boolean, nullable=False, default=False, server_default="0")
+    # Rebecca rotation (random|ttl per comma list) — migration 0037
+    address_selection_mode = Column(String(16), nullable=True, default="random")
+    address_selection_ttl = Column(Integer, nullable=True)
+    sni_selection_mode = Column(String(16), nullable=True, default="random")
+    sni_selection_ttl = Column(Integer, nullable=True)
+    host_selection_mode = Column(String(16), nullable=True, default="random")
+    host_selection_ttl = Column(Integer, nullable=True)
 
 
 class System(Base):
@@ -405,9 +608,9 @@ class NodeUserUsage(Base):
 
     id = Column(Integer, primary_key=True)
     created_at = Column(DateTime, unique=False, nullable=False)  # one hour per record
-    user_id = Column(Integer, ForeignKey(T_USERS + ".id"))
+    user_id = Column(Integer, ForeignKey(T_USERS + ".id", ondelete="CASCADE"))
     user = relationship("User", back_populates="node_usages")
-    node_id = Column(Integer, ForeignKey(T_NODES + ".id"))
+    node_id = Column(Integer, ForeignKey(T_NODES + ".id", ondelete="CASCADE"))
     node = relationship("Node", back_populates="user_usages")
     used_traffic = Column(BigInteger, default=0)
 
@@ -420,7 +623,7 @@ class NodeUsage(Base):
 
     id = Column(Integer, primary_key=True)
     created_at = Column(DateTime, unique=False, nullable=False)  # one hour per record
-    node_id = Column(Integer, ForeignKey(T_NODES + ".id"))
+    node_id = Column(Integer, ForeignKey(T_NODES + ".id", ondelete="CASCADE"))
     node = relationship("Node", back_populates="usages")
     uplink = Column(BigInteger, default=0)
     downlink = Column(BigInteger, default=0)
@@ -430,7 +633,7 @@ class NotificationReminder(Base):
     __tablename__ = "notification_reminders"
 
     id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey(T_USERS + ".id"))
+    user_id = Column(Integer, ForeignKey(T_USERS + ".id", ondelete="CASCADE"))
     user = relationship("User", back_populates="notification_reminders")
     type = Column(Enum(ReminderType), nullable=False)
     threshold = Column(Integer, nullable=True)

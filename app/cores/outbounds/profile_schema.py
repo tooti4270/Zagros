@@ -303,6 +303,18 @@ _KIND_SCHEMAS: dict[OutboundKind, dict] = {
          "sni": _str("sni", "SNI", group="security")},
         required=("server", "server_port", "username", "password"),
         description="NaïveProxy upstream (parsed from naive+https:// links; host egress not implemented yet)"),
+    OutboundKind.SNELL: _schema(
+        {**_server_fields(),
+         "psk": _str("psk", "server PSK", group="auth", secret=True),
+         "userkey": _str("userkey", "userkey (multi-user)", group="auth",
+                         secret=True),
+         "version": _str("version", "version", group="basic", default="5"),
+         "obfs_mode": _select("obfs_mode", "obfuscation", group="transport",
+                              options=["none", "http"], default="none"),
+         "obfs_host": _str("obfs_host", "obfuscation host",
+                           group="transport")},
+        required=("server", "server_port", "psk"),
+        description="Snell upstream (parsed from snell:// links; host egress not implemented yet)"),
     OutboundKind.OPENVPN: _schema(
         {**_server_fields(),
          "proto": _select("proto", "protocol", group="basic",

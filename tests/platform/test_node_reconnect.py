@@ -150,14 +150,17 @@ def test_reconnect_revives_a_paired_node_with_a_heartbeat(env_runtime, monkeypat
 
 
 # --------------------------------------------------------------------------- #
-# 2 — a pending node is discovered and paired on its own                       #
+# 2 — a pending node with an operator-confirmed pin is paired on its own.      #
+#     (Without a confirmed pin, reconnect must refuse — bug hunt §1 H2;       #
+#     see tests/test_dwave_s1h2_node_repair.py.)                               #
 # --------------------------------------------------------------------------- #
 
 def test_reconnect_pairs_a_pending_node(env_runtime, monkeypatch):
     from app.nodes import service
 
     rt = env_runtime
-    node_id = _node(rt, "rr_pending", status="pending", paired=False)
+    node_id = _node(rt, "rr_pending", status="pending", paired=False,
+                    expected_certificate_fingerprint="a" * 64)
     calls: dict = {}
 
     async def fake_discover(runtime, nid):
@@ -193,7 +196,8 @@ def test_reconnect_pairs_a_pending_node(env_runtime, monkeypatch):
     view = asyncio.run(service.reconnect(rt, node_id))
 
     assert view.status == "connected"
-    # the fingerprint is the one the node published, and the id is cross-checked
+    # the fingerprint used is the operator-confirmed pin stored on the row
+    # (which the node still serves), and the id is cross-checked
     assert calls["fingerprint"] == "a" * 64
     assert calls["hint"] == "node-abc"
     # a node that just came up is configured and started, not left half-done
@@ -502,8 +506,12 @@ def test_core_versions_lists_what_the_node_could_install(env_runtime, monkeypatc
 # --------------------------------------------------------------------------- #
 
 def test_installer_comes_from_the_scripts_repository(env_runtime, monkeypatch):
-    """Installing a node must not depend on the agent repository being
-    reachable: the script and the CLI live next to the panel's installer."""
+    """Installing a node must not depend on ANY external repository being
+    reachable: the panel serves the installer (and the pinned agent
+    source) itself, from its token-scoped bootstrap URLs. This supersedes
+    the original form of this test, which pinned the command to the
+    zagros-scripts repository — that path still fetched the stock
+    upstream agent image, which rejects this panel's signed calls."""
     from app.nodes import service
 
     rt = env_runtime
@@ -513,7 +521,8 @@ def test_installer_comes_from_the_scripts_repository(env_runtime, monkeypatch):
 
     command = service._installer_command(_row(rt, node_id), "tok").command
 
-    assert "zagros-scripts/v1.2.3/install-node.sh" in command
+    assert "/node-bootstrap/tok/install-node.sh" in command
+    assert "raw.githubusercontent.com" not in command
     assert "zagros-node/main/scripts/install.sh" not in command
 
 

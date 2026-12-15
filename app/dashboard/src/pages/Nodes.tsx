@@ -2,17 +2,19 @@
 //
 // A node is a separate Docker-deployed agent that can host EVERY core the
 // panel supports (xray, sing-box, OpenVPN, WireGuard, SSH, SoftEther, PPTP).
-// The flow implemented here:
+// The flow implemented here (Nova-style):
 //
 //   add node (name / address / port / api port)
-//     → Generate installer command  (panel issues a one-time token)
+//     → the panel issues a one-time token and builds the installer command
 //     → run it on the node server
-//     → discover                    (node publishes its certificate)
-//     → confirm fingerprint         (trust on first use, like an SSH host key)
+//     → the panel pairs the node on its own (45s sweep / reconnect button):
+//       the live panel-minted token is the authorisation, and the served
+//       certificate becomes the stored pin for every later re-pair.
 //     → paired: manage its cores from the Cores page.
 //
-// "set manual" is the same pairing step without discovery, for operators who
-// copy the fingerprint straight from the node's console.
+// "set manual" remains as the fallback pairing step — with discovery, for
+// nodes whose token has lapsed or that were installed outside this flow —
+// where the operator confirms the fingerprint like an SSH host key.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity, ClipboardCopy, HardDrive, KeyRound, Pencil, Plus, RefreshCcw,
@@ -31,7 +33,7 @@ import { copyText } from "../lib/clipboard";
 import { useDigits, formatBytes } from "../lib/format";
 import { useT, useTDynamic } from "../lib/i18n";
 import type {
-  InstallerCommand, Node, NodeDiscovery, NodeList, SyncResult,
+  InstallerCommand, Node, NodeDiscovery, NodeList, PairingStatus, SyncResult,
 } from "../lib/types";
 
 const statusTone = (status: string) =>
@@ -74,7 +76,7 @@ export default function Nodes() {
     // catch up. Poll faster while something is still pending so the status
     // change is visible without a manual refresh.
     refetchInterval: (q) =>
-      (q.state.data?.nodes ?? []).some((n) => n.pending) ? 7000 : 20000,
+      (q.state.data?.nodes ?? []).some((n) => n.pending) ? 4000 : 20000,
   });
 
   const heartbeat = useMutation({
@@ -138,7 +140,7 @@ export default function Nodes() {
         <Card>
           <EmptyState
             title={t("No nodes yet")}
-            hint={t("Add a node, generate its installer command, run it on the remote server and confirm the certificate fingerprint.")}
+            hint={t("Add a node, run the installer command on the remote server — the panel pairs it automatically.")}
             action={<Button size="sm" onClick={() => setAddOpen(true)}><Plus size={13} />{t("add node")}</Button>}
           />
         </Card>
@@ -195,6 +197,18 @@ export default function Nodes() {
                 )}
                 {pending && !node.last_error && (
                   <p className="mt-2 rounded-lg bg-brand-soft px-2.5 py-1.5 text-[11px] text-content-2">{t("Not paired yet — run the installer command on the node. The panel checks every 45s and pairs it automatically; use reconnect to try now.")}</p>
+                )}
+                {pending && (
+                  <p className="mt-1.5 text-[11px] text-content-3">
+                    {t("open in firewall")}{" "}
+                    <span dir="ltr" className="font-mono">{node.port} · {node.api_port}</span>
+                  </p>
+                )}
+                {pending && node.registration_token_expires_at && (
+                  <p className="mt-1.5 text-[11px] text-content-3">
+                    {t("installer token valid until")}{" "}
+                    <span dir="ltr">{new Date(node.registration_token_expires_at).toLocaleString()}</span>
+                  </p>
                 )}
 
                 <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-border pt-3">
@@ -296,7 +310,7 @@ function AddNodeDialog({ onClose, onCreated }: {
 
   return (
     <Dialog open onClose={onClose} title={t("add Zagros node")}
-      subtitle={t("The panel issues a one-time token and builds the installer command.")}
+      subtitle={t("The panel issues a one-time token and builds the installer command; pairing then completes on its own.")}
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>{t("common.cancel")}</Button>
@@ -427,6 +441,8 @@ function InstallerDialog({ nodeId, preset, onClose, onPair }: {
 }) {
   const t = useT();
   const [rotated, setRotated] = useState(false);
+  const [fullCommand, setFullCommand] = useState(false);
+  const [override, setOverride] = useState<InstallerCommand | null>(null);
 
   const command = useQuery({
     queryKey: ["zagros", "node-installer", nodeId, rotated],
@@ -443,12 +459,34 @@ function InstallerDialog({ nodeId, preset, onClose, onPair }: {
   const rotate = useMutation({
     mutationFn: () => api.get<InstallerCommand>(
       `/zagros/nodes/${nodeId}/installer-command?rotate=true`),
-    onSuccess: () => { setRotated((v) => !v); toast.ok("a new one-time token was issued"); },
+    onSuccess: (data) => {
+      setOverride(data); setRotated((v) => !v);
+      toast.ok("a new one-time token was issued");
+    },
     onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
   });
+  const retry = useMutation({
+    mutationFn: () => api.post(`/zagros/nodes/${nodeId}/reconnect`),
+    onSuccess: () => toast.ok("node reconnected"),
+    onError: () => { /* the live status box explains why, in Persian */ },
+  });
+  // Live pairing verdict (plain Persian from the panel), polled while the
+  // dialog is open and the node is not paired yet.
+  const pairing = useQuery({
+    queryKey: ["zagros", "node-pairing", nodeId],
+    queryFn: () => api.get<PairingStatus>(`/zagros/nodes/${nodeId}/pairing-status`),
+    refetchInterval: (q) => (q.state.data?.stage === "paired" ? false : 4000),
+  });
 
-  const installer = preset?.installer ?? command.data;
+  const installer = override ?? preset?.installer ?? command.data;
   const current = preset?.node ?? node.data;
+  // The short panel-served bootstrap is the primary command; the classic
+  // long form (fetching the installer from the scripts repository) stays
+  // one click away for servers that cannot reach this panel's address.
+  const shownCommand = installer
+    ? (fullCommand || !installer.bootstrap_command
+      ? installer.command : installer.bootstrap_command)
+    : "";
 
   return (
     <Dialog open wide onClose={onClose} title={t("installer command")}
@@ -463,16 +501,31 @@ function InstallerDialog({ nodeId, preset, onClose, onPair }: {
       }>
       {!installer ? <Skeleton className="h-32" /> : (
         <div className="space-y-3">
-          <CommandBlock value={installer.command} />
+          <ol className="space-y-1.5 text-[12px] leading-5 text-content-2">
+            <li>{t("node step firewall")}{" "}
+              <span dir="ltr" className="font-mono font-semibold">
+                {(installer.firewall_ports?.length
+                  ? installer.firewall_ports
+                  : [current?.port, current?.api_port]).filter(Boolean).join(" · ")}
+              </span>
+            </li>
+            <li>{t("node step paste")}</li>
+          </ol>
+          <CommandBlock value={shownCommand} />
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="secondary" onClick={async () => {
-              await copyText(installer.command); toast.ok("command copied");
+              await copyText(shownCommand); toast.ok("command copied");
             }}>
               <ClipboardCopy size={13} /> copy
             </Button>
-            {!preset && current?.status !== "connected" && (
+            {installer.bootstrap_command && (
+              <Button size="sm" variant="ghost" onClick={() => setFullCommand((v) => !v)}>
+                {fullCommand ? t("use the short command instead") : t("use the full command instead")}
+              </Button>
+            )}
+            {current?.status !== "connected" && pairing.data?.stage !== "paired" && (
               <Button size="sm" variant="ghost" onClick={() => rotate.mutate()} loading={rotate.isPending}>
-                <RefreshCcw size={13} />{t("rotate token")}</Button>
+                <RefreshCcw size={13} />{t("new command (new token)")}</Button>
             )}
           </div>
           {installer.registration_token && (
@@ -484,9 +537,39 @@ function InstallerDialog({ nodeId, preset, onClose, onPair }: {
               <p className="mt-1.5 text-[11px] text-content-2">{t("Shown once. The panel keeps it sealed only until pairing completes.")}</p>
             </div>
           )}
-          <ul className="space-y-1 text-[11px] text-content-3">
-            {installer.notes.map((note) => <li key={note}>• {note}</li>)}
-          </ul>
+          <p className="text-[12px] leading-5 text-content-2">{t("node step wait")}</p>
+          {!pairing.data && (
+            <div className="rounded-xl border border-brand/30 bg-brand-soft p-3">
+              <p className="text-[11px] font-semibold text-content-3">{t("pairing live status")}</p>
+              <p className="mt-1 text-[12px] text-content-2">در حال چک کردن نود…</p>
+            </div>
+          )}
+          {pairing.data && (
+            <div className={pairing.data.stage === "paired"
+              ? "rounded-xl border border-ok/40 bg-ok-soft p-3"
+              : "rounded-xl border border-brand/30 bg-brand-soft p-3"}>
+              <p className="text-[11px] font-semibold text-content-3">
+                {t("pairing live status")}
+                {pairing.data.checked_at && (
+                  <span dir="ltr"> · {new Date(pairing.data.checked_at).toLocaleTimeString()}</span>
+                )}
+              </p>
+              <p className="mt-1 text-[12px] leading-5 text-content">
+                {pairing.data.stage === "paired"
+                  ? t("node paired done") : pairing.data.message_fa}
+              </p>
+              {pairing.data.hint_fa && pairing.data.stage !== "paired" && (
+                <p className="mt-1 text-[11px] leading-5 text-content-2">{pairing.data.hint_fa}</p>
+              )}
+              {pairing.data.stage !== "paired" && (
+                <Button size="sm" variant="secondary" className="mt-2"
+                  onClick={() => { retry.mutate(); pairing.refetch(); }}
+                  loading={retry.isPending}>
+                  <RefreshCcw size={13} />{t("check again now")}
+                </Button>
+              )}
+            </div>
+          )}
         </div>
       )}
     </Dialog>

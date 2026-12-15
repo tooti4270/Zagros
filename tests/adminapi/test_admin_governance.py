@@ -496,8 +496,7 @@ def test_apply_template_endpoint_updates_batch(monkeypatch) -> None:
 
     with GetDB() as db:
         tpl = _mk_template(db, name="batch", data_limit=3 * 1024 ** 3,
-                           expire_duration=14 * 86400,
-                           core_access={"wireguard": ["wg0"]})
+                           expire_duration=14 * 86400)
         admin = _mk_admin(db, username="tpl-boss")
         ua = crud.create_user(db, UserCreate(username="tpl_ua",
                                              proxies={"vless": {}}), admin=admin)
@@ -533,10 +532,25 @@ def test_apply_template_endpoint_updates_batch(monkeypatch) -> None:
         assert ua.data_limit == 3 * 1024 ** 3
         expected = datetime.utcnow() + timedelta(days=14)
         assert abs(datetime.utcfromtimestamp(ua.expire) - expected) < timedelta(minutes=2)
-    # grants converged full-state from the template's core_access
-    by_user = {u: g for u, g, _ in applied_calls}
-    assert by_user["tpl_ua"] == {"wireguard": ["wg0"]}
-    assert all(rv is True for _, _, rv in applied_calls)
+    # quota/expiry-only template: no grant manipulation at all
+    assert applied_calls == []
+
+    # a template carrying core_access is refused by the service gate
+    with GetDB() as db:
+        grant_tpl = _mk_template(db, name="batch-grants",
+                                 core_access={"wireguard": ["wg0"]})
+        grant_tpl_id = grant_tpl.id
+    _app_warm.app.dependency_overrides[_get_runtime] = lambda: SimpleNamespace()
+    try:
+        resp = TestClient(_app_warm.app).post(
+            "/api/zagros/users/apply-template",
+            json={"template_id": grant_tpl_id, "usernames": ["tpl_ua"]},
+            headers={"Authorization": f"Bearer {_current_admin_token}"},
+        )
+    finally:
+        _app_warm.app.dependency_overrides.pop(_get_runtime, None)
+    assert resp.status_code == 422, resp.text
+    assert "Service" in resp.text
 
 
 def test_bulk_inbound_adds_tag_and_blocks_xray(monkeypatch) -> None:
@@ -577,18 +591,21 @@ def test_bulk_inbound_adds_tag_and_blocks_xray(monkeypatch) -> None:
     _app_warm.app.dependency_overrides[_get_runtime] = lambda: SimpleNamespace()
     client = TestClient(_app_warm.app)
     try:
-        # xray is rejected with a clear 400 (per-protocol proxy sets)
+        # service-only gate: bulk ADD is refused for every core
+        for core_id, tag in (("xray", "VLESS_IN"), ("wireguard", "wg-nl")):
+            r = client.post("/api/zagros/users/bulk-inbound",
+                            json={"action": "add", "core_id": core_id,
+                                  "tag": tag, "usernames": ["bi_u1"]},
+                            headers={"Authorization": f"Bearer {token}"})
+            assert r.status_code == 422, r.text
+            assert "Service" in r.text
+        # bulk REMOVE (revoke) stays allowed
         r = client.post("/api/zagros/users/bulk-inbound",
-                        json={"action": "add", "core_id": "xray",
-                              "tag": "VLESS_IN", "usernames": ["bi_u1"]},
-                        headers={"Authorization": f"Bearer {token}"})
-        assert r.status_code == 400, r.text
-        r = client.post("/api/zagros/users/bulk-inbound",
-                        json={"action": "add", "core_id": "wireguard",
-                              "tag": "wg-nl", "usernames": ["bi_u1"]},
+                        json={"action": "remove", "core_id": "wireguard",
+                              "tag": "wg0", "usernames": ["bi_u1"]},
                         headers={"Authorization": f"Bearer {token}"})
     finally:
         _app_warm.app.dependency_overrides.pop(_get_runtime, None)
     assert r.status_code == 200, r.text
     assert r.json()["changed"] == ["bi_u1"]
-    assert fake_grants == {"wireguard": sorted(["wg0", "wg-nl"])}
+    assert fake_grants == {"wireguard": []}

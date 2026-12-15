@@ -11,6 +11,8 @@ Mechanics (what the protocol requires):
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import os
@@ -95,6 +97,13 @@ class _Listener:
             cwd=directory,
         )
         self.mgmt: ManagementClient | None = None
+
+
+def _read_bytes(path: str) -> bytes:
+    """§4 L9: read a file fully with the descriptor CLOSED (the cert
+    loaders used bare open(...).read() — leaked fds on error paths)."""
+    with open(path, "rb") as fh:
+        return fh.read()
 
 
 class LocalOpenVPNBackend:
@@ -338,10 +347,10 @@ class LocalOpenVPNBackend:
             from cryptography.hazmat.primitives import serialization
             from cryptography.x509.oid import ExtendedKeyUsageOID, ExtensionOID
 
-            cert = x509.load_pem_x509_certificate(open(cert_path, "rb").read())
-            ca = x509.load_pem_x509_certificate(open(ca_path, "rb").read())
+            cert = x509.load_pem_x509_certificate(_read_bytes(cert_path))
+            ca = x509.load_pem_x509_certificate(_read_bytes(ca_path))
             cert.verify_directly_issued_by(ca)
-            key = serialization.load_pem_private_key(open(key_path, "rb").read(), password=None)
+            key = serialization.load_pem_private_key(_read_bytes(key_path), password=None)
             cert_pub = cert.public_key().public_bytes(
                 serialization.Encoding.DER,
                 serialization.PublicFormat.SubjectPublicKeyInfo)
@@ -383,7 +392,7 @@ class LocalOpenVPNBackend:
             try:
                 from cryptography import x509
                 from cryptography.x509.oid import NameOID
-                cert = x509.load_pem_x509_certificate(open(paths["server.crt"], "rb").read())
+                cert = x509.load_pem_x509_certificate(_read_bytes(paths["server.crt"]))
                 cn = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
             except Exception:  # noqa: BLE001
                 cn = ""
@@ -616,14 +625,25 @@ class LocalOpenVPNBackend:
                     continue
                 try:
                     row = json.loads(line)
+                    if "cn_b64" in row:
+                        # §3 M4: current hooks encode the common name
+                        # as base64 so arbitrary CN bytes cannot break
+                        # or forge the JSON record. Legacy plain-cn
+                        # rows remain readable below.
+                        common_name = base64.b64decode(
+                            str(row["cn_b64"]), validate=True,
+                        ).decode("utf-8")
+                    else:
+                        common_name = str(row["cn"])
                     records.append(DisconnectRecord(
-                        common_name=row["cn"],
+                        common_name=common_name,
                         bytes_received=int(row.get("bytes_received", 0)),
                         bytes_sent=int(row.get("bytes_sent", 0)),
                         duration_seconds=int(row.get("duration", 0)),
                         ended_at=int(row.get("ts", 0)),
                     ))
-                except (ValueError, KeyError) as exc:
+                except (ValueError, KeyError, binascii.Error,
+                        UnicodeDecodeError) as exc:
                     logger.warning("bad disconnect-log line skipped: %s", exc)
         os.unlink(tmp)
         return records

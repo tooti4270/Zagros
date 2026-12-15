@@ -88,6 +88,7 @@ export default function Certificates() {
                   <div className="flex items-center gap-2">
                     <h3 className="truncate text-sm font-semibold">{c.name}</h3>
                     {acmeNames.has(c.name) && <Badge tone="info">ACME</Badge>}
+                    {c.in_use && <Badge tone="warn">{t("certificates.inUse")}</Badge>}
                     {c.self_signed && <Badge tone="warn">{t("self-signed")}</Badge>}
                     {!c.has_key && <Badge tone="danger">cert only</Badge>}
                   </div>
@@ -97,6 +98,11 @@ export default function Certificates() {
                   {c.expired ? t("expired") : t("{days}d left", { days: c.days_left })}
                 </Badge>
               </div>
+              {c.in_use && (
+                <ul className="mt-2 space-y-0.5 text-[11px] text-warn">
+                  {(c.usages ?? []).map((u, i) => <li key={i}>{u.label}</li>)}
+                </ul>
+              )}
               <div className="mt-3 grid grid-cols-2 gap-2 text-[11px] text-content-3">
                 <span>{t("issued {date}", { date: formatDate(c.not_before, digits) })}</span>
                 <span>{t("expires {date}", { date: formatDate(c.not_after, digits) })}</span>
@@ -123,7 +129,13 @@ export default function Certificates() {
       <ConfirmDialog open={!!deleteFor} onClose={() => setDeleteFor(null)}
         onConfirm={() => deleteFor && del.mutate(deleteFor)}
         title={`delete certificate — ${deleteFor?.name ?? ""}`}
-        body="Cores pointing at these files will fail their next restart until re-pointed."
+        body={deleteFor?.in_use ? t("certificates.inUseBody") : t("certificates.deleteBody")}
+        confirmDisabled={Boolean(deleteFor?.in_use)}
+        extra={deleteFor?.in_use ? (
+          <ul className="space-y-1 rounded-lg bg-surface-2 px-3 py-2 text-xs">
+            {(deleteFor.usages ?? []).map((u, i) => <li key={i}>{u.label}</li>)}
+          </ul>
+        ) : undefined}
         danger loading={del.isPending} />
     </div>
   );

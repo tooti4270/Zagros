@@ -49,13 +49,17 @@ export default function Routing() {
     if (load.data) setRules(load.data.rules);
   }, [load.data]);
 
-  const markDirty = (next: RoutingRule[]) => { setRules(next); setDirty(true); };
-
+  // help-batch2: ONE-stage save — every change (form save, toggle,
+  // delete, drag) persists to the server immediately; "deploy" only
+  // pushes the saved rules to the cores. No second save to forget.
   const save = useMutation({
-    mutationFn: () => api.put("/zagros/routing/rules", { rules }),
-    onSuccess: () => { toast.ok(t("common.saved")); setDirty(false); qc.invalidateQueries({ queryKey: ["zagros", "routing"] }); },
-    onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
+    mutationFn: (next: RoutingRule[]) => api.put("/zagros/routing/rules", { rules: next }),
+    onSuccess: () => { setDirty(false); qc.invalidateQueries({ queryKey: ["zagros", "routing"] }); },
+    onError: (e) => { setDirty(true); toast.error(e instanceof ApiError ? e.message : t("common.error")); },
   });
+  const markDirty = (next: RoutingRule[]) => {
+    setRules(next); setDirty(true); save.mutate(next);
+  };
   const dryRun = useMutation({
     mutationFn: () => api.post<RoutePreview>("/zagros/routing/preview", { rules }),
     onSuccess: (data) => setPreview(data),
@@ -95,14 +99,14 @@ export default function Routing() {
       <div className="flex flex-wrap items-center gap-2">
         <h1 className="me-auto flex items-center gap-2 text-lg font-bold tracking-tight">
           <RouteIcon size={18} className="text-brand" />{t("nav.routing")}
-          {dirty && <Badge tone="warn" dot>unsaved</Badge>}
+          
         </h1>
         <Button variant="secondary" size="sm" onClick={() => dryRun.mutate()} loading={dryRun.isPending} disabled={!rules.length}>
           <Eye size={13} /> {t("common.preview")}
         </Button>
-        <Button variant="secondary" size="sm" onClick={() => save.mutate()} loading={save.isPending} disabled={!dirty}>
-          <Save size={13} /> {t("common.save")}
-        </Button>
+        <Badge tone={save.isPending ? "warn" : "ok"} dot>
+          {save.isPending ? t("batch2.saving") : t("batch2.autosaved")}
+        </Badge>
         <Button size="sm" onClick={() => deploy.mutate()} loading={deploy.isPending} disabled={!rules.length}>
           <Rocket size={13} /> {t("common.deploy")}
         </Button>
@@ -110,7 +114,7 @@ export default function Routing() {
           <Plus size={13} />{t("rule")}</Button>
       </div>
 
-      <p className="text-xs text-content-3">{t("Rules are evaluated by priority, first match wins. Drag cards to reorder — priorities renumber automatically (10, 20, 30…). Target compatibility is evaluated from the selected source inbounds and network.")}</p>
+      <p className="text-xs text-content-3">{t("Rules are evaluated by priority, first match wins. Drag cards to reorder — priorities renumber automatically (10, 20, 30…). Target compatibility is evaluated from the selected source inbounds and network.")} {t("batch2.applyHint")}</p>
 
       {load.isLoading ? null : rules.length === 0 ? (
         <Card>
@@ -130,7 +134,7 @@ export default function Routing() {
                   rule={r}
                   onEdit={() => setEditIdx(i)}
                   onToggle={(v) => markDirty(rules.map((x, xi) => xi === i ? { ...x, enabled: v } : x))}
-                  onDelete={() => markDirty(rules.filter((_, xi) => xi !== i))}
+                  onDelete={() => { if (window.confirm(`${t("common.delete")} — ${r.name}?`)) markDirty(rules.filter((_, xi) => xi !== i)); }}
                 />
               ))}
             </div>
@@ -224,8 +228,9 @@ function MatcherSummary({ rule }: { rule: RoutingRule }) {
   if (m.domains?.length) chips.push(`domains: ${m.domains.slice(0, 3).join(", ")}${m.domains.length > 3 ? "…" : ""}`);
   if (m.domain_suffixes?.length) chips.push(`suffix: ${m.domain_suffixes.slice(0, 2).join(", ")}`);
   if (m.geoips?.length) chips.push(`country ∈ {${m.geoips.join(", ").toUpperCase()}}`);
-  if (m.ciders?.length) chips.push(`ip: ${m.ciders.slice(0, 2).join(", ")}`);
-  if (m.ports?.length) chips.push(`port ${m.ports.join(", ")}`);
+  if (m.ip_cidrs?.length) chips.push(`ip: ${m.ip_cidrs.slice(0, 2).join(", ")}`);
+  const portChips = [...(m.ports ?? []).map(String), ...(m.port_ranges ?? [])];
+  if (portChips.length) chips.push(`port ${portChips.join(", ")}`);
   if (m.protocols?.length) chips.push(`proto: ${m.protocols.join(", ")}`);
   if (m.networks?.length) chips.push(`net: ${m.networks.join(", ")}`);
   if (m.process_names?.length) chips.push(`proc: ${m.process_names.join(", ")}`);
@@ -464,9 +469,14 @@ function RuleDialog({ rule, targets, inboundGroups, existingNames, onClose, onSa
               datalist={GEO_DEFAULT} placeholder="ir" />
             <ChipField label={t("protocol")} values={m.protocols ?? []} onChange={(v) => setMatcher({ protocols: v })}
               datalist={PROTOCOL_HINT} placeholder="bittorrent" />
-            <ChipField label={t("target CIDR")} values={m.ciders ?? []} onChange={(v) => setMatcher({ ciders: v })}
+            <ChipField label={t("target CIDR")} values={m.ip_cidrs ?? []} onChange={(v) => setMatcher({ ip_cidrs: v })}
               placeholder="geoip:private / 1.2.3.0/24" />
-            <ChipField label="ports" values={m.ports ?? []} onChange={(v) => setMatcher({ ports: v })}
+            <ChipField label="ports"
+              values={[...(m.ports ?? []).map(String), ...(m.port_ranges ?? [])]}
+              onChange={(v) => setMatcher({
+                ports: v.filter((x) => /^\d+$/.test(x)).map(Number),
+                port_ranges: v.filter((x) => /^\d+-\d+$/.test(x)),
+              })}
               placeholder="53 / 1000-2000" />
             <Field label="network">
               <Select value={(m.networks ?? []).join(",")} onChange={(e) => setMatcher({ networks: e.target.value ? [e.target.value] : [] })}>

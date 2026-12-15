@@ -230,6 +230,7 @@ class LocalSingBoxBackend:
         vendor release and verified before install). Order: vendored build →
         upstream build (accounting then degrades, honestly, via the probe).
         """
+        from app.cores.drivers.singbox import vendor_track
         from app.cores.github_install import host_arch, host_os, install_from_github
 
         system, arch = host_os(), host_arch()
@@ -237,10 +238,20 @@ class LocalSingBoxBackend:
         bare = os.path.basename(self.executable) == self.executable
         target = (os.path.join(os.path.abspath(self.work_dir), self.executable)
                   if bare else self.executable)
-        version = version or self.settings.get("release_version", "1.12.4") or None
+        version = (version or self.settings.get(
+            "release_version", vendor_track.VENDOR_DEFAULT_VERSION) or None)
+        if version:
+            version = str(version).lstrip("v")
         source = "upstream"
         tag: str | None = None
-        if version:
+        if version and vendor_track.is_panel_pinned(version):
+            # Panel-served pinned vendored build (the 1.14/Snell line):
+            # exact bytes bundled with the panel, SHA-256 verified
+            # fail-closed before placement — the NAIVE-track pattern.
+            tag = vendor_track.install_vendor_build(
+                self.settings, version, target)
+            source = "vendor"
+        elif version:
             vendored_asset = f"sing-box-{version}-v2rayapi-{system}-{arch}{suffix}"
             checksum = _vendored_checksum(version, vendored_asset)
             if checksum:

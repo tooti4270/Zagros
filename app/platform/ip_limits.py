@@ -5,6 +5,13 @@ and NEVER removes an account. It observes authenticated source IPs across all
 cores, keeps the earliest ``ip_limit`` addresses, and temporarily blocks only
 new overflow addresses on managed VPN listeners. Dashboard/subscription HTTP
 ports are not listener claims and therefore remain reachable.
+
+Accepted design (§2 L4): bans key on the SOURCE IP alone — the nftables
+sets cannot key per user — so several users behind one CGNAT/NAT address
+share ban collateral: if one of them overflows, that address is blocked
+for everyone on it for the ban duration. Accounting stays per-user; only
+the enforcement granularity is per-IP, and that is a property of the
+firewall layer, not an accounting bug.
 """
 from __future__ import annotations
 
@@ -27,33 +34,49 @@ from app.persistence.models import IPBanModel, UserModel
 logger = logging.getLogger(__name__)
 SETTINGS_KEY = "ip_limits"
 DEFAULT_BAN_MINUTES = 15
-DEFAULT_REVIEW_SECONDS = 5
+# Perf (optimize/perf P1): the default review cadence was 5 s, which kept a
+# cross-core observation pass (core session reads + DB work) running almost
+# continuously on idle panels. 30 s still bans an overflow IP within half a
+# minute of its first sighting — far inside the 15-minute ban duration it
+# triggers — and operators who want the old behaviour can set
+# review_interval_seconds back to 5 (the accepted range is unchanged).
+DEFAULT_REVIEW_SECONDS = 30
 _TABLE = "zagros_ip_limit"
 
 
-def load_settings(runtime) -> dict[str, int]:
+def load_settings(runtime) -> dict:
+    from app.platform.overpanel import autoban_extras
     from app.platform.settings_kv import load
 
-    raw = load(runtime.session_factory, SETTINGS_KEY, {})
+    raw = load(runtime.session_factory, SETTINGS_KEY, {}) or {}
     return {
         "ban_duration_minutes": max(1, min(10_080, int(
             raw.get("ban_duration_minutes") or DEFAULT_BAN_MINUTES))),
         "review_interval_seconds": max(5, min(300, int(
             raw.get("review_interval_seconds") or DEFAULT_REVIEW_SECONDS))),
+        **autoban_extras(raw),
     }
 
 
 def save_settings(runtime, *, ban_duration_minutes: int,
-                  review_interval_seconds: int) -> dict[str, int]:
-    from app.platform.settings_kv import save
+                  review_interval_seconds: int,
+                  extras: dict | None = None) -> dict:
+    from app.platform.overpanel import autoban_extras
+    from app.platform.settings_kv import load, save
 
     if not 1 <= int(ban_duration_minutes) <= 10_080:
         raise ValueError("ban duration must be between 1 and 10080 minutes")
     if not 5 <= int(review_interval_seconds) <= 300:
         raise ValueError("review interval must be between 5 and 300 seconds")
+    raw = load(runtime.session_factory, SETTINGS_KEY, {}) or {}
+    merged = {**raw, **(extras or {})}
+    # validate whitelist entries loudly (a typo must not silently unban all)
+    for item in merged.get("whitelist") or []:
+        ipaddress.ip_network(str(item), strict=False)
     value = {
         "ban_duration_minutes": int(ban_duration_minutes),
         "review_interval_seconds": int(review_interval_seconds),
+        **autoban_extras(merged),
     }
     save(runtime.session_factory, SETTINGS_KEY, value)
     return value
@@ -160,6 +183,7 @@ async def collect_observations(runtime) -> tuple[
     failed.extend(f"node:{name}" for name in node_failed)
 
     first_by_ip: dict[tuple[int, str], datetime] = {}
+    persistence_failed = False
     try:
         from app.platform.monitoring import publish_poll
         first_by_ip = await publish_poll(
@@ -167,6 +191,7 @@ async def collect_observations(runtime) -> tuple[
             probed_sources=probed, reset_after_seconds=reset_after)
     except Exception as exc:  # Monitoring persistence must not disable limits
         logger.warning("Monitoring snapshot persistence failed: %s", exc)
+        persistence_failed = True
 
     observed: dict[int, dict[str, datetime]] = defaultdict(dict)
     for row in monitor_rows:
@@ -185,6 +210,14 @@ async def collect_observations(runtime) -> tuple[
             if connected.tzinfo is None:
                 connected = connected.replace(tzinfo=timezone.utc)
             first = min(first, connected.astimezone(timezone.utc))
+        elif persistence_failed and (owner, ip) not in first_by_ip:
+            # §2 L4: persistence is down AND this row carries no
+            # connect time — its "first seen" would be a guess (now),
+            # and the keep-earliest choice would degrade to sorting
+            # by IP string, possibly banning the user's legitimate
+            # first address. Skip the row for banning this cycle
+            # rather than guessing the order.
+            continue
         observed[owner][ip] = min(observed[owner].get(ip, first), first)
     return dict(observed), online_users, sorted(failed), probed
 
@@ -216,16 +249,32 @@ def _limits(runtime) -> dict[int, int]:
 
 
 def _insert_bans(runtime, candidates: list[tuple[int, str]], now: datetime,
-                 minutes: int) -> list[IPBanModel]:
+                 minutes: int, extras: dict | None = None) -> list[IPBanModel]:
     if not candidates:
         return []
-    expires = now + timedelta(minutes=minutes)
+    from sqlalchemy import func as _func
+
+    from app.platform.overpanel import escalated_minutes
+
     created: list[IPBanModel] = []
     with runtime.session_factory() as session:
         for user_id, ip in candidates:
+            effective = minutes
+            if extras and extras.get("escalation_enabled"):
+                since = now - timedelta(
+                    days=int(extras.get("escalation_window_days") or 7))
+                prior = int(session.execute(
+                    select(_func.count()).select_from(IPBanModel).where(
+                        IPBanModel.ip == ip,
+                        IPBanModel.banned_at >= since)).scalar() or 0)
+                effective = escalated_minutes(minutes, prior, extras)
             row = IPBanModel(
-                user_id=user_id, ip=ip, banned_at=now, expires_at=expires,
-                reason="source IP exceeded user ip_limit", active=True,
+                user_id=user_id, ip=ip, banned_at=now,
+                expires_at=now + timedelta(minutes=effective),
+                reason="source IP exceeded user ip_limit"
+                       + (f" (repeat offence x{effective // max(minutes,1)})"
+                          if effective > minutes else ""),
+                active=True,
             )
             session.add(row)
             created.append(row)
@@ -407,17 +456,21 @@ async def run_once(runtime, *, force: bool = False) -> dict[str, int]:
         globally_banned = {row.ip for row in before}
         observed, online_users, failed, probed = await collect_observations(runtime)
         limits = await asyncio.to_thread(_limits, runtime)
+        from app.platform.overpanel import ip_whitelisted
         candidates: list[tuple[int, str]] = []
-        for user_id, limit in limits.items():
+        for user_id, limit in (limits.items() if settings.get("enabled", True)
+                               else []):
             available = [(ip, first) for ip, first in observed.get(user_id, {}).items()
                          if ip not in globally_banned]
             available.sort(key=lambda item: (item[1], item[0]))
             for ip, _first in available[limit:]:
+                if ip_whitelisted(ip, settings.get("whitelist") or []):
+                    continue
                 if (user_id, ip) not in active_before:
                     candidates.append((user_id, ip))
         created = await asyncio.to_thread(
             _insert_bans, runtime, candidates, now,
-            settings["ban_duration_minutes"])
+            settings["ban_duration_minutes"], settings)
         all_bans = before + created
         tcp, udp = await managed_ports(runtime)
         firewall_ok = await asyncio.to_thread(
@@ -473,3 +526,92 @@ def revoke_ban(runtime, ban_id: int) -> bool:
         row.active = False
         session.commit()
         return True
+
+
+# --------------------------------------------------------------------- #
+# help-batch2: operator actions from Monitoring (disconnect / block)
+# --------------------------------------------------------------------- #
+
+async def _converge_bans(runtime, now: datetime) -> tuple[bool, int]:
+    bans, _expired = await asyncio.to_thread(_expire_and_load, runtime, now)
+    tcp, udp = await managed_ports(runtime)
+    firewall_ok = await asyncio.to_thread(apply_firewall, bans, tcp, udp, now)
+    await _push_node_bans(runtime, bans)
+    return firewall_ok, len(bans)
+
+
+async def manual_ban(runtime, *, user_id: int, ip: str, minutes: int,
+                     reason: str = "مسدودسازی دستی از بخش پایش") -> dict:
+    """Block one (user, IP) now: ban row + nftables + node push + kick."""
+    ipaddress.ip_address(ip)  # validate
+    minutes = max(1, min(int(minutes), 60 * 24 * 365))
+    now = datetime.now(timezone.utc)
+    expires = now + timedelta(minutes=minutes)
+
+    def _upsert() -> int:
+        with runtime.session_factory() as session:
+            row = session.execute(
+                select(IPBanModel).where(
+                    IPBanModel.user_id == int(user_id),
+                    IPBanModel.ip == ip,
+                    IPBanModel.active.is_(True),
+                ).order_by(IPBanModel.id.desc())).scalars().first()
+            if row is None:
+                row = IPBanModel(user_id=int(user_id), ip=ip, banned_at=now,
+                                 expires_at=expires, reason=reason[:128],
+                                 active=True)
+                session.add(row)
+            else:
+                row.expires_at = max(row.expires_at, expires)
+                row.reason = reason[:128]
+            session.commit()
+            session.refresh(row)
+            return int(row.id)
+
+    ban_id = await asyncio.to_thread(_upsert)
+    firewall_ok, _count = await _converge_bans(runtime, now)
+    tcp, udp = await managed_ports(runtime)
+    closed = await _terminate(runtime, {ip}, tcp, udp)
+    return {"ban_id": ban_id, "user_id": int(user_id), "ip": ip,
+            "expires_at": expires.isoformat(), "firewall_ok": firewall_ok,
+            "connections_closed": closed}
+
+
+async def manual_unban(runtime, *, user_id: int, ip: str) -> dict:
+    now = datetime.now(timezone.utc)
+
+    def _deactivate() -> int:
+        with runtime.session_factory() as session:
+            result = session.execute(
+                update(IPBanModel).where(
+                    IPBanModel.user_id == int(user_id),
+                    IPBanModel.ip == ip,
+                    IPBanModel.active.is_(True),
+                ).values(active=False))
+            session.commit()
+            return int(result.rowcount or 0)
+
+    removed = await asyncio.to_thread(_deactivate)
+    firewall_ok, _count = await _converge_bans(runtime, now)
+    return {"user_id": int(user_id), "ip": ip, "removed": removed,
+            "firewall_ok": firewall_ok}
+
+
+async def disconnect_ip(runtime, *, ip: str) -> dict:
+    """Drop live connections from one IP without banning it.
+
+    Uses every core's terminate_source_ip hook + conntrack drop; the user
+    may reconnect immediately (that is what Block is for). Also prunes the
+    in-memory monitoring snapshot so the row disappears at once.
+    """
+    ipaddress.ip_address(ip)
+    tcp, udp = await managed_ports(runtime)
+    closed = await _terminate(runtime, {ip}, tcp, udp)
+    snap = getattr(runtime, "monitoring_snapshot", None)
+    pruned = 0
+    if isinstance(snap, dict) and snap.get("connections"):
+        kept = tuple(row for row in snap["connections"]
+                     if str(row.get("ip") or "") != ip)
+        pruned = len(snap["connections"]) - len(kept)
+        runtime.monitoring_snapshot = {**snap, "connections": kept}
+    return {"ip": ip, "connections_closed": closed, "snapshot_pruned": pruned}

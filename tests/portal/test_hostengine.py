@@ -398,3 +398,72 @@ class TestTagMatching:
         values = {f.key: f.value for f in clones[0].fields}
         assert values == {"host": "ssh2.example.com", "port": "2222",
                           "username": "zg"}
+
+
+class TestSectionTransportLabel:
+    """The remark's {TRANSPORT} must be the listener's real transport.
+
+    Regression: OpenVPN sections carry protocol="ovpn" while the
+    transport map keyed "openvpn", so a UDP listener rendered
+    "[ovpn - tcp]" on the subscription page. The driver now declares
+    the listener transport on the section itself.
+    """
+
+    def _ovpn_profile(self, transport):
+        return DeliveryProfile(core_id="openvpn", sections=[
+            DeliverySection(
+                protocol="ovpn", title="OpenVPN", engine="openvpn",
+                inbound_tag="ovpn-in", transport=transport,
+                artifacts=[DeliveryArtifact(
+                    kind=ArtifactKind.FILE, label="OpenVPN profile",
+                    content="client\nremote old.example.com 1194\n",
+                    filename="alice-ovpn-in.ovpn",
+                    mime="application/x-openvpn-profile")])])
+
+    def test_udp_listener_renders_udp(self, engine):
+        out = engine.expand(
+            self._ovpn_profile("udp"),
+            {"ovpn-in": [HostEntry(address="vpn.example.com")]}, _vars())
+        labels = [a.label for a in out.sections[0].artifacts]
+        assert any("[ovpn - udp]" in label for label in labels), labels
+
+    def test_tcp_listener_renders_tcp(self, engine):
+        out = engine.expand(
+            self._ovpn_profile("tcp"),
+            {"ovpn-in": [HostEntry(address="vpn.example.com")]}, _vars())
+        labels = [a.label for a in out.sections[0].artifacts]
+        assert any("[ovpn - tcp]" in label for label in labels), labels
+
+    def test_fixed_transport_protocol_uses_map(self, engine):
+        profile = DeliveryProfile(core_id="strongswan", sections=[
+            DeliverySection(
+                protocol="ikev2", title="IKEv2", engine="ikev2",
+                inbound_tag="ikev2-default",
+                artifacts=[DeliveryArtifact(
+                    kind=ArtifactKind.FILE, label="IKEv2 profile",
+                    content="client\nremote old.example.com 500\n",
+                    filename="alice.mobileconfig",
+                    mime="application/x-apple-aspen-config")])])
+        out = engine.expand(
+            profile,
+            {"ikev2-default": [HostEntry(address="vpn.example.com")]},
+            _vars())
+        labels = [a.label for a in out.sections[0].artifacts]
+        assert any("[ikev2 - udp]" in label for label in labels), labels
+
+
+def test_snell_link_round_trips_through_host_expansion(engine):
+    """snell:// parse→override→emit keeps psk/userkey/obfs (the live
+    subscription path re-emits every link through host settings)."""
+    link = ("snell://server-psk@old.example.com:18449?version=5"
+            "&userkey=userkey-secret&obfs=http&obfs-host=www.bing.com#base")
+    out = engine.expand(
+        _link_profile(link, tag="snell-main", protocol="snell"),
+        {"snell-main": [HostEntry(address="vpn.example.com")]}, _vars())
+    links = [a.content for a in out.sections[0].artifacts
+             if a.kind == ArtifactKind.LINK]
+    assert len(links) == 1
+    assert links[0].startswith("snell://server-psk@vpn.example.com:18449?")
+    q = _q(links[0])
+    assert q["version"] == "5" and q["userkey"] == "userkey-secret"
+    assert q["obfs"] == "http" and q["obfs-host"] == "www.bing.com"

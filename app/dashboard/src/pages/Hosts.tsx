@@ -35,6 +35,12 @@ interface HostRow {
   noise_setting: string;
   random_user_agent: boolean;
   use_sni_as_host: boolean;
+  address_selection_mode: string;
+  address_selection_ttl: number | null;
+  sni_selection_mode: string;
+  sni_selection_ttl: number | null;
+  host_selection_mode: string;
+  host_selection_ttl: number | null;
   [key: string]: unknown; // unknown extras preserved verbatim on save
 }
 
@@ -50,6 +56,9 @@ const blank = (): HostRow => ({
   allowinsecure: false, is_disabled: false,
   mux_enable: false, fragment_setting: "", noise_setting: "",
   random_user_agent: false, use_sni_as_host: false,
+  address_selection_mode: "random", address_selection_ttl: null,
+  sni_selection_mode: "random", sni_selection_ttl: null,
+  host_selection_mode: "random", host_selection_ttl: null,
 });
 
 const normalize = (raw: Record<string, unknown>): HostRow => ({
@@ -66,6 +75,12 @@ const normalize = (raw: Record<string, unknown>): HostRow => ({
   noise_setting: String(raw.noise_setting ?? ""),
   random_user_agent: Boolean(raw.random_user_agent),
   use_sni_as_host: Boolean(raw.use_sni_as_host),
+  address_selection_mode: String(raw.address_selection_mode ?? "random"),
+  address_selection_ttl: (raw.address_selection_ttl as number | null) ?? null,
+  sni_selection_mode: String(raw.sni_selection_mode ?? "random"),
+  sni_selection_ttl: (raw.sni_selection_ttl as number | null) ?? null,
+  host_selection_mode: String(raw.host_selection_mode ?? "random"),
+  host_selection_ttl: (raw.host_selection_ttl as number | null) ?? null,
 });
 
 /**
@@ -92,6 +107,169 @@ const XRAY_ALL_FIELDS = [
   "allowinsecure", "use_sni_as_host", "security", "alpn", "fingerprint",
   "fragment_setting", "noise_setting", "mux_enable", "random_user_agent",
 ];
+
+// --------------------------------------------------------------------- //
+// Block C (C-3): the Rebecca Hosts layer — rhost identity + service
+// membership, listed BELOW the per-core presentation editor (the operator).
+// Presentation rows keep their existing writers; this layer never
+// edits them, it only wraps (bind), enables/disables and unwraps.
+// --------------------------------------------------------------------- //
+
+interface RHostView {
+  id: number;
+  core_id: string;
+  remark: string;
+  inbound_tag: string;
+  address: string;
+  port: number | null;
+  is_disabled: boolean;
+  dangling: boolean;
+  memberships: { service_id: number; service_name: string; sort: number }[];
+}
+
+interface RHostCandidate {
+  core_id: string;
+  core_host_id?: number;
+  legacy_host_id?: number;
+  inbound_tag: string;
+  remark: string;
+  address: string;
+  port: number | null;
+}
+
+function ServiceHostsLayer() {
+  const t = useT();
+  const qc = useQueryClient();
+  const [candidate, setCandidate] = useState<string>("");
+  const [busy, setBusy] = useState(false);
+
+  const layerQ = useQuery({
+    queryKey: ["zagros", "hosts-layer"],
+    queryFn: () => api.get<{ rhosts: RHostView[]; candidates: RHostCandidate[] }>(
+      "/zagros/hosts/rhosts"),
+  });
+  const rhosts = layerQ.data?.rhosts ?? [];
+  const candidates = layerQ.data?.candidates ?? [];
+
+  const invalidate = () => {
+    qc.invalidateQueries({ queryKey: ["zagros", "hosts-layer"] });
+    qc.invalidateQueries({ queryKey: ["zagros", "services"] });
+  };
+
+  const run = async (fn: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await fn();
+      invalidate();
+    } catch (e) {
+      toast.error(e instanceof ApiError ? e.message : t("common.error"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const bind = () => {
+    const found = candidates[Number(candidate)];
+    if (!found) return;
+    void run(async () => {
+      await api.post("/zagros/hosts/rhosts/bind", {
+        core_id: found.core_id,
+        core_host_id: found.core_host_id ?? null,
+        legacy_host_id: found.legacy_host_id ?? null,
+      });
+      setCandidate("");
+      toast.ok(t("common.saved"));
+    });
+  };
+
+  return (
+    <Card className="space-y-3 p-4">
+      <div>
+        <h2 className="text-sm font-bold tracking-tight">{t("hosts.layerTitle")}</h2>
+        <p className="mt-0.5 text-[12px] leading-5 text-content-3">{t("hosts.layerHint")}</p>
+      </div>
+      {rhosts.length === 0 ? (
+        <p className="text-[13px] text-content-3">{t("hosts.layerEmpty")}</p>
+      ) : (
+        <div className="max-w-full overflow-x-auto [touch-action:pan-x_pan-y]">
+          <table className="w-full min-w-[640px] text-sm">
+            <thead>
+              <tr className="border-b border-border text-start text-[11px] uppercase tracking-wide text-content-3">
+                <th className="px-2 py-2 font-semibold">{t("hosts.remark")}</th>
+                <th className="px-2 py-2 font-semibold">{t("hosts.address")}</th>
+                <th className="px-2 py-2 font-semibold">{t("hosts.layerServices")}</th>
+                <th className="px-2 py-2 font-semibold">{t("status")}</th>
+                <th className="px-2 py-2" />
+              </tr>
+            </thead>
+            <tbody>
+              {rhosts.map((host) => (
+                <tr key={host.id} className="border-b border-border/60">
+                  <td className="px-2 py-2">
+                    <span className="font-medium">{host.remark || "—"}</span>
+                    <span className="block text-[11px] text-content-3">
+                      {host.core_id} · {host.inbound_tag}
+                    </span>
+                  </td>
+                  <td className="px-2 py-2 tabular-nums" dir="ltr">
+                    {host.address}{host.port ? `:${host.port}` : ""}
+                  </td>
+                  <td className="px-2 py-2">
+                    <span className="flex flex-wrap gap-1">
+                      {host.memberships.map((m) => (
+                        <Badge key={m.service_id} tone="brand">{m.service_name}</Badge>
+                      ))}
+                      {host.memberships.length === 0 && <span className="text-content-3">—</span>}
+                    </span>
+                  </td>
+                  <td className="px-2 py-2">
+                    {host.dangling
+                      ? <Badge tone="danger">{t("hosts.layerDangling")}</Badge>
+                      : host.is_disabled
+                        ? <Badge tone="muted">{t("hosts.disabled")}</Badge>
+                        : <Badge tone="ok">{t("status.active")}</Badge>}
+                  </td>
+                  <td className="px-2 py-2">
+                    <span className="flex items-center justify-end gap-1">
+                      <Switch checked={!host.is_disabled} disabled={busy}
+                        onChange={(next) => void run(() =>
+                          api.post(`/zagros/hosts/rhosts/${host.id}/disabled`,
+                            { disabled: !next }))} />
+                      <Button variant="ghost" size="icon" disabled={busy}
+                        aria-label={t("delete")}
+                        onClick={() => void run(async () => {
+                          await api.delete(`/zagros/hosts/rhosts/${host.id}`);
+                          toast.ok(t("common.saved"));
+                        })}>
+                        <Trash2 size={14} />
+                      </Button>
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {candidates.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
+          <Select value={candidate} onChange={(e) => setCandidate(e.target.value)}
+            className="min-w-64 flex-1">
+            <option value="">{t("hosts.layerBindSelect")}</option>
+            {candidates.map((c, i) => (
+              <option key={i} value={i}>
+                {c.core_id} · {c.inbound_tag} — {c.remark || c.address}
+              </option>
+            ))}
+          </Select>
+          <Button size="sm" disabled={busy || candidate === ""} onClick={bind}>
+            <Plus size={14} /> {t("hosts.layerBind")}
+          </Button>
+        </div>
+      )}
+    </Card>
+  );
+}
 
 export default function Hosts() {
   const t = useT();
@@ -205,10 +383,23 @@ export default function Hosts() {
         </Button>
       </div>
 
+      <h2 className="pt-1 text-sm font-bold tracking-tight">
+        {t("hosts.presentationTitle")}
+      </h2>
       <Card className="p-3 text-[12px] leading-5 text-content-3">
         {isXray
           ? t("hosts.xrayHint")
           : t("hosts.engineHint")}
+        <div className="mt-2 border-t border-border pt-2">
+          <div className="font-semibold text-content-2">{t("hosts.varsTitle")}</div>
+          <p>{t("hosts.varsHint")}</p>
+          <div className="mt-1.5 flex flex-wrap gap-1" dir="ltr">
+            {["{USERNAME}","{user_id}","{DATA_LEFT}","{DATA_USAGE}","{DATA_LIMIT}","{DAYS_LEFT}","{TIME_LEFT}","{EXPIRE_DATE}","{JALALI_EXPIRE_DATE}","{STATUS_EMOJI}","{STATUS_TEXT}","{PROTOCOL}","{TRANSPORT}","{SERVER_IP}","{SERVER_IPV6}"].map((v) => (
+              <code key={v} className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] text-content-2">{v}</code>
+            ))}
+          </div>
+          <p className="mt-1.5">{t("hosts.rotationHint")}</p>
+        </div>
       </Card>
 
       {hostsQ.isError ? (
@@ -355,6 +546,24 @@ export default function Hosts() {
                           onChange={(v) => update(tag, idx, { is_disabled: v })} />
                         <span className="-ms-3 text-[11.5px] text-content-2">{t("hosts.disabled")}</span>
                       </div>
+                      {(["address","sni","host"] as const).filter((f) => String(row[f] ?? "").includes(",")).map((f) => (
+                        <div key={f} className="flex flex-wrap items-end gap-2">
+                          <Field label={`${t("hosts.rotation")} — ${f}`}>
+                            <Select value={String(row[`${f}_selection_mode`] ?? "random")}
+                              onChange={(e) => update(tag, idx, { [`${f}_selection_mode`]: e.target.value } as Partial<HostRow>)}>
+                              <option value="random">{t("hosts.rotationRandom")}</option>
+                              <option value="ttl">{t("hosts.rotationTtl")}</option>
+                            </Select>
+                          </Field>
+                          {row[`${f}_selection_mode`] === "ttl" && (
+                            <Field label={t("hosts.rotationTtlSeconds")}>
+                              <Input type="number" min={1} max={86400} className="w-28"
+                                value={(row[`${f}_selection_ttl`] as number | null) ?? 60}
+                                onChange={(e) => update(tag, idx, { [`${f}_selection_ttl`]: e.target.value ? Number(e.target.value) : null } as Partial<HostRow>)} />
+                            </Field>
+                          )}
+                        </div>
+                      ))}
                     </div>
                     );
                   })}
@@ -364,6 +573,9 @@ export default function Hosts() {
           );
         })
       )}
+
+      {/* the operator: the hosts list sits BELOW the add/edit form, not above it. */}
+      <ServiceHostsLayer />
     </div>
   );
 }

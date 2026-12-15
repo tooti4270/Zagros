@@ -6,11 +6,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Download, ExternalLink, Eye, Radio, Save, Trash2, Upload } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "../components/feedback";
-import { Dialog } from "../components/overlays";
+import { ConfirmDialog, Dialog } from "../components/overlays";
 import { Badge, Button, Card, CardHeader, Field, Input, Select, Skeleton, Switch } from "../components/ui";
 import { api, ApiError, getToken } from "../lib/api";
 import { useT, useTDynamic } from "../lib/i18n";
 import type { CertificateInfo, PanelInfo, PortalSettings, SubscriptionTemplateFile, SubscriptionTemplatesResponse } from "../lib/types";
+import { SubDesignCard } from "./OverPanelCards";
 
 // canonical enum values of the backend contract (ClientAuthMode); the
 // backend keeps accepting the shorthand "app_login" for stray
@@ -32,6 +33,20 @@ export default function Subscriptions() {
   const info = useQuery({ queryKey: ["zagros", "panel-info"], queryFn: () => api.get<PanelInfo>("/zagros/panel/info") });
   const certsQ = useQuery({ queryKey: ["zagros", "certificates"], queryFn: () => api.get<{ certificates: CertificateInfo[] }>("/zagros/certificates") });
   const [form, setForm] = useState<PortalSettings | null>(null);
+  const adminsQ = useQuery({ queryKey: ["zagros", "services-admins"], queryFn: () => api.get<{ admins: { id: number; username: string }[] }>("/zagros/services/admins") });
+  const servicesQ = useQuery({ queryKey: ["zagros", "services-all"], queryFn: () => api.get<{ services: { id: number; name: string }[] }>("/zagros/services?limit=none") });
+  const [phAdmin, setPhAdmin] = useState("");
+  const [phService, setPhService] = useState("");
+  const saveAdminPlaceholder = useMutation({
+    mutationFn: (inherit: boolean) => api.put("/zagros/subscription-placeholders", {
+      admin_id: Number(phAdmin), service_id: phService ? Number(phService) : null,
+      inherit, enabled: form?.subscription_placeholder_enabled ?? true,
+      expired_remark: form?.expired_remark ?? "", limited_remark: form?.limited_remark ?? "",
+      disabled_remark: form?.disabled_remark ?? "",
+    }),
+    onSuccess: () => toast.ok(t("common.saved")),
+    onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
+  });
   const [testResult, setTestResult] = useState<Record<string, unknown> | null>(null);
 
   useEffect(() => { if (settingsQ.data) setForm(settingsQ.data); }, [settingsQ.data]);
@@ -115,8 +130,9 @@ export default function Subscriptions() {
     onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
   });
   const deleteTemplate = useMutation({
-    mutationFn: (name: string) => api.delete(`/zagros/subscription/templates/${encodeURIComponent(name)}`),
+    mutationFn: (name: string) => api.delete(`/zagros/subscription/templates/${encodeURIComponent(name)}?confirm=true`),
     onSuccess: (_data, name) => {
+      setDeleteTemplateFor(null);
       toast.ok(t("template.deleted", { name }));
       if (activeTemplate === name) setActiveInCache(null);
       else qc.invalidateQueries({ queryKey: ["zagros", "subscription-templates"] });
@@ -126,6 +142,7 @@ export default function Subscriptions() {
 
   // — preview (sample subscriber or a real user) rendered in a sandboxed iframe
   const [preview, setPreview] = useState<{ name: string; username: string } | null>(null);
+  const [deleteTemplateFor, setDeleteTemplateFor] = useState<string | null>(null);
   const [previewUser, setPreviewUser] = useState("");
   const [previewHtml, setPreviewHtml] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -285,7 +302,7 @@ export default function Subscriptions() {
                       <Download size={14} />{t("download starter")}</Button>
                     {activeTemplate && !activeMissing && (
                       <Button variant="danger" loading={deleteTemplate.isPending}
-                        onClick={() => deleteTemplate.mutate(activeTemplate)}>
+                        onClick={() => setDeleteTemplateFor(activeTemplate)}>
                         <Trash2 size={14} /> {t("template.delete")}
                       </Button>
                     )}
@@ -307,7 +324,7 @@ export default function Subscriptions() {
                               <Button size="sm" variant="ghost" onClick={() => selectTemplate.mutate(tf.name)}>{t("template.activate")}</Button>
                             )}
                             <Button size="sm" variant="ghost" aria-label={t("template.delete")} title={t("template.delete")}
-                              onClick={() => deleteTemplate.mutate(tf.name)}><Trash2 size={12} /></Button>
+                              onClick={() => setDeleteTemplateFor(tf.name)}><Trash2 size={12} /></Button>
                           </span>
                         </li>
                       ))}
@@ -338,6 +355,62 @@ export default function Subscriptions() {
               </Card>
 
               <Card>
+                <CardHeader title={t("placeholder.title")} subtitle={t("placeholder.subtitle")} />
+                <div className="space-y-3">
+                  <label className="flex items-center gap-2.5 text-sm text-content-2">
+                    <Switch checked={form.subscription_placeholder_enabled ?? true}
+                      onChange={(v) => setForm({ ...form, subscription_placeholder_enabled: v })}
+                      label={t("placeholder.enabled")} />
+                    {t("placeholder.enabled")}
+                  </label>
+                  <Field label={t("placeholder.expired")}>
+                    <Input value={form.expired_remark ?? ""} maxLength={255}
+                      onChange={(e) => setForm({ ...form, expired_remark: e.target.value })} />
+                  </Field>
+                  <Field label={t("placeholder.limited")}>
+                    <Input value={form.limited_remark ?? ""} maxLength={255}
+                      onChange={(e) => setForm({ ...form, limited_remark: e.target.value })} />
+                  </Field>
+                  <Field label={t("placeholder.disabled")}>
+                    <Input value={form.disabled_remark ?? ""} maxLength={255}
+                      onChange={(e) => setForm({ ...form, disabled_remark: e.target.value })} />
+                  </Field>
+                  <p className="text-[11px] leading-5 text-content-3">{t("placeholder.varsHint")}</p>
+                  <div className="flex flex-wrap gap-1" dir="ltr">
+                    {["{USERNAME}","{STATUS_TEXT}","{STATUS_EMOJI}","{DATA_LEFT}","{DATA_USAGE}","{DATA_LIMIT}","{DAYS_LEFT}","{EXPIRE_DATE}","{JALALI_EXPIRE_DATE}"].map((v) => (
+                      <code key={v} className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] text-content-2">{v}</code>
+                    ))}
+                  </div>
+                  <p className="text-[11px] leading-5 text-content-3">{t("placeholder.scopeHint")}</p>
+                  <div className="grid gap-2 border-t border-border pt-3 sm:grid-cols-2">
+                    <Field label={t("placeholder.admin")}>
+                      <Select value={phAdmin} onChange={(e) => setPhAdmin(e.target.value)}>
+                        <option value="">—</option>
+                        {(adminsQ.data?.admins ?? []).map((a) => <option key={a.id} value={a.id}>{a.username}</option>)}
+                      </Select>
+                    </Field>
+                    <Field label={t("placeholder.service")}>
+                      <Select value={phService} onChange={(e) => setPhService(e.target.value)}>
+                        <option value="">{t("placeholder.allServices")}</option>
+                        {(servicesQ.data?.services ?? []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                      </Select>
+                    </Field>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <Button size="sm" variant="secondary" disabled={!phAdmin}
+                      loading={saveAdminPlaceholder.isPending}
+                      onClick={() => saveAdminPlaceholder.mutate(false)}>
+                      {t("placeholder.saveForAdmin")}
+                    </Button>
+                    <Button size="sm" variant="ghost" disabled={!phAdmin}
+                      onClick={() => saveAdminPlaceholder.mutate(true)}>
+                      {t("placeholder.inherit")}
+                    </Button>
+                  </div>
+                </div>
+              </Card>
+
+              <Card>
                 <CardHeader title={t("link shape")} subtitle={t("tokens are issued per user (Users → subscription link)")} />
                 <code className="block overflow-x-auto rounded-xl bg-surface p-3 font-mono text-[11px] text-content-2" dir="ltr">{example}</code>
                 {testResult && <pre className="mt-3 max-h-52 overflow-auto rounded-xl bg-surface p-3 text-[11px] text-content-2" dir="ltr">{JSON.stringify(testResult, null, 2)}</pre>}
@@ -357,6 +430,8 @@ export default function Subscriptions() {
           </div>
         </>
       )}
+
+      <SubDesignCard />
 
       <Dialog
         open={Boolean(preview)}
@@ -394,6 +469,16 @@ export default function Subscriptions() {
             className="h-[60vh] w-full rounded-xl border border-border bg-white" />
         )}
       </Dialog>
+
+      <ConfirmDialog open={Boolean(deleteTemplateFor)}
+        onClose={() => setDeleteTemplateFor(null)}
+        onConfirm={() => deleteTemplateFor && deleteTemplate.mutate(deleteTemplateFor)}
+        title={t("template.deleteConfirmTitle", { name: deleteTemplateFor ?? "" })}
+        body={deleteTemplateFor === activeTemplate
+          ? `${t("template.deleteConfirmBody")} ${t("template.deleteConfirmActive")}`
+          : t("template.deleteConfirmBody")}
+        confirmLabel={t("template.delete")}
+        danger loading={deleteTemplate.isPending} />
     </div>
   );
 }

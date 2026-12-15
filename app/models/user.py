@@ -9,7 +9,7 @@ from app import xray
 if TYPE_CHECKING:
     from app.models.admin import Admin
 from app.models.proxy import ProxySettings, ProxyTypes
-from app.subscription.share import generate_v2ray_links
+from app.subscription.share import generate_v2ray_links, service_tag_order
 from app.utils.jwt import create_subscription_token
 
 USERNAME_REGEXP = re.compile(r"^(?=\w{3,32}\b)[a-zA-Z0-9-_@.]+(?:_[a-zA-Z0-9-_@.]+)*$")
@@ -26,6 +26,10 @@ class UserStatus(str, Enum):
     limited = "limited"
     expired = "expired"
     on_hold = "on_hold"
+    # Seam map §2.4: soft-delete state (row stays; set only through the
+    # delete funnel — Block B B-2; Block A's service-delete path already
+    # lands here per Services spec endpoint #5).
+    deleted = "deleted"
 
 
 class UserStatusModify(str, Enum):
@@ -55,11 +59,74 @@ class UserDataLimitResetStrategy(str, Enum):
 
 
 class NextPlanModel(BaseModel):
+    # Rebecca Clients §2.3 shape: a stored row adds id/user_id; the queue
+    # fields (position, trigger_on, start_on_first_connect,
+    # increase_data_limit) complete Zagros' original four (C-1).
+    id: Optional[int] = None
     data_limit: Optional[int] = None
     expire: Optional[int] = None
     add_remaining_traffic: bool = False
     fire_on_either: bool = True
+    increase_data_limit: bool = False
+    start_on_first_connect: bool = False
+    trigger_on: str = "either"
+    position: int = 0
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("trigger_on", mode="before")
+    @classmethod
+    def validate_trigger_on(cls, v):
+        if v is None or v == "":
+            return "either"
+        if v not in ("either", "data", "expire", "both"):
+            raise ValueError("trigger_on must be one of: either, data, expire, both")
+        return v
+
+    @model_validator(mode="before")
+    @classmethod
+    def fill_unflushed_defaults(cls, data):
+        # SQLAlchemy column defaults land at INSERT; a not-yet-flushed
+        # ORM row reads None for them. Coerce to the field defaults so
+        # validating a fresh row never fails on storage timing.
+        if not isinstance(data, dict):
+            data = {f: getattr(data, f, None) for f in (
+                "id", "data_limit", "expire", "add_remaining_traffic",
+                "fire_on_either", "increase_data_limit",
+                "start_on_first_connect", "trigger_on", "position")}
+        out = dict(data)
+        for name, default in (("add_remaining_traffic", False),
+                              ("fire_on_either", True),
+                              ("increase_data_limit", False),
+                              ("start_on_first_connect", False),
+                              ("trigger_on", "either"), ("position", 0)):
+            if out.get(name) is None:
+                out[name] = default
+        return out
+
+
+# Rebecca's username rule for the NEW dashboard endpoints (seam map §2.1,
+# C-12). The engine validator USERNAME_REGEXP above keeps Zagros' stricter
+# rule for every legacy surface (dashboard legacy API + both bot copies).
+REBECCA_USERNAME_REGEXP = re.compile(r"^[A-Za-z0-9._@-]{3,32}$")
+TELEGRAM_ID_REGEXP = re.compile(r"^[\w.@+\- ]+$")
+CONTACT_NUMBER_REGEXP = re.compile(r"^[0-9+\-() ]+$")
+CREDENTIAL_KEY_REGEXP = re.compile(
+    r"^([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
+ALLOWED_FLOWS = ("", "xtls-rprx-vision", "xtls-rprx-vision-udp443")
+
+
+def effective_status(user) -> str:
+    """The ONLY place status + markers are interpreted for DISPLAY
+    (seam map §2.4). Returns one of Rebecca's six statuses as a string.
+
+    The stored status wins as-is — the two disable markers never rename
+    a status (enablement is ``provisioning.account_enabled``'s job, and
+    it never feeds back into display). Kept total over legacy rows whose
+    status may arrive as a plain string."""
+    status = getattr(user, "status", None)
+    value = getattr(status, "value", status)
+    return str(value or UserStatus.active.value)
 
 
 class User(BaseModel):
@@ -110,6 +177,31 @@ class User(BaseModel):
     auto_delete_in_days: Optional[int] = Field(None, nullable=True)
 
     next_plan: Optional[NextPlanModel] = Field(None, nullable=True)
+    # Rebecca Clients (C-1): the ordered auto-renew rule list. When a
+    # payload carries it (not None), it REPLACES the stored list whole;
+    # the singular field above remains for legacy (bot) callers and maps
+    # onto the head rule only.
+    next_plans: Optional[List[NextPlanModel]] = Field(None, nullable=True)
+
+    # Rebecca Clients (C-3): the single credential key (Xray-family
+    # derivation source). Manual entry must be a 32-char hex string or a
+    # UUID; absent on create = generated server-side by the new API.
+    credential_key: Optional[str] = Field(None, nullable=True)
+    # Rebecca Clients (C-7): contact fields (validated below).
+    telegram_id: Optional[str] = Field(None, nullable=True)
+    contact_number: Optional[str] = Field(None, nullable=True)
+    # Rebecca Clients (C-4): top-level flow — projected to/from the VLESS
+    # proxy settings by crud (no second storage).
+    flow: Optional[str] = Field(None, nullable=True)
+    # Rebecca Clients (C-2): single aggregate speed in kbps — a PROJECTION
+    # of the Zagros Mbps pair (the pair stays the store of truth). A write
+    # collapses the pair symmetrically; reads never mutate it.
+    speed_limit_kbps: Optional[int] = Field(
+        None, ge=0, le=1_000_000_000, nullable=True)
+    # Rebecca Clients (C-6): label assignment inputs (group by id, tags by
+    # name). None = no change on modify; create defaults to none.
+    group_id: Optional[int] = Field(None, nullable=True)
+    tags: Optional[List[str]] = Field(None, nullable=True)
 
     # Multi-core access grants (Zagros): core_id → selected inbound tags.
     # One dashboard user may hold protocols from MANY cores (vless on xray,
@@ -117,6 +209,11 @@ class User(BaseModel):
     # current grants; an explicit mapping applies a diff per listed core.
     core_access: Optional[Dict[str, List[str]]] = Field(
         None, description="per-core inbound grants: {core_id: [tag, ...]}")
+    # Service-only provisioning (operator decision, 2026-12-10): the service whose
+    # hosts define this client's inbound access. Required on API
+    # creation; direct core_access/proxies/inbounds grants are refused
+    # by the API gate (app/platform/service_gate.py).
+    service_id: Optional[int] = Field(None, nullable=True)
 
     @field_validator("core_access", mode="before")
     def validate_core_access(cls, v):
@@ -176,6 +273,34 @@ class User(BaseModel):
             raise ValueError("User's note can be a maximum of 500 character")
         return v
 
+    @field_validator("telegram_id", check_fields=False)
+    @classmethod
+    def validate_telegram_id(cls, v):
+        if v and not TELEGRAM_ID_REGEXP.match(v):
+            raise ValueError("Telegram ID can only contain letters, digits, underscores, dots, @, +, - and spaces")
+        return v
+
+    @field_validator("contact_number", check_fields=False)
+    @classmethod
+    def validate_contact_number(cls, v):
+        if v and not CONTACT_NUMBER_REGEXP.match(v):
+            raise ValueError("Contact number can only contain digits, +, -, parentheses and spaces")
+        return v
+
+    @field_validator("credential_key", check_fields=False)
+    @classmethod
+    def validate_credential_key(cls, v):
+        if v and not CREDENTIAL_KEY_REGEXP.match(v):
+            raise ValueError("Credential key must be a 32-char hex string or a UUID")
+        return v
+
+    @field_validator("flow", check_fields=False)
+    @classmethod
+    def validate_flow(cls, v):
+        if v is not None and v not in ALLOWED_FLOWS:
+            raise ValueError("Unsupported flow")
+        return v
+
     @field_validator("on_hold_expire_duration", "on_hold_timeout", mode="before")
     def validate_timeout(cls, v, values):
         # Check if expire is 0 or None and timeout is not 0 or None
@@ -214,9 +339,11 @@ class UserCreate(User):
         cannot live on the shared base model.
         """
         has_core_access = any(bool(tags) for tags in (self.core_access or {}).values())
-        if not self.proxies and not has_core_access:
+        if not self.proxies and not has_core_access \
+                and self.service_id is None:
             raise ValueError(
-                "Each user needs at least one Xray proxy or one core_access inbound"
+                "Each user needs a service_id (clients are created via "
+                "Services only)"
             )
         return self
 
@@ -412,6 +539,16 @@ class UserResponse(User):
     subscription_url: str = ""
     proxies: dict
     excluded_inbounds: Dict[ProxyTypes, List[str]] = {}
+    # Rebecca Clients (C-6): label projections, read from the ORM
+    # properties of the same names (app/db/models.py User.group/.tags).
+    group: Optional[dict] = None
+    # Block C (C-1): the member service id (legacy users.service_id) —
+    # feeds the §1.6 render order on the legacy link path; None keeps
+    # config order.
+    service_id: Optional[int] = None
+    # Revocation instant — never serialized (exclude), it only feeds the
+    # stable subscription-token issuance below (§1 M1 via seam §2.11).
+    sub_revoked_at: Optional[datetime] = Field(None, exclude=True)
 
     admin: Optional[Any] = None
     model_config = ConfigDict(from_attributes=True)
@@ -432,8 +569,28 @@ class UserResponse(User):
     def validate_links(self):
         if not self.links:
             self.links = generate_v2ray_links(
-                self.proxies, self.inbounds, extra_data=self.model_dump(), reverse=False,
+                self.proxies, self.inbounds, extra_data=self.model_dump(),
+                reverse=False,
+                tag_order=service_tag_order(self.service_id),
             )
+        return self
+
+    @model_validator(mode="after")
+    def project_flow(self):
+        # C-4: flow projects top-level from the VLESS settings (the one
+        # storage). Writing the projected value back is idempotent, so
+        # internal round-trips (revoke, bot edits) are safe. The C-2
+        # speed projection deliberately does NOT live here: a response
+        # model that always carries speed_limit_kbps would make every
+        # round-trip look like an explicit kbps write and collapse an
+        # asymmetric Mbps pair — the projection is computed only by the
+        # Rebecca payload builders (app/platform/users_api.py).
+        if self.flow is None:
+            vless = (self.proxies or {}).get(ProxyTypes.VLESS)
+            settings = vless if isinstance(vless, dict) else (
+                vless.model_dump() if vless is not None else {})
+            flow = (settings or {}).get("flow")
+            self.flow = flow or ""
         return self
 
     @model_validator(mode="after")
@@ -448,7 +605,25 @@ class UserResponse(User):
             # only; no newly generated URL carries the old namespace.
             from app.platform.subscription_links import subscription_url
 
-            self.subscription_url = subscription_url(create_subscription_token(self.username))
+            # §1 M1 (seam §2.11): pin issuance to the STORED instant —
+            # the user's creation, or the last revocation when newer — so
+            # serializing the same user twice yields the same URL. A
+            # revoke still kills previously handed-out links, because
+            # validation rejects tokens issued at/before sub_revoked_at.
+            issued_ts = self.created_at.timestamp()
+            if self.sub_revoked_at and self.sub_revoked_at > self.created_at:
+                # +0.5s: the token's second-precision issuance must land
+                # strictly AFTER the revocation instant, or the fresh
+                # link would be born revoked (validation compares >).
+                issued_ts = self.sub_revoked_at.timestamp() + 0.5
+            _admin_name = None
+            if isinstance(self.admin, dict):
+                _admin_name = self.admin.get("username")
+            elif self.admin is not None:
+                _admin_name = getattr(self.admin, "username", None)
+            self.subscription_url = subscription_url(
+                create_subscription_token(self.username, issued_at=issued_ts),
+                admin_username=_admin_name)
         return self
 
     @field_validator("proxies", mode="before")

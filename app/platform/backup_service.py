@@ -1,10 +1,19 @@
-"""Scheduled backups, delivered to Telegram.
+"""Scheduled backups, delivered through the operator alert bot.
 
-The operator configures *what* to back up and *when*; the panel builds the
-archive with :mod:`app.platform.backup_store` and uploads it to a Telegram
-chat. Credentials are stored **encrypted** and are never sent back to the UI in
-the clear — the dashboard receives a mask, and writing an empty token keeps the
-stored one.
+The operator configures *when* (daily by default, Asia/Tehran) and how many
+archives to keep; the panel builds the archive with
+:mod:`app.platform.backup_store`, **verifies it against its own manifest
+checksums**, and uploads it to the operator's Telegram through the SAME
+alert-bot configuration used for panel alerts (Settings → General →
+«ربات هشدار») — no second bot to set up.  A legacy dedicated backup bot
+(token/chat saved by older versions) is honoured as a fallback so existing
+installs keep delivering.  When neither is configured the archive is still
+built and kept on the server, with a Persian warning recorded where the UI
+shows it — an unconfigured bot must never silently mean "no backup".
+
+Credentials are stored **encrypted** and are never sent back to the UI in
+the clear — the dashboard receives a mask, and writing an empty token keeps
+the stored one.
 
 Two honest limits are enforced rather than discovered the hard way:
 
@@ -41,6 +50,21 @@ _CRON_FIELDS = 5
 _CRON_TOKEN = re.compile(r"^[\d*/,\-\s]+$")
 
 PRESETS = ("hourly", "daily", "weekly", "cron")
+DEFAULT_TIMEZONE = "Asia/Tehran"
+
+
+def _valid_timezone(name: str | None) -> str:
+    """A zone name ZoneInfo can actually load, else the default."""
+    candidate = str(name or "").strip() or DEFAULT_TIMEZONE
+    if candidate.upper() in ("UTC", "GMT", "Z"):
+        return "UTC"
+    try:
+        from zoneinfo import ZoneInfo
+
+        ZoneInfo(candidate)
+        return candidate
+    except Exception:  # noqa: BLE001 - unknown zone / no tzdata
+        return DEFAULT_TIMEZONE
 
 
 class BackupServiceError(RuntimeError):
@@ -66,6 +90,11 @@ class BackupServiceSettings:
     # operators can tell the chats apart (Telegram caption, 1024-char cap).
     caption: str = ""                # short label, e.g. "Tehran - main panel"
     description: str = ""            # longer note under the caption
+    # Wall-clock zone the schedule is read in.  New installs default to
+    # Tehran (the operator UI is Persian); a payload saved by an older
+    # version — which always meant UTC — is migrated as UTC by the store
+    # so an existing 03:00 never silently moves.
+    timezone: str = "Asia/Tehran"
 
     # ---- schedule helpers ---- #
     def normalized(self) -> "BackupServiceSettings":
@@ -76,6 +105,7 @@ class BackupServiceSettings:
         keep = min(365, max(0, int(self.keep or 0)))
         return replace(self, schedule=schedule, at_hour=hour, at_minute=minute,
                        weekday=weekday, keep=keep,
+                       timezone=_valid_timezone(self.timezone),
                        cron=(self.cron or "0 3 * * *").strip(),
                        chat_id=str(self.chat_id or "").strip(),
                        bot_token=(self.bot_token or "").strip(),
@@ -98,13 +128,14 @@ class BackupServiceSettings:
             parts = (self.cron or "").split()
             if len(parts) != _CRON_FIELDS or not all(_CRON_TOKEN.match(p) for p in parts):
                 problems.append(
-                    f"cron expression must have {_CRON_FIELDS} fields, got "
-                    f"{self.cron!r}")
-        if self.enabled:
-            if not self.chat_id.lstrip("-").isdigit():
-                problems.append("Telegram chat id must be numeric")
-            if not self.bot_token and not self.has_stored_token:
-                problems.append("a bot token is required to deliver backups")
+                    "عبارت cron باید ۵ بخش داشته باشد "
+                    f"(cron expression must have {_CRON_FIELDS} fields, got "
+                    f"{self.cron!r})")
+        # Delivery credentials are NOT required to enable the schedule:
+        # without the alert bot the archive is kept locally with a warning.
+        if self.chat_id and not self.chat_id.lstrip("-").isdigit():
+            problems.append("شناسهٔ چت تلگرام باید فقط عدد باشد "
+                            "(Telegram chat id must be numeric)")
         if len(self.caption) > _CAPTION_MAX or len(self.description) > _DESC_MAX:
             problems.append(
                 f"caption must be <= {_CAPTION_MAX} and description "
@@ -113,11 +144,23 @@ class BackupServiceSettings:
 
     has_stored_token: bool = False   # set by the store; never persisted
 
+    def tzinfo(self):
+        from zoneinfo import ZoneInfo
+
+        try:
+            return ZoneInfo(_valid_timezone(self.timezone))
+        except Exception:  # noqa: BLE001 - tzdata missing: never crash
+            return timezone.utc
+
     def next_run_at(self, now: datetime | None = None) -> float | None:
-        """Next due time for simple presets (cron is checked by the job)."""
-        if not self.enabled:
-            return None
-        now = now or datetime.now(timezone.utc)
+        """Next due time for simple presets (cron is checked by the job).
+
+        Read in the configured zone: "daily 03:00" means 03:00 Tehran
+        wall-clock, whatever the server clock says.
+        """
+        if not self.enabled or self.schedule == "cron":
+            return None  # cron is evaluated by the job tick, not previewed
+        now = (now or datetime.now(timezone.utc)).astimezone(self.tzinfo())
         if self.schedule == "hourly":
             nxt = (now + timedelta(hours=1)).replace(minute=self.at_minute,
                                                      second=0, microsecond=0)
@@ -157,6 +200,7 @@ class BackupServiceSettings:
             "keep": self.keep,
             "caption": self.caption,
             "description": self.description,
+            "timezone": _valid_timezone(self.timezone),
             "next_run_at": self.next_run_at(),
             "telegram_max_bytes": TELEGRAM_MAX_BYTES,
         }
@@ -170,12 +214,24 @@ class BackupRunState:
     last_archive: str = ""
     last_error: str = ""
     delivered: bool = False
+    # Persian, operator-facing: kept-locally / too-big-for-Telegram notes.
+    last_warning: str = ""
+    delivery_source: str = ""        # alert_bot | backup_bot | none
+    integrity_ok: bool | None = None
+    archive_sha256: str = ""
+    # Epoch of the schedule minute this run answered — the job's
+    # double-fire guard (a manual run never sets it).
+    last_scheduled_for: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {"last_run_at": self.last_run_at, "last_status": self.last_status,
                 "last_size_bytes": self.last_size_bytes,
                 "last_archive": self.last_archive, "last_error": self.last_error,
-                "delivered": self.delivered}
+                "delivered": self.delivered, "last_warning": self.last_warning,
+                "delivery_source": self.delivery_source,
+                "integrity_ok": self.integrity_ok,
+                "archive_sha256": self.archive_sha256,
+                "last_scheduled_for": self.last_scheduled_for}
 
 
 # --------------------------------------------------------------------------- #
@@ -235,6 +291,14 @@ class SQLBackupServiceStore:
             keep=int(payload.get("keep", 7) or 0),
             caption=str(payload.get("caption", "") or ""),
             description=str(payload.get("description", "") or ""),
+            # Older payloads have no zone and always meant UTC; a payload
+            # holding only run state was never configured, so it takes the
+            # Tehran default like a fresh install.
+            timezone=str(payload.get("timezone") or (
+                "UTC" if any(k in payload for k in
+                             ("enabled", "schedule", "at_hour", "chat_id",
+                              "bot_token_enc"))
+                else DEFAULT_TIMEZONE)),
         ).normalized()
         settings.bot_token = self._open(str(payload.get("bot_token_enc", "") or ""))
         settings.has_stored_token = bool(settings.bot_token)
@@ -252,8 +316,14 @@ class SQLBackupServiceStore:
             payload = dict(row.value_json or {}) if row else {}
             previous_token = self._open(str(payload.get("bot_token_enc", "") or ""))
             # An empty token in the payload means "keep the stored one" — the UI
-            # never receives the real value, so it cannot echo it back.
-            token = settings.bot_token or previous_token
+            # never receives the real value, so it cannot echo it back.  The
+            # masked placeholder the UI does receive ("999:••••") must also
+            # mean keep: saving an untouched form used to overwrite the
+            # real legacy token with its own mask.
+            incoming = settings.bot_token or ""
+            if "•" in incoming:
+                incoming = ""
+            token = incoming or previous_token
             payload.update({
                 "enabled": settings.enabled,
                 "schedule": settings.schedule,
@@ -266,6 +336,7 @@ class SQLBackupServiceStore:
                 "keep": settings.keep,
                 "caption": settings.caption,
                 "description": settings.description,
+                "timezone": settings.timezone,
                 "bot_token_enc": self._seal(token),
             })
             if row is None:
@@ -295,12 +366,93 @@ class SQLBackupServiceStore:
 # delivery
 # --------------------------------------------------------------------------- #
 def delivery_caption(settings: "BackupServiceSettings", created_utc: str,
-                     size_bytes: int) -> str:
-    """The Telegram caption: operator label lines + the fixed footer."""
-    footer = f"Zagros backup {created_utc} ({size_bytes // 1024} KB)"
-    label = "\n".join(
-        part for part in (settings.caption, settings.description) if part)
-    return f"{label}\n{footer}" if label else footer
+                     size_bytes: int, *, sha256: str = "") -> str:
+    """The Telegram caption: operator label + when/size/integrity proof.
+
+    Persian first (the operator reads it on their phone at 3 AM); the
+    SHA-256 prefix lets them match the file in Telegram to the archive
+    the panel recorded, and the integrity line states the checksum
+    verification that ran before upload.
+    """
+    when = str(created_utc)
+    for fmt in ("%Y%m%d-%H%M%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            moment = datetime.strptime(
+                str(created_utc).replace("Z", ""), fmt).replace(
+                    tzinfo=timezone.utc).astimezone(settings.tzinfo())
+            when = moment.strftime("%Y-%m-%d %H:%M")
+            break
+        except (ValueError, TypeError):
+            continue
+    zone = "تهران" if settings.timezone == "Asia/Tehran" else settings.timezone
+    lines = [part for part in (settings.caption, settings.description) if part]
+    lines.append(f"🗄 پشتیبان پنل — {when} ({zone})")
+    lines.append(f"حجم: {size_bytes // 1024} KB · سلامت فایل: ✅ بررسی شد")
+    if sha256:
+        lines.append(f"SHA-256: {sha256[:16]}…")
+    lines.append("برای بازگردانی: تنظیمات ← پشتیبان‌گیری و بازگردانی ← بازگردانی")
+    return "\n".join(lines)[:1024]
+
+
+# Persian operator warnings (shown in Settings, recorded in run state).
+WARN_NO_BOT = (
+    "ربات هشدار پیکربندی نشده است؛ پشتیبان ساخته و روی سرور نگه داشته شد، "
+    "ولی به تلگرام ارسال نشد. برای ارسال خودکار: تنظیمات ← عمومی ← "
+    "«ربات هشدار (تلگرام)» را فعال کنید.")
+WARN_TOO_BIG = (
+    "حجم پشتیبان از سقف ۵۰ مگابایتی تلگرام بیشتر است؛ فایل روی سرور نگه "
+    "داشته شد و از همین صفحه قابل دانلود است، ولی به تلگرام ارسال نشد.")
+
+
+def _sanitize(text: Any, token: str = "") -> str:
+    """Token-free error text — a bot URL embeds the token in its path."""
+    out = str(text or "")
+    if token:
+        out = out.replace(token, "***")
+    return re.sub(r"bot\d{5,}:[A-Za-z0-9_-]{10,}", "bot***", out)[:500]
+
+
+@dataclass
+class DeliveryTarget:
+    source: str                      # alert_bot | backup_bot | none
+    token: str = ""
+    chat_id: str = ""
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.token and self.chat_id)
+
+    def public_dict(self) -> dict[str, Any]:
+        return {"source": self.source, "configured": self.configured,
+                "chat_id": self.chat_id if self.configured else ""}
+
+
+def resolve_delivery(runtime, settings: "BackupServiceSettings") -> DeliveryTarget:
+    """Where a scheduled archive goes.
+
+    The alert bot wins — one bot, one chat, configured once in Settings.
+    It must be enabled with token + chat (a disabled alert bot means the
+    operator does not want panel messages).  A legacy dedicated backup
+    bot saved by an older version is the fallback; with neither, the
+    caller keeps the archive locally and warns.
+    """
+    session_factory = getattr(runtime, "session_factory", None)
+    cipher = getattr(runtime, "cipher", None)
+    if session_factory is not None and cipher is not None:
+        try:
+            from app.platform import alert_bot
+
+            cfg = alert_bot.load_settings(session_factory)
+            token = alert_bot.decrypt_token(cipher, cfg)
+            chat_id = str(cfg.get("chat_id") or "").strip()
+            if cfg.get("enabled") and token and chat_id:
+                return DeliveryTarget("alert_bot", token, chat_id)
+        except Exception:  # noqa: BLE001 - fall through to legacy/local
+            logger.warning("backup service: alert-bot config unreadable")
+    if settings.bot_token and settings.chat_id:
+        return DeliveryTarget("backup_bot", settings.bot_token,
+                              settings.chat_id)
+    return DeliveryTarget("none")
 
 
 def send_to_telegram(token: str, chat_id: str, path: Path, *,
@@ -309,16 +461,22 @@ def send_to_telegram(token: str, chat_id: str, path: Path, *,
     if not token or not chat_id:
         raise BackupServiceError("Telegram is not configured (token or chat id missing)")
     url = f"{_TELEGRAM_API}/bot{token}/sendDocument"
-    with path.open("rb") as handle:
-        response = requests.post(url, data={"chat_id": chat_id, "caption": caption},
-                                 files={"document": (path.name, handle)}, timeout=300)
+    try:
+        with path.open("rb") as handle:
+            response = requests.post(
+                url, data={"chat_id": chat_id, "caption": caption},
+                files={"document": (path.name, handle)}, timeout=300)
+    except Exception as exc:  # noqa: BLE001 - re-raised token-free
+        raise BackupServiceError(
+            f"Telegram unreachable: {_sanitize(exc, token)}") from None
     try:
         payload = response.json()
     except ValueError:  # pragma: no cover - transport-level surprise
         payload = {"ok": False, "description": response.text[:400]}
     if response.status_code >= 400 or not payload.get("ok"):
         raise BackupServiceError(
-            f"Telegram rejected the upload: {payload.get('description', response.reason)}")
+            "Telegram rejected the upload: "
+            + _sanitize(payload.get('description', response.reason), token))
     return payload
 
 
@@ -382,31 +540,48 @@ def test_token(token: str, chat_id: str) -> dict[str, Any]:
     """Send a one-line probe so the operator knows delivery works *now*."""
     if not token:
         raise BackupServiceError("no bot token configured")
-    response = requests.post(f"{_TELEGRAM_API}/bot{token}/sendMessage",
-                             data={"chat_id": chat_id,
-                                   "text": "✅ Zagros backup service: delivery test"},
-                             timeout=30)
+    try:
+        response = requests.post(
+            f"{_TELEGRAM_API}/bot{token}/sendMessage",
+            data={"chat_id": chat_id,
+                  "text": "✅ پیام آزمایشی پشتیبان‌گیری خودکار پنل — "
+                          "ارسال پشتیبان به همین چت انجام می‌شود."},
+            timeout=30)
+    except Exception as exc:  # noqa: BLE001 - re-raised token-free
+        raise BackupServiceError(
+            f"Telegram unreachable: {_sanitize(exc, token)}") from None
     try:
         payload = response.json()
     except ValueError:  # pragma: no cover
         payload = {"ok": False, "description": response.text[:400]}
     if response.status_code >= 400 or not payload.get("ok"):
         raise BackupServiceError(
-            f"Telegram rejected the test: {payload.get('description', response.reason)}")
+            "Telegram rejected the test: "
+            + _sanitize(payload.get('description', response.reason), token))
     return {"ok": True, "chat": (payload.get("result") or {}).get("chat", {})}
 
 
 # --------------------------------------------------------------------------- #
 # run
 # --------------------------------------------------------------------------- #
-def run_once(runtime) -> dict[str, Any]:
-    """Build one archive and deliver it. Called by the job and by the API."""
+def run_once(runtime, *, scheduled_for: float | None = None) -> dict[str, Any]:
+    """Build, verify, prune, deliver one archive. Job + API entry point.
+
+    Order is the contract: create → integrity-verify against the
+    manifest checksums (a corrupt archive is reported failed and never
+    delivered) → retention prune (independent of delivery outcome,
+    f-backprune-1) → deliver via the alert bot (legacy backup bot as
+    fallback), or keep locally with a Persian warning when no bot is
+    configured / the archive exceeds Telegram's 50 MB limit.
+    """
     store = getattr(runtime, "backup_service", None)
     if store is None:
         return {"ok": False, "error": "backup service is not initialised"}
     settings, state = store.load()
     data_dir = _data_dir(runtime)
     started = time.time()
+    if scheduled_for is not None:
+        state.last_scheduled_for = scheduled_for
     try:
         artifact = backup_store.create(
             data_dir=data_dir,
@@ -419,53 +594,98 @@ def run_once(runtime) -> dict[str, Any]:
         state.last_run_at = started
         state.last_status = "failed"
         state.last_error = f"archive: {exc}"
+        state.last_warning = ""
         state.delivered = False
+        state.integrity_ok = None
         store.save_state(state)
         logger.error(f"backup service: archive failed — {exc}")
         return {"ok": False, "error": str(exc)}
 
     path = backup_store.path_for(artifact.name, data_dir)
     state.last_run_at = started
-    state.last_status = "ok"
     state.last_size_bytes = artifact.size_bytes
     state.last_archive = artifact.name
     state.last_error = ""
+    state.last_warning = ""
+    state.delivered = False
 
-    # f-backprune-1: prune BEFORE any delivery outcome. The old code returned
-    # early for archives above Telegram's 50 MB limit, so from the day the
-    # journal grew the archive past 50 MB every backup was kept forever and
-    # the disk filled. Retention is an invariant of the archive directory,
-    # not a side effect of a successful push.
+    # Integrity: every manifest entry present, exact size, exact SHA-256.
+    try:
+        verification = backup_store.verify(path)
+    except Exception as exc:  # noqa: BLE001 - unreadable = failed, honestly
+        verification = {"ok": False, "problems": [str(exc)],
+                        "archive_sha256": ""}
+    state.integrity_ok = bool(verification.get("ok"))
+    state.archive_sha256 = str(verification.get("archive_sha256") or "")
+
+    # Retention before any delivery outcome (see module history: an
+    # early return above the 50 MB gate once kept every archive forever).
+    pruned: list[str] = []
     if settings.keep:
-        removed = backup_store.prune(settings.keep, data_dir)
-        if removed:
-            logger.info(f"backup service: pruned {len(removed)} old archive(s)")
+        pruned = backup_store.prune(settings.keep, data_dir)
+        if pruned:
+            logger.info(f"backup service: pruned {len(pruned)} old archive(s)")
+
+    base = {"archive": artifact.name, "bytes": artifact.size_bytes,
+            "integrity_ok": state.integrity_ok,
+            "sha256": state.archive_sha256, "pruned": pruned}
+
+    if not state.integrity_ok:
+        state.last_status = "failed"
+        state.delivery_source = "none"
+        state.last_error = (
+            "integrity check failed: "
+            + "; ".join(verification.get("problems") or [])[:400])
+        state.last_warning = (
+            "بررسی سلامت فایل پشتیبان رد شد؛ فایل روی سرور نگه داشته شد "
+            "ولی به تلگرام ارسال نشد. جزئیات در گزارش پنل است.")
+        store.save_state(state)
+        logger.error(f"backup service: {state.last_error}")
+        return {"ok": False, "delivered": False, "error": state.last_error,
+                "warning": state.last_warning, **base}
+
+    state.last_status = "ok"
+    target = resolve_delivery(runtime, settings)
+    state.delivery_source = target.source
+
+    if not target.configured:
+        state.last_warning = WARN_NO_BOT
+        store.save_state(state)
+        logger.warning("backup service: no delivery bot configured; "
+                       "archive kept locally")
+        return {"ok": True, "delivered": False, "reason": WARN_NO_BOT,
+                "warning": WARN_NO_BOT, "delivery_source": "none", **base}
 
     if path.stat().st_size > TELEGRAM_MAX_BYTES:
-        state.delivered = False
+        state.last_warning = WARN_TOO_BIG
         state.last_error = (
             f"archive is {path.stat().st_size // (1024 * 1024)} MB — above "
-            f"Telegram's {TELEGRAM_MAX_BYTES // (1024 * 1024)} MB limit; "
-            "download it from the panel instead")
+            f"Telegram's {TELEGRAM_MAX_BYTES // (1024 * 1024)} MB limit")
         store.save_state(state)
         logger.warning(f"backup service: {state.last_error}")
-        return {"ok": True, "archive": artifact.name, "delivered": False,
-                "reason": state.last_error}
+        return {"ok": True, "delivered": False, "reason": WARN_TOO_BIG,
+                "warning": WARN_TOO_BIG,
+                "delivery_source": target.source, **base}
 
     try:
-        send_to_telegram(settings.bot_token, settings.chat_id, path,
+        send_to_telegram(target.token, target.chat_id, path,
                          caption=delivery_caption(
                              settings, artifact.created_utc,
-                             artifact.size_bytes))
+                             artifact.size_bytes,
+                             sha256=state.archive_sha256))
         state.delivered = True
     except Exception as exc:  # noqa: BLE001
         state.delivered = False
-        state.last_error = f"telegram: {exc}"
-        logger.error(f"backup service: delivery failed — {exc}")
+        state.last_error = f"telegram: {_sanitize(exc, target.token)}"
+        state.last_warning = (
+            "پشتیبان ساخته و روی سرور نگه داشته شد، ولی ارسال به تلگرام "
+            "ناموفق بود. تنظیمات ربات هشدار را بررسی کنید.")
+        logger.error(f"backup service: delivery failed — {state.last_error}")
 
     store.save_state(state)
-    return {"ok": True, "archive": artifact.name, "bytes": artifact.size_bytes,
-            "delivered": state.delivered, "error": state.last_error}
+    return {"ok": True, "delivered": state.delivered,
+            "error": state.last_error, "warning": state.last_warning,
+            "delivery_source": target.source, **base}
 
 
 def _data_dir(runtime) -> str:

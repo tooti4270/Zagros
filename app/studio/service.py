@@ -6,7 +6,7 @@ import difflib
 import json
 from typing import Any, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.cores.base import BaseCoreDriver
 from app.studio.jsonpatch import JsonPatchError, PatchOperation, apply_patches
@@ -93,14 +93,92 @@ class InboundSpec(BaseModel):
     tag: str
     protocol: str
     listen: str | None = None
-    port: int = Field(ge=1, le=65535)
+    # 0 = portless inbound (Xray TUN device); the driver refuses
+    # port 0 for every protocol that actually listens.
+    port: int = Field(ge=0, le=65535)
     settings: dict[str, Any] = Field(default_factory=dict)
+    #: Preview-only: the tag being edited, so the dry-run validates a
+    #: REPLACE of that entry instead of an append (an append preview of
+    #: an edit always fails duplicate tag/port — the operator, 2026-12-10).
+    editing_tag: str | None = None
+    #: Placement: where this inbound runs — "master" and/or node ids as
+    #: strings. None = leave the stored placement unchanged (an inbound
+    #: with no stored placement runs everywhere). Placement is NOT part
+    #: of the studio document; the route persists it separately
+    #: (app.platform.inbound_targets) and materialization/sync filter by
+    #: it. Preview ignores it.
+    targets: list[str] | None = None
+
+    @field_validator("targets", mode="before")
+    @classmethod
+    def _validate_targets(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+            raise ValueError(
+                "targets must be a list of 'master' and/or node ids")
+        cleaned: list[str] = []
+        for item in value:
+            # node ids may arrive as JSON numbers from a careless client
+            text = str(item).strip() if isinstance(item, (str, int)) else ""
+            if text != "master" and not text.isdigit():
+                raise ValueError(
+                    f"invalid inbound target {item!r} — expected 'master' "
+                    "or a node id")
+            if text not in cleaned:
+                cleaned.append(text)
+        if not cleaned:
+            raise ValueError(
+                "targets must name at least one place the inbound runs "
+                "('master' and/or a node id)")
+        return cleaned
 
 
 def _entry_fingerprint(entry: Any) -> str:
     """Stable deep-compare token for an inbound entry (order-insensitive) —
     the idempotency check for create retries."""
     return json.dumps(entry, sort_keys=True, ensure_ascii=False, default=str)
+
+
+#: Persisted REALITY identity (app.cores.reality): minted once by the
+#: driver's normalize step, carried across edits, never cloned.
+_REALITY_IDENTITY_FIELDS = ("reality_private_key", "reality_short_ids",
+                            "public_key")
+
+
+def _entry_equivalent(existing: Any, entry: Any) -> bool:
+    """Idempotency compare tolerant of server-minted REALITY identity:
+    a UI-shaped replay lacks reality_* (the form never sends them), so
+    identity fields the REQUEST does not carry are ignored; an explicit
+    different private key still conflicts."""
+    if not isinstance(existing, dict) or not isinstance(entry, dict):
+        return _entry_fingerprint(existing) == _entry_fingerprint(entry)
+    old, new = dict(existing), dict(entry)
+    for field in _REALITY_IDENTITY_FIELDS:
+        if not new.get(field):
+            old.pop(field, None)
+            new.pop(field, None)
+    return _entry_fingerprint(old) == _entry_fingerprint(new)
+
+
+def _reality_carry_over(old: dict[str, Any], entry: dict[str, Any]) -> None:
+    """An edit that stays on REALITY inherits the stored identity when
+    the submitted entry lacks it (UI forms don't carry the private key);
+    switching security away drops the inheritance, switching back to a
+    fresh REALITY entry mints new identity at normalize time."""
+    if str(entry.get("security") or "").lower() != "reality":
+        return
+    if str(old.get("security") or "").lower() != "reality":
+        return
+    import copy
+
+    carried_private = False
+    for field in ("reality_private_key", "reality_short_ids"):
+        if not entry.get(field) and old.get(field):
+            entry[field] = copy.deepcopy(old[field])
+            carried_private = carried_private or field == "reality_private_key"
+    if carried_private and not entry.get("public_key") and old.get("public_key"):
+        entry["public_key"] = old["public_key"]
 
 
 class ConfigStudioService:
@@ -261,7 +339,12 @@ class ConfigStudioService:
     async def wizard_preview_inbound(self, driver: BaseCoreDriver,
                                      spec: InboundSpec) -> PreviewResult:
         """Item 6 Preview gate: the wizard's exact patch + schema validation
-        + unified diff WITHOUT persisting or materializing anything."""
+        + unified diff WITHOUT persisting or materializing anything.
+        With ``editing_tag`` set the dry-run is the edit's replace, not
+        a create's append."""
+        if spec.editing_tag:
+            return await self._wizard_update_candidate(
+                driver, spec.editing_tag, spec)
         return await self.preview(driver, await self._wizard_ops(driver, spec))
 
     def _inbound_items(self, doc: dict[str, Any], path: str) -> list[Any]:
@@ -286,7 +369,7 @@ class ConfigStudioService:
         existing = next((e for e in items
                          if isinstance(e, dict) and e.get("tag") == spec.tag), None)
         if existing is not None:
-            if _entry_fingerprint(existing) == _entry_fingerprint(entry):
+            if _entry_equivalent(existing, entry):
                 return PreviewResult(
                     core_id=driver.metadata.id, valid=True, changed=False,
                     document=doc,
@@ -297,10 +380,25 @@ class ConfigStudioService:
                 f"'{spec.tag}' with DIFFERENT settings — edit it, clone it "
                 f"under a new tag, or delete it first (refusing to append a "
                 f"conflicting twin)")
+        if entry.get("reality_private_key") and any(
+                isinstance(e, dict) and e.get("tag") != spec.tag
+                and e.get("reality_private_key")
+                == entry["reality_private_key"] for e in items):
+            # a clone/copy of an existing inbound must NOT share its
+            # REALITY identity — strip it; normalize mints fresh keys
+            # for the new tag (the original keeps serving its customers).
+            for field in _REALITY_IDENTITY_FIELDS:
+                spec.settings.pop(field, None)
+                entry.pop(field, None)
         if max_inbounds == 1 and items:
             # configure-the-listener: replacing the one listener IS the
             # create on a single-socket engine (its own semantic, kept)
-            if _entry_fingerprint(items[0]) == _entry_fingerprint(entry):
+            if isinstance(items[0], dict):
+                _reality_carry_over(items[0], entry)
+                for field in _REALITY_IDENTITY_FIELDS:
+                    if entry.get(field) and not spec.settings.get(field):
+                        spec.settings[field] = entry[field]
+            if _entry_equivalent(items[0], entry):
                 return PreviewResult(
                     core_id=driver.metadata.id, valid=True, changed=False,
                     document=doc,
@@ -326,6 +424,9 @@ class ConfigStudioService:
                 f"core '{driver.metadata.id}' has no inbound tagged '{tag}' "
                 f"(valid: {sorted(str(e.get('tag')) for e in items if isinstance(e, dict) and e.get('tag')) or '— none configured'})")
         entry = self.wizard_patch(driver, spec)[0].value
+        if isinstance(items[idx], dict):
+            # rename included: identity follows the inbound, not the tag
+            _reality_carry_over(items[idx], entry)
         if spec.tag != tag:
             # a rename must not fork a conflicting twin either
             twin = next((e for e in items
@@ -334,7 +435,7 @@ class ConfigStudioService:
                 raise StudioConflictError(
                     f"renaming '{tag}' to '{spec.tag}' clashes with an existing "
                     f"inbound — pick a unique tag")
-        if _entry_fingerprint(items[idx]) == _entry_fingerprint(entry):
+        if _entry_equivalent(items[idx], entry):
             return PreviewResult(
                 core_id=driver.metadata.id, valid=True, changed=False,
                 document=doc,
@@ -376,6 +477,16 @@ class ConfigStudioService:
             result = await stage()
             if not result.valid or not result.changed:
                 return result
+            # Driver normalization on the FULL document before anything
+            # materializes or persists — this is where server-minted
+            # identity (REALITY keys/shortIds, legacy repairs) is filled
+            # in exactly once and then stored, so later applies render
+            # deterministically instead of re-minting under customers.
+            normalizer = getattr(driver, "normalize_studio_document", None)
+            if callable(normalizer) and result.document is not None:
+                normalized = normalizer(result.document)
+                if normalized is not None:
+                    result.document = normalized
             if materialize is not None:
                 await materialize(result.document)
             await self.persist(driver, result.document)

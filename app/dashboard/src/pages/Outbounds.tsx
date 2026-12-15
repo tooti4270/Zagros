@@ -65,13 +65,16 @@ export default function Outbounds() {
   });
   useEffect(() => { if (load.data) setItems(load.data.outbounds); }, [load.data]);
 
-  const markDirty = (next: Outbound[]) => { setItems(next); setDirty(true); };
-
+  // help-batch2: ONE-stage save — form save / toggle / delete persist
+  // immediately; "deploy" only pushes saved outbounds to the cores.
   const save = useMutation({
-    mutationFn: () => api.put("/zagros/outbounds", { outbounds: items }),
-    onSuccess: () => { toast.ok(t("common.saved")); setDirty(false); qc.invalidateQueries({ queryKey: ["zagros", "outbounds"] }); },
-    onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
+    mutationFn: (next: Outbound[]) => api.put("/zagros/outbounds", { outbounds: next }),
+    onSuccess: () => { setDirty(false); qc.invalidateQueries({ queryKey: ["zagros", "outbounds"] }); },
+    onError: (e) => { setDirty(true); toast.error(e instanceof ApiError ? e.message : t("common.error")); },
   });
+  const markDirty = (next: Outbound[]) => {
+    setItems(next); setDirty(true); save.mutate(next);
+  };
   const deploy = useMutation({
     mutationFn: () => api.post("/zagros/outbounds/deploy", { outbounds: items }),
     onSuccess: () => { toast.ok("deployed to running cores"); setDirty(false); qc.invalidateQueries({ queryKey: ["zagros", "outbounds"] }); },
@@ -119,15 +122,16 @@ export default function Outbounds() {
       <div className="flex flex-wrap items-center gap-2">
         <h1 className="me-auto flex items-center gap-2 text-lg font-bold tracking-tight">
           <Network size={18} className="text-brand" />{t("nav.outbounds")}
-          {dirty && <Badge tone="warn" dot>unsaved</Badge>}
+          
         </h1>
         <Button variant="ghost" size="sm" onClick={testAll} disabled={!items.length}><Activity size={13} />{t("test all")}</Button>
-        <Button variant="secondary" size="sm" onClick={() => save.mutate()} loading={save.isPending} disabled={!dirty}><Save size={13} /> {t("common.save")}</Button>
+        <Badge tone={save.isPending ? "warn" : "ok"} dot>{save.isPending ? t("batch2.saving") : t("batch2.autosaved")}</Badge>
         <Button size="sm" onClick={() => deploy.mutate()} loading={deploy.isPending} disabled={!items.length}><Rocket size={13} /> {t("common.deploy")}</Button>
         <Button size="sm" variant="secondary" onClick={() => setDialog({ ob: { name: "", kind: "direct", settings: {}, enabled: true }, index: null })}>
           <Plus size={13} />{t("outbound")}</Button>
       </div>
 
+      <p className="text-xs text-content-3">{t("batch2.applyHint")}</p>
       {load.isLoading ? null : items.length === 0 ? (
         <Card>
           <EmptyState
@@ -161,8 +165,9 @@ export default function Outbounds() {
                 <div className="mt-3 flex items-center gap-2 text-[11px] text-content-3">
                   {ts?.loading ? "testing…" : ts?.result ? (
                     ts.result.status === "healthy"
-                      ? <span className="inline-flex flex-wrap items-center gap-1 text-ok">
+                      ? <span className="inline-flex flex-wrap items-center gap-1 text-ok" title={ts.result.detail ?? ""}>
                           <Zap size={11} /> healthy{ts.result.rtt_ms != null ? ` · RTT ${ts.result.rtt_ms} ms` : ""}
+                          {ts.result.auth_proven ? ` · ${t("batch2.authProven")}` : ""}
                         </span>
                       : <span className="truncate text-danger" title={ts.result.error}>{ts.result.error ?? "unreachable"}</span>
                   ) : "not tested"}
