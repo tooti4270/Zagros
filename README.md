@@ -8,7 +8,7 @@ A multi-core VPN control panel that runs your cores on this host — and on as m
 
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Docs](https://img.shields.io/badge/docs-zagros--docs-success)](https://github.com/ZagrosGM/zagros-docs)
-[![Cores](https://img.shields.io/badge/cores-7-orange)](#supported-cores)
+[![Cores](https://img.shields.io/badge/cores-16-orange)](#supported-cores)
 
 ### 📖 [**مستندات فارسی**](README_FA.md) &nbsp;·&nbsp; [**Documentation**](https://zagrosgm.github.io/zagros-docs) &nbsp;·&nbsp; [**Installation**](#installation)
 
@@ -53,9 +53,18 @@ binary is baked into the image.
 | Core | Protocols | Managed by |
 | --- | --- | --- |
 | **Xray-core** | VLESS · VMess · Trojan · Shadowsocks | built-in, protected platform core |
-| **sing-box** | Hysteria2 · TUIC v5 · and the Xray protocol family | self-installing driver |
+| **sing-box** | Hysteria2 · TUIC v5 · AnyTLS · ShadowTLS · Naive · MASQUE · and the Xray protocol family | self-installing driver |
+| **Hysteria2 (standalone)** | Hysteria2, official apernet engine | self-installing driver |
+| **WireGuard / AmneziaWG** | WireGuard · AmneziaWG | self-installing driver |
+| **Veilway** | WireGuard over obfuscated transports | self-installing driver |
 | **OpenVPN** | UDP · TCP, multi-inbound | self-installing driver |
-| **WireGuard** | WireGuard | self-installing driver |
+| **OpenConnect** | OpenConnect / AnyConnect | self-installing driver |
+| **IPsec (strongSwan)** | IKEv2 | self-installing driver |
+| **Mieru** | Mieru | self-installing driver |
+| **TrustTunnel** | TrustTunnel | self-installing driver |
+| **Web Proxy** | HTTP · SOCKS5, per-user port and credentials | self-installing driver |
+| **MTProto** | Telegram MTProto proxy | self-installing driver |
+| **Telegram Web Proxy** | Telegram web proxy, per-customer secret | self-installing driver |
 | **SoftEther VPN** | SSTP · L2TP/IPsec · SoftEther native | self-installing driver |
 | **SSH** | SSH tunnelling, with bidirectional accounting | OS-managed |
 | **PPTP** | PPTP + MPPE *(legacy — insecure by design)* | bundled ACCEL-PPP runtime |
@@ -132,8 +141,7 @@ Build from source (Docker required):
 git clone https://github.com/tooti4270/Zagros.git
 cd Zagros
 cp .env.example .env   # edit .env first
-docker build -t zagros:local .
-docker compose up -d   # set image: zagros:local in docker-compose.yml
+docker compose up -d --build
 ```
 
 Then open **`http://<server-ip>:8000/dashboard/`** and create your first admin

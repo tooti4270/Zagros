@@ -7,7 +7,11 @@
 # every setting (edit interactively with `zagros config edit`).
 services:
   zagros:
-    image: ghcr.io/zagrosgm/zagros:latest
+    # Build THIS fork from source. Do not point this at the upstream
+    # ghcr.io/zagrosgm/zagros image — that installs the original project,
+    # not this fork with its extra cores, sales panel and app API.
+    build: .
+    image: zagros:local
     restart: always
     network_mode: host
     # TUN-based cores (OpenVPN, WireGuard) run INSIDE this container: without
