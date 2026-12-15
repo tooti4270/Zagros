@@ -52,6 +52,7 @@ from app.persistence import (
 )
 from app.persistence.base import Base
 from app.portal.service import PortalService
+from app.utils.online import ONLINE_WINDOW_SECONDS
 from app.studio.service import ConfigStudioService
 
 
@@ -120,7 +121,20 @@ class PlatformRuntime:
         self.core_hosts = SQLCoreHostStore(self.session_factory)
 
         # multicore
-        self.core_manager = CoreManager(store=self.core_state)
+        # Flush-and-hold gate: destructive core ops bill the core's
+        # uncollected usage tail first (usage_recorder.destructive_
+        # core_op). Injected as a callable so app.cores never imports
+        # app.platform; the gate itself stays disabled until the boot
+        # sequence enables it after baseline restore, so boot
+        # hydration and hostctl (separate process) never flush against
+        # unrestored trackers.
+        def _usage_flush_gate(core_id: str):
+            from app.platform.usage_recorder import destructive_core_op
+
+            return destructive_core_op(self, core_id)
+
+        self.core_manager = CoreManager(
+            store=self.core_state, usage_flush_gate=_usage_flush_gate)
         discover_builtin()
         from app.cores.routing.policy import PolicyRoutingManager
 
@@ -181,6 +195,11 @@ class PlatformRuntime:
             derive_key(master_secret, info=b"zagros/application-access-tokens/v1"),
             ttl_seconds=min(300, client_token_ttl),
         )
+        # §1 M2: subscription device-enrollment digests are keyed from
+        # the validated master secret (purpose-separated), never from
+        # the decouple config value that defaults to an empty string.
+        self.device_digest_key = derive_key(
+            master_secret, info=b"zagros/subscription-device-digest/v1")
         self.application_auth = ApplicationAuthService(
             self.application_auth_repository, self.application_access_tokens)
         self.application_resources = ApplicationResourceService(
@@ -428,8 +447,21 @@ class PlatformRuntime:
             logger.critical("bandwidth limiter boot reconciliation failed: %s", exc)
             routing_deferred.add("bandwidth")
         self._boot_routing_deferred = set(routing_deferred)
+        # Fresh-install completeness (Rebecca item 2): advertise_host fill,
+        # default inbounds, default-service binding. Once per core, never
+        # overrides operator deletions; failures warn, never block boot.
+        try:
+            from app.platform.fresh_install import reconcile_fresh_install
+
+            self.fresh_install_report = await reconcile_fresh_install(self)
+        except Exception as exc:  # noqa: BLE001 — panel must stay reachable
+            logger.warning("fresh-install reconcile failed: %s", exc)
+            self.fresh_install_report = {"warnings": [str(exc)]}
         await self._write_boot_report(
             studio_deferred, account_deferred, routing_deferred)
+        # Speed pass: keep core-status probes warm (cache-only) so the
+        # first dashboard open after idle never pays a vpncmd probe.
+        self.core_manager.start_status_refresher()
 
     async def _hydrate_network_policy(self) -> set[str]:
         """Replay persisted outbounds + rules into native and kernel runtimes.
@@ -769,16 +801,30 @@ class _RuntimeUserStats:
         from app.persistence.models import UserModel
 
         def _sync() -> dict[str, int]:
-            cutoff = datetime.now(timezone.utc) - timedelta(seconds=90)
+            cutoff = datetime.now(timezone.utc) - timedelta(seconds=ONLINE_WINDOW_SECONDS)
             with self._sf() as s:
-                total = s.scalar(select(func.count(UserModel.id))) or 0
-                active = s.scalar(
-                    select(func.count(UserModel.id)).where(UserModel.status == "active")
-                ) or 0
+                # One grouped count for every status counter the dashboard
+                # shows; soft-deleted rows never count anywhere (same rule
+                # as crud.get_users_count on the legacy /api/system surface).
+                by_status = dict(s.execute(
+                    select(UserModel.status, func.count(UserModel.id))
+                    .where(UserModel.status != "deleted")
+                    .group_by(UserModel.status)
+                ).all())
                 online = s.scalar(
-                    select(func.count(UserModel.id)).where(UserModel.online_at >= cutoff)
+                    select(func.count(UserModel.id)).where(
+                        UserModel.online_at >= cutoff,
+                        UserModel.status != "deleted")
                 ) or 0
-                return {"total": total, "active": active, "online": online}
+                return {
+                    "total": sum(by_status.values()),
+                    "active": by_status.get("active", 0),
+                    "on_hold": by_status.get("on_hold", 0),
+                    "limited": by_status.get("limited", 0),
+                    "expired": by_status.get("expired", 0),
+                    "disabled": by_status.get("disabled", 0),
+                    "online": online,
+                }
 
         return await asyncio.to_thread(_sync)
 

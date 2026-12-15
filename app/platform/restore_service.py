@@ -5,7 +5,7 @@ Two very different jobs share one API:
 ``zagros``
     A full archive (databases + config + data). Restored by swapping the files
     back, then asking the host agent to restart the container.
-``marzban`` / ``pasarguard`` / ``3x-ui``
+``marzban`` / ``pasarguard`` / ``3x-ui`` / ``rebecca``
     Only the *data* is imported, through the migration pipeline. The archive is
     not trusted to describe our deployment, so nothing outside the database is
     touched — importing users from another panel must never rewrite this
@@ -73,6 +73,25 @@ def save_upload(source_path: str | os.PathLike[str], name: str,
     return target
 
 
+def resolve_staged_file(raw: str, data_dir: str | os.PathLike[str] | None = None) -> Path:
+    """Resolve a request-supplied staged path INSIDE the staging root.
+
+    Bug hunt §1 M6: restore inspect/apply and the legacy migration took
+    a filesystem path straight from the request body — any local file
+    became restorable/importable by a non-sudo admin (a Zagros restore
+    replaces the admins table and the JWT secret). A staged path is
+    only ever a file this panel staged itself: resolve it (symlinks
+    included) and require containment in ``staging_root``.
+    """
+    root = staging_root(data_dir).resolve()
+    candidate = Path(str(raw or "")).expanduser()
+    resolved = candidate.resolve() if candidate.is_absolute() \
+        else (root / candidate).resolve()
+    if resolved != root and root not in resolved.parents:
+        raise RestoreError("staged path is outside the restore staging area")
+    return resolved
+
+
 def _safe_filename(name: str) -> str:
     """Keep the uploaded name, extension included.
 
@@ -89,6 +108,51 @@ def discard(staging_file: Path) -> None:
     parent = Path(staging_file).parent
     if parent.is_dir() and parent.name.startswith(".staging-"):
         shutil.rmtree(parent, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- #
+# §4 M4: durable restore progress. A foreign restore writes TWO stores
+# (platform DB, then the legacy panel user list) with no shared
+# transaction; a crash between the halves used to leave them diverged
+# with nothing recording it. The marker beside the staged archive
+# tracks the phase; both halves are idempotent upserts, so a re-run
+# converges the stores — and the marker makes the partial state (and
+# the re-run) honest instead of silent.
+# --------------------------------------------------------------------------- #
+_RESTORE_PROGRESS_NAME = ".restore-progress.json"
+
+
+def _restore_progress_path(archive: Path) -> Path:
+    return Path(archive).parent / _RESTORE_PROGRESS_NAME
+
+
+def _write_restore_progress(archive: Path, *, source: str, phase: str,
+                            counts: dict | None = None) -> None:
+    path = _restore_progress_path(archive)
+    payload = {"archive": Path(archive).name, "source": source,
+               "phase": phase, "counts": counts or {},
+               "updated_at": time.time()}
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_restore_progress(archive: Path) -> dict | None:
+    try:
+        data = json.loads(
+            _restore_progress_path(archive).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("archive") != Path(archive).name:
+        return None
+    return data
+
+
+def _clear_restore_progress(archive: Path) -> None:
+    try:
+        _restore_progress_path(archive).unlink()
+    except OSError:
+        pass
 
 
 def _extract(archive: Path, dest: Path) -> list[str]:
@@ -130,6 +194,11 @@ class RestoreReport:
     pending_inbounds: list[dict[str, Any]] = field(default_factory=list, repr=False)
     pending_hosts: list[dict[str, Any]] = field(default_factory=list, repr=False)
     imported_usernames: list[str] = field(default_factory=list, repr=False)
+    # Rebecca graph (services/links/assignments/next plans): applied by
+    # the API layer AFTER inbound materialization, because materializing
+    # a fresh inbound rewrites that tag's legacy host rows and rhosts
+    # must wrap the final rows. Carries the whole snapshot.
+    pending_extras: Any = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -245,6 +314,52 @@ def _resolve_database(archive: Path, source: str,
     _extract(archive, staging)
     report.steps.append(f"unpacked {archive.name} ({restore_formats.classify(archive)})")
 
+    # Rebecca .rbbackup: manifest.json names the payload. Validate it the
+    # way Rebecca does (format/version) and follow it exactly — a full
+    # backup also carries files/ (certs, env) which an import must never
+    # adopt, so only the database payload is read.
+    manifest_path = staging / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = None
+        if isinstance(manifest, dict) and manifest.get("format") == "rebecca-backup":
+            if manifest.get("version") != 1:
+                raise RestoreSourceError(
+                    f"unsupported Rebecca backup version "
+                    f"{manifest.get('version')!r} (expected 1)")
+            database = manifest.get("database") or {}
+            payload_name = str(database.get("payload") or "")
+            payload_type = str(database.get("payload_type") or "")
+            report.steps.append(
+                f"Rebecca backup manifest: scope={manifest.get('scope')}, "
+                f"payload={payload_name or 'database.json (legacy)'}"
+                + (f" ({payload_type})" if payload_type else ""))
+            if manifest.get("scope") == "full":
+                report.warnings.append(
+                    "full Rebecca backup: only the database is imported — "
+                    "bundled files (certificates, .env) are never adopted "
+                    "by an import")
+            payload = staging / payload_name if payload_name else None
+            if payload is not None and payload.is_file():
+                if payload_type == "mysql-dump" or payload.suffix == ".sql":
+                    built = restore_formats.materialize_database(payload, staging)
+                    report.steps.append(
+                        f"database: replayed SQL dump {payload.name}")
+                    return built
+                report.steps.append(f"database: {payload.name}")
+                return payload
+            legacy_json = staging / "database.json"
+            if legacy_json.is_file():
+                built = _materialize_rebecca_legacy_json(legacy_json, staging)
+                report.steps.append(
+                    "database: legacy JSON payload materialized")
+                return built
+            raise RestoreSourceError(
+                "Rebecca backup manifest names a database payload that is "
+                "not in the archive")
+
     databases = restore_sources.find_databases(staging)
     if databases:
         chosen = restore_sources.pick_database(staging, source)
@@ -258,12 +373,75 @@ def _resolve_database(archive: Path, source: str,
         report.steps.append(f"database: replayed SQL dump {chosen_dump.name}")
         return built
 
+    legacy_json = staging / "database.json"
+    if legacy_json.is_file():
+        built = _materialize_rebecca_legacy_json(legacy_json, staging)
+        report.steps.append("database: legacy JSON payload materialized")
+        return built
+
     names = sorted(item.name for item in staging.rglob("*") if item.is_file())[:10]
     raise RestoreSourceError(
         f"no database or SQL dump found in {archive.name}"
         + (f" (the archive holds: {', '.join(names)})" if names else "")
         + ". Accepted uploads: a Zagros/Marzban/3x-ui archive, an SQLite file, "
           "or a .sql dump.")
+
+
+def _materialize_rebecca_legacy_json(path: Path, workdir: Path) -> Path:
+    """Rebecca's legacy ``database.json`` payload → a readable SQLite file.
+
+    Shape (from Rebecca's backup package): ``{format, version, tables:
+    [{name, columns, rows: [{col: value}]}]}`` with typed values wrapped
+    as ``{"__rebecca_type__": "bytes"|"datetime"|…, "value": …}``.
+    """
+    import base64
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RestoreSourceError(f"legacy database.json is unreadable: {exc}") from exc
+    if not isinstance(payload, dict) or payload.get("format") != "rebecca-backup":
+        raise RestoreSourceError("database.json is not a Rebecca payload")
+    if payload.get("version") != 1:
+        raise RestoreSourceError(
+            f"unsupported Rebecca payload version {payload.get('version')!r}")
+
+    def decode(value):
+        if isinstance(value, dict) and len(value) == 2 \
+                and "__rebecca_type__" in value:
+            marker, raw = value["__rebecca_type__"], value.get("value")
+            if marker == "bytes" and isinstance(raw, str):
+                try:
+                    return base64.b64decode(raw)
+                except ValueError:
+                    return raw
+            return raw
+        if isinstance(value, (dict, list)):
+            return json.dumps(value)
+        return value
+
+    target = workdir / "from-legacy-json.sqlite3"
+    if target.exists():
+        target.unlink()
+    con = sqlite3.connect(str(target))
+    try:
+        for table in payload.get("tables") or []:
+            name = str(table.get("name") or "")
+            columns = [str(c) for c in table.get("columns") or [] if str(c)]
+            if not name.replace("_", "").isalnum() or not columns:
+                continue
+            cols_sql = ", ".join(f'"{c}"' for c in columns)
+            con.execute(f'CREATE TABLE "{name}" ({cols_sql})')  # noqa: S608
+            rows = table.get("rows") or []
+            if rows:
+                placeholders = ", ".join("?" for _ in columns)
+                con.executemany(
+                    f'INSERT INTO "{name}" ({cols_sql}) VALUES ({placeholders})',  # noqa: S608
+                    [[decode(row.get(c)) for c in columns] for row in rows])
+        con.commit()
+    finally:
+        con.close()
+    return target
 
 
 def _legacy_import(snapshot, legacy_session_factory, dry_run: bool):
@@ -310,7 +488,29 @@ def _inspect_foreign(archive: Path, source: str, report: RestoreReport, *,
         report.steps.append(f"read {db_path.name} as {used_source}")
         report.counts = {"users": len(snapshot.users), "hosts": len(snapshot.hosts),
                          "admins": len(snapshot.admins), "nodes": len(snapshot.nodes),
-                         "inbounds": len(snapshot.inbounds)}
+                         "inbounds": len(snapshot.inbounds),
+                         "services": len(getattr(snapshot, "services", []) or []),
+                         "service_host_links":
+                             len(getattr(snapshot, "service_hosts", []) or []),
+                         "service_admin_links":
+                             len(getattr(snapshot, "service_admins", []) or []),
+                         "next_plans":
+                             len(getattr(snapshot, "next_plans", []) or [])}
+        # The unmapped report: everything the source carries that has no
+        # counterpart here, named with counts — preview AND apply, so the
+        # operator never learns about a drop after the fact.
+        for item in (notes or {}).get("unmapped") or []:
+            report.notes.append(f"not imported: {item}")
+        for item in (notes or {}).get("skipped") or []:
+            report.warnings.append(str(item))
+        if getattr(snapshot, "services", None):
+            names = ", ".join(s["name"] for s in snapshot.services[:12])
+            report.steps.append(
+                f"{len(snapshot.services)} service(s) found: {names}"
+                + (" — applying rebuilds them with their hosts, admin "
+                   "links and member users" if apply else
+                   " — applying rebuilds them with their hosts, admin "
+                   "links and member users"))
         # listeners carried by the source (3x-ui): created on the xray core
         # by the API layer after the rows are in — previewed here so the
         # operator sees them BEFORE applying, with what cannot be carried.
@@ -340,12 +540,29 @@ def _inspect_foreign(archive: Path, source: str, report: RestoreReport, *,
             report.warnings.append("preview only — the importer is not wired to a session")
             return report
 
+        if apply:
+            prior = _read_restore_progress(archive)
+            if prior and prior.get("phase") in ("started", "platform_done"):
+                report.warnings.append(
+                    f"a previous restore of this archive was interrupted "
+                    f"(phase: {prior.get('phase')}) — the platform store "
+                    f"and the panel's user list may be diverged; this run "
+                    f"re-writes both halves (imports are idempotent "
+                    f"upserts, so re-running converges them)")
+            _write_restore_progress(archive, source=report.source,
+                                    phase="started")
+
         from app.persistence.migration import LegacyImportService
 
         service = LegacyImportService(session_factory, users_repo, cipher)
         migration = service.migrate(snapshot, dry_run=not apply)
         report.counts.update({k: v for k, v in migration.as_dict().items()
                               if isinstance(v, int)})
+        if apply:
+            _write_restore_progress(
+                archive, source=report.source, phase="platform_done",
+                counts={k: v for k, v in report.counts.items()
+                        if isinstance(v, int)})
         report.warnings.extend(migration.warnings[:20])
         report.notes.extend(getattr(migration, "notes", [])[:10])
 
@@ -375,6 +592,26 @@ def _inspect_foreign(archive: Path, source: str, report: RestoreReport, *,
                 f"{panel['created']} user(s) would appear in the user list "
                 f"({panel['proxies_created']} proxies)")
 
+        # Rebecca graph (services/links/assignments/next plans + legacy
+        # admins). Preview counts it here; apply defers the write to the
+        # API layer, after inbound materialization rewrites host rows.
+        if getattr(snapshot, "services", None) \
+                or getattr(snapshot, "service_admins", None) \
+                or getattr(snapshot, "next_plans", None) \
+                or report.source == "rebecca":
+            if apply:
+                report.pending_extras = snapshot
+            else:
+                from app.platform.restore_rebecca import apply_rebecca_extras
+
+                extras = apply_rebecca_extras(
+                    snapshot, session_factory=session_factory,
+                    legacy_session_factory=legacy_session_factory,
+                    dry_run=True)
+                report.counts.update(extras["counts"])
+                report.warnings.extend(extras["warnings"])
+                report.steps.extend(extras["steps"])
+
         # f-import-links: users keep the subscription URLs they already have.
         source_secret = (notes or {}).get("source_jwt_secret")
         if source_secret and snapshot.users:
@@ -400,6 +637,19 @@ def _inspect_foreign(archive: Path, source: str, report: RestoreReport, *,
                 "sub server (its own host:port, unsigned ids) — they cannot "
                 "be served here. Imported users keep their proxy credentials; "
                 "share their new Zagros subscription links.")
+        if apply and legacy_session_factory is not None:
+            # §4 M4: BOTH stores are written — the restore is complete
+            # and the progress marker's job is done. (When the legacy
+            # store is unreachable the marker stays at platform_done:
+            # that divergence is real and must remain visible.)
+            _write_restore_progress(archive, source=report.source,
+                                    phase="complete",
+                                    counts={k: v for k, v in
+                                            report.counts.items()
+                                            if isinstance(v, int)})
+            _clear_restore_progress(archive)
+            report.steps.append(
+                "restore progress: both stores written — restore complete")
         report.steps.append("import applied" if apply else "import previewed (dry run)")
         if apply:
             report.credentials = dict(notes.get("generated_admin_passwords") or {})

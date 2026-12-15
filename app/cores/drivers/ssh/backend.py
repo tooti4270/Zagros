@@ -141,8 +141,8 @@ class LocalSystemSSHBackend:
     # ------------------------------------------------------------------ #
     def _load_transport_totals(self) -> None:
         try:
-            raw = json.loads(open(
-                self._transport_state_path, encoding="utf-8").read())
+            with open(self._transport_state_path, encoding="utf-8") as fh:
+                raw = json.loads(fh.read())
             totals = raw.get("totals") or {}
             live = raw.get("live") or {}
             self._transport_totals = {
@@ -203,8 +203,9 @@ class LocalSystemSSHBackend:
         try:
             if time.time() - os.path.getmtime(self._host_transport_state_path) > max_age:
                 return None
-            raw = json.loads(open(
-                self._host_transport_state_path, encoding="utf-8").read())
+            with open(self._host_transport_state_path,
+                      encoding="utf-8") as fh:
+                raw = json.loads(fh.read())
             if raw.get("version") != 1 or not isinstance(raw.get("totals"), dict):
                 return None
             return raw
@@ -248,8 +249,9 @@ class LocalSystemSSHBackend:
             try:
                 age = max(0.0, time.time() - os.path.getmtime(
                     self._host_transport_state_path))
-                raw = json.loads(open(
-                    self._host_transport_state_path, encoding="utf-8").read())
+                with open(self._host_transport_state_path,
+                          encoding="utf-8") as fh:
+                    raw = json.loads(fh.read())
             except FileNotFoundError:
                 return self._missing_collector_hint()
             except PermissionError:
@@ -400,8 +402,9 @@ class LocalSystemSSHBackend:
         if self._host_transport or os.path.exists(self._host_transport_state_path):
             existing: list[int] = []
             try:
-                raw = json.loads(open(
-                    self._transport_forget_path, encoding="utf-8").read())
+                with open(self._transport_forget_path,
+                          encoding="utf-8") as fh:
+                    raw = json.loads(fh.read())
                 if isinstance(raw, list):
                     existing = [int(value) for value in raw]
             except (OSError, ValueError, TypeError):
@@ -422,7 +425,8 @@ class LocalSystemSSHBackend:
     # ------------------------------------------------------------------ #
     def _load_sftp_totals(self) -> None:
         try:
-            raw = json.loads(open(self._sftp_state_path, encoding="utf-8").read())
+            with open(self._sftp_state_path, encoding="utf-8") as fh:
+                raw = json.loads(fh.read())
             self._sftp_totals = {
                 int(uid): (max(0, int(values[0])), max(0, int(values[1])))
                 for uid, values in raw.items()
@@ -465,10 +469,15 @@ class LocalSystemSSHBackend:
                 down = max(0, int(event["downlink"]))
             except (ValueError, TypeError, KeyError, UnicodeDecodeError):
                 continue
-            # Bound one event to prevent a compromised account from integer
-            # bombing the quota store; legitimate sessions can report up to
-            # one PiB per direction.
-            if up > 1 << 50 or down > 1 << 50:
+            # Bound one event to a plausible per-event total (§3 L5):
+            # the socket is world-writable and attribution is the
+            # sender's own kernel UID, so a forged event can only burn
+            # the SENDER's quota — but at 2^50 per event that was an
+            # accounting-noise firehose. 1 TiB per direction per event
+            # stays far above any single SFTP transfer report while
+            # capping the noise; kernel SCM_CREDENTIALS attribution
+            # (self-only impact) is unchanged.
+            if up > 1 << 40 or down > 1 << 40:
                 continue
             with self._sftp_lock:
                 old_up, old_down = self._sftp_totals.get(uid, (0, 0))
@@ -720,6 +729,13 @@ class LocalSystemSSHBackend:
         logger.info("ssh: created tunnel account '%s'.", username)
 
     def set_password(self, username: str, password: str) -> None:
+        # chpasswd consumes one `user:password` record per line — a CR/LF
+        # in either field injects extra records (a password of
+        # "x\nroot:chosen" would set root's password; bug hunt §3 C2).
+        # Reject at this chokepoint, mirroring the PPTP/OpenVPN guards.
+        if any(ch in username or ch in password for ch in "\r\n\0"):
+            raise CoreError(
+                "SSH password contains a newline/control character")
         self._run(["chpasswd"], input_text=f"{username}:{password}\n")
 
     def lock_user(self, username: str) -> None:
@@ -898,6 +914,17 @@ class LocalSystemSSHBackend:
             )
         if s.get("max_sessions"):
             lines.append(f"MaxSessions {int(s['max_sessions'])}")
+        # Speed: AEAD ciphers first (chacha fastest on phones), no
+        # compression CPU tax, throughput DSCP, NAT keepalive.
+        lines += [
+            "Ciphers chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com",
+            "MACs umac-128-etm@openssh.com,hmac-sha2-256-etm@openssh.com",
+            "Compression no",
+            "IPQoS throughput",
+            "TCPKeepAlive yes",
+            "ClientAliveInterval 30",
+            "ClientAliveCountMax 3",
+        ]
         if s.get("banner"):
             banner_path = os.path.join(
                 os.path.dirname(self._dropin_path), "zagros.banner"

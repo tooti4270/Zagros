@@ -174,6 +174,48 @@ def _stub_catalog(monkeypatch, core_id: str, protocol: str, tags: list[str]):
     monkeypatch.setattr(provisioning, "build_inbound_catalog", _fake)
 
 
+# --- service-only gate helpers (2026-12-10): fixture users are created
+# via a Service, exactly like real clients now must be.
+def _core_host(core_id: str, tag: str) -> int:
+    from app.persistence.models import CoreHostModel
+    sf = _runtime().session_factory
+    with sf() as sess:
+        row = CoreHostModel(core_id=core_id, inbound_tag=tag, remark="host",
+                            address="203.0.113.10", port=443, extras={})
+        sess.add(row); sess.commit()
+        return row.id
+
+
+def _service_for(token: str, core_id: str, tags: list[str]) -> int:
+    hosts = [{"core_id": core_id, "core_host_id": _core_host(core_id, t)}
+             for t in tags]
+    r = _client.post("/api/zagros/services", headers=_auth(token), json={
+        "name": f"svc-{uuid.uuid4().hex[:8]}", "hosts": hosts})
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+_default_service_id = None
+
+
+def _default_service(token: str) -> int:
+    global _default_service_id
+    if _default_service_id is None:
+        from app.db.models import ProxyHost
+        with GetDB() as db:
+            crud.get_or_create_inbound(db, "Shadowsocks TCP")
+            host = ProxyHost(remark="gate host", address="203.0.113.20",
+                             port=1080, inbound_tag="Shadowsocks TCP")
+            db.add(host); db.commit()
+            host_id = host.id
+        r = _client.post("/api/zagros/services", headers=_auth(token), json={
+            "name": f"svc-{uuid.uuid4().hex[:8]}",
+            "hosts": [{"core_id": "xray", "legacy_host_id": host_id}]})
+        assert r.status_code == 201, r.text
+        _default_service_id = r.json()["id"]
+    return _default_service_id
+
+
 def test_create_user_with_core_access_provisions_on_the_core(monkeypatch):
     core_id = f"rec-{uuid.uuid4().hex[:6]}"
     _recording_driver(core_id, "wireguard")
@@ -181,9 +223,10 @@ def test_create_user_with_core_access_provisions_on_the_core(monkeypatch):
     token = _sudo_token()
     name = f"cx{uuid.uuid4().hex[:10]}"
 
+    # service-only gate: grants derive from the service's hosts
+    sid = _service_for(token, core_id, ["wg0"])
     r = _client.post("/api/user", headers=_auth(token), json={
-        "username": name, "proxies": {"shadowsocks": {}},
-        "core_access": {core_id: ["wg0"]},
+        "username": name, "service_id": sid,
     })
     assert r.status_code == 200, r.text
     body = r.json()
@@ -198,7 +241,7 @@ def test_create_user_with_core_access_provisions_on_the_core(monkeypatch):
     assert on_core[0]["settings"]["secret"].startswith("gen-")  # driver creds persisted
     assert on_core[0]["settings"]["inbound_tags"] == ["wg0"]
     # the xray mirror row exists too (portal renders legacy protocols as well)
-    assert any(a["core_id"] == "xray" and a["protocol"] == "shadowsocks" for a in accounts)
+    assert body["service_id"] == sid
 
 
 def test_bandwidth_limits_create_update_get_and_validation(monkeypatch):
@@ -214,8 +257,7 @@ def test_bandwidth_limits_create_update_get_and_validation(monkeypatch):
     token = _sudo_token()
     name = f"bw{uuid.uuid4().hex[:10]}"
     created = _client.post("/api/user", headers=_auth(token), json={
-        "username": name,
-        "proxies": {"shadowsocks": {}},
+        "username": name, "service_id": _default_service(token),
         "download_limit_mbps": 100,
         "upload_limit_mbps": 20,
     })
@@ -263,21 +305,19 @@ def test_create_template_style_user_without_xray_proxy(monkeypatch):
 
     payload = {
         "username": name,
-        "proxies": {},
-        "inbounds": {},
-        "core_access": {core_id: ["wg-template"]},
+        "service_id": _service_for(token, core_id, ["wg-template"]),
         "data_limit_reset_strategy": "no_reset",
     }
     response = _client.post("/api/user", headers=_auth(token), json=payload)
     assert response.status_code == 200, response.text
-    assert response.json()["core_access"] == payload["core_access"]
-    assert driver.created, "template grant never reached the core provisioner"
+    assert response.json()["core_access"] == {core_id: ["wg-template"]}
+    assert driver.created, "service grant never reached the core provisioner"
 
     # Both databases contain one coherent user; no phantom Xray proxy was
     # invented merely to satisfy the old schema.
     with GetDB() as db:
         legacy = crud.get_user(db, name)
-        assert legacy is not None and list(legacy.proxies) == []
+        assert legacy is not None and legacy.service_id == payload["service_id"]
     runtime = _runtime()
     platform = runtime.users.get_user_by_username(name)
     assert platform is not None
@@ -293,47 +333,51 @@ def test_create_rejects_user_without_any_access():
         "proxies": {}, "inbounds": {}, "core_access": {},
     })
     assert response.status_code == 422
-    assert "proxy or one core_access" in response.text
+    assert "Service" in response.text
 
 
 def test_create_user_unknown_core_rolls_back_legacy_row():
     token = _sudo_token()
     name = f"cx{uuid.uuid4().hex[:10]}"
     r = _client.post("/api/user", headers=_auth(token), json={
-        "username": name, "proxies": {"shadowsocks": {}},
-        "core_access": {"ghost-core-xyz": ["wg0"]},
+        "username": name, "service_id": 999999,
     })
-    assert r.status_code == 502, r.text
-    assert "ghost-core-xyz" in r.json()["detail"]
+    assert r.status_code == 400, r.text
+    assert "does not exist" in r.json()["detail"]
     # no half-created user — the legacy row was rolled back too
     r2 = _client.get(f"/api/user/{name}", headers=_auth(token))
     assert r2.status_code == 404
 
 
 def test_modify_user_applies_grant_diff(monkeypatch):
+    """Service-only gate: grant changes happen by switching the user's
+    service; direct core_access edits are refused."""
     core_id = f"rec-{uuid.uuid4().hex[:6]}"
     driver = _recording_driver(core_id, "hysteria2")
     _stub_catalog(monkeypatch, core_id, "hysteria2", ["hy2"])
     token = _sudo_token()
     name = f"cx{uuid.uuid4().hex[:10]}"
-    # an EXPLICIT empty mapping: xray only, no panel defaults (a create
-    # without the key gets Settings → API defaults — see
-    # test_create_without_core_access_gets_the_panel_defaults)
     r = _client.post("/api/user", headers=_auth(token), json={
-        "username": name, "proxies": {"shadowsocks": {}}, "core_access": {},
+        "username": name, "service_id": _default_service(token),
     })
     assert r.status_code == 200, r.text
-    assert r.json()["core_access"] == {}
-    assert not driver.created, "an explicit {} must not provision anything"
+    assert not driver.created
+    # direct grant edit refused
     r = _client.put(f"/api/user/{name}", headers=_auth(token), json={
         "core_access": {core_id: ["hy2"]},
+    })
+    assert r.status_code == 422, r.text
+    # switching service provisions
+    sid = _service_for(token, core_id, ["hy2"])
+    r = _client.put(f"/api/user/{name}", headers=_auth(token), json={
+        "service_id": sid,
     })
     assert r.status_code == 200, r.text
     assert r.json()["core_access"] == {core_id: ["hy2"]}
     assert driver.created, "driver never received the account"
-    # revoke via explicit empty list
+    # switching back revokes
     r = _client.put(f"/api/user/{name}", headers=_auth(token), json={
-        "core_access": {core_id: []},
+        "service_id": _default_service(token),
     })
     assert r.status_code == 200, r.text
     assert driver.deleted, "driver account was not revoked"
@@ -349,8 +393,8 @@ def test_delete_user_cleans_core_accounts(monkeypatch):
     token = _sudo_token()
     name = f"cx{uuid.uuid4().hex[:10]}"
     r = _client.post("/api/user", headers=_auth(token), json={
-        "username": name, "proxies": {"shadowsocks": {}},
-        "core_access": {core_id: ["wg0"]},
+        "username": name,
+        "service_id": _service_for(token, core_id, ["wg0"]),
     })
     assert r.status_code == 200, r.text
     r = _client.delete(f"/api/user/{name}", headers=_auth(token))
@@ -396,8 +440,8 @@ def _user_with_grants(monkeypatch, *, protocol="wireguard"):
     token = _sudo_token()
     name = f"cx{uuid.uuid4().hex[:10]}"
     r = _client.post("/api/user", headers=_auth(token), json={
-        "username": name, "proxies": {"shadowsocks": {}},
-        "core_access": {core_id: ["wg0"]},
+        "username": name,
+        "service_id": _service_for(token, core_id, ["wg0"]),
     })
     assert r.status_code == 200, r.text
     return token, name, core_id
@@ -407,7 +451,7 @@ def test_issue_portal_token_by_username_and_404():
     token = _sudo_token()
     name = f"cx{uuid.uuid4().hex[:10]}"
     r = _client.post("/api/user", headers=_auth(token), json={
-        "username": name, "proxies": {"shadowsocks": {}}})
+        "username": name, "service_id": _default_service(token)})
     assert r.status_code == 200, r.text
     generated = r.json()["subscription_url"]
     assert "/sub/" in generated and "/zagros/sub/" not in generated
@@ -426,7 +470,7 @@ def test_portal_rotation_invalidates_old_link():
     token = _sudo_token()
     name = f"cx{uuid.uuid4().hex[:10]}"
     r = _client.post("/api/user", headers=_auth(token), json={
-        "username": name, "proxies": {"shadowsocks": {}}})
+        "username": name, "service_id": _default_service(token)})
     assert r.status_code == 200, r.text
     p1 = _client.post(f"/api/zagros/users/by-username/{name}/subscription-token",
                       headers=_auth(token)).json()["path"]
@@ -464,19 +508,13 @@ def test_portal_rotation_invalidates_old_link():
 # --------------------------------------------------------------------- #
 
 def test_existing_user_gets_new_xray_vless_ws_tls_in_portal(monkeypatch):
-    """Regression for v1.0.5 field report: the dashboard's canonical empty
-    tag list means ALL inbounds of that protocol, including a newly-created
-    VLESS WS TLS listener. UserModify previously inverted it to exclude all,
-    leaving VLESS and the pre-existing Shadowsocks section unavailable."""
+    """Service-only gate shape of the v1.0.5 regression: a service
+    carrying Shadowsocks + a new VLESS WS TLS host delivers both
+    sections in the portal."""
     from app import xray
+    from app.db.models import ProxyHost
 
     token = _sudo_token()
-    name = f"xv{uuid.uuid4().hex[:10]}"
-    created = _client.post("/api/user", headers=_auth(token), json={
-        "username": name, "proxies": {"shadowsocks": {}}})
-    assert created.status_code == 200, created.text
-    # Attach the built-in delivery driver without booting/downloading the Xray
-    # process; this test exercises account projection + portal composition.
     asyncio.run(_runtime()._attach_builtin_xray())
 
     tag = f"VLESS WS TLS {uuid.uuid4().hex[:6]}"
@@ -493,26 +531,33 @@ def test_existing_user_gets_new_xray_vless_ws_tls_in_portal(monkeypatch):
     by_protocol.setdefault("vless", []).append(vless)
     monkeypatch.setattr(xray.config, "inbounds_by_tag", by_tag)
     monkeypatch.setattr(xray.config, "inbounds_by_protocol", by_protocol)
-    # Delivery host lookup is independent of the catalog; no explicit host row
-    # means the request host + inbound TLS/SNI facts are used.
     monkeypatch.setattr(xray, "hosts", {})
 
-    current = created.json()["proxies"]["shadowsocks"]
-    edited = _client.put(f"/api/user/{name}", headers=_auth(token), json={
-        "proxies": {"shadowsocks": current, "vless": {}},
-        # This is exactly what legacyFromTags() emits when each protocol's
-        # complete current tag set is selected in the dashboard tree.
-        "inbounds": {"shadowsocks": [], "vless": []},
-    })
-    assert edited.status_code == 200, edited.text
-    assert tag in edited.json()["inbounds"]["vless"]
-    assert "Shadowsocks TCP" in edited.json()["inbounds"]["shadowsocks"]
+    host_ids = []
+    with GetDB() as db:
+        for t in ("Shadowsocks TCP", tag):
+            crud.get_or_create_inbound(db, t)
+            host = ProxyHost(remark=t, address="203.0.113.20", port=443,
+                             inbound_tag=t)
+            db.add(host); db.commit()
+            host_ids.append(host.id)
+    r = _client.post("/api/zagros/services", headers=_auth(token), json={
+        "name": f"svc-{uuid.uuid4().hex[:8]}",
+        "hosts": [{"core_id": "xray", "legacy_host_id": h} for h in host_ids]})
+    assert r.status_code == 201, r.text
+    sid = r.json()["id"]
+
+    name = f"xv{uuid.uuid4().hex[:10]}"
+    created = _client.post("/api/user", headers=_auth(token), json={
+        "username": name, "service_id": sid})
+    assert created.status_code == 200, created.text
+    assert tag in created.json()["inbounds"]["vless"]
+    assert "Shadowsocks TCP" in created.json()["inbounds"]["shadowsocks"]
 
     platform = _runtime().users.get_user_by_username(name)
     accounts = [row for row in _runtime().users.accounts_of(platform.id)
                 if row["core_id"] == "xray"]
     assert {row["protocol"] for row in accounts} == {"vless", "shadowsocks"}
-    assert all(not row["settings"].get("excluded_inbounds") for row in accounts)
 
     path = _client.post(
         f"/api/zagros/users/by-username/{name}/subscription-token",
@@ -537,7 +582,7 @@ def test_builtin_xray_renders_in_portal_and_link_bundle():
     token = _sudo_token()
     name = f"cx{uuid.uuid4().hex[:10]}"
     r = _client.post("/api/user", headers=_auth(token), json={
-        "username": name, "proxies": {"shadowsocks": {}}})
+        "username": name, "service_id": _default_service(token)})
     assert r.status_code == 200, r.text
 
     asyncio.run(_runtime().boot_cores())  # what the panel startup performs
@@ -567,7 +612,7 @@ def test_device_limit_roundtrip_and_platform_mirror():
     token = _sudo_token()
     name = f"cx{uuid.uuid4().hex[:10]}"
     r = _client.post("/api/user", headers=_auth(token), json={
-        "username": name, "proxies": {"shadowsocks": {}},
+        "username": name, "service_id": _default_service(token),
         "ip_limit": 2, "device_limit": 3})
     assert r.status_code == 200, r.text
     assert r.json()["ip_limit"] == 2
@@ -598,7 +643,7 @@ def test_device_limit_roundtrip_and_platform_mirror():
     # invalid values rejected by the schema itself
     r = _client.post("/api/user", headers=_auth(token), json={
         "username": f"cx{uuid.uuid4().hex[:10]}",
-        "proxies": {"shadowsocks": {}}, "device_limit": -2})
+        "service_id": _default_service(token), "device_limit": -2})
     assert r.status_code == 422
 
 
@@ -623,7 +668,7 @@ def test_subscription_hwid_is_strict_and_independent_from_ip_limit():
     token = _sudo_token()
     name = f"hw{uuid.uuid4().hex[:10]}"
     created = _client.post("/api/user", headers=_auth(token), json={
-        "username": name, "proxies": {"shadowsocks": {}},
+        "username": name, "service_id": _default_service(token),
         "ip_limit": 9, "device_limit": 1,
     })
     assert created.status_code == 200, created.text
@@ -693,7 +738,7 @@ def test_subscription_formats_dispatch_by_ua_and_override():
     # panel's API defaults (every enabled core the suite left attached) and
     # the bundle would rightly carry more than ss:// links
     r = _client.post("/api/user", headers=_auth(token), json={
-        "username": name, "proxies": {"shadowsocks": {}}, "core_access": {}})
+        "username": name, "service_id": _default_service(token)})
     assert r.status_code == 200, r.text
     asyncio.run(_runtime().boot_cores())  # attach the built-in xray
     path = _issued_path(name, token)
@@ -740,35 +785,32 @@ def _set_api_defaults(token: str, core_access):
 
 
 def _mirza_create(token: str, name: str, **extra):
-    """The exact body mirzabot's Marzban.php sends (no ``core_access`` key)."""
-    body = {"proxies": {"shadowsocks": {}}, "data_limit": 10737418240, "username": name,
-            "note": "", "data_limit_reset_strategy": "no_reset", "expire": 0}
+    """Marzban-shaped bot body + the service_id the gate now requires."""
+    body = {"service_id": _default_service(token), "data_limit": 10737418240,
+            "username": name, "note": "",
+            "data_limit_reset_strategy": "no_reset", "expire": 0}
     body.update(extra)
     return _client.post("/api/user", headers=_auth(token), json=body)
 
 
-def test_create_without_core_access_gets_the_panel_defaults(monkeypatch):
-    """Item 4 of the bug list: a Mirza-created user received the xray core
-    only. The policy default is ``all`` — every enabled non-xray core."""
+def test_create_without_service_is_rejected_despite_api_defaults(monkeypatch):
+    """Service-only gate: Settings -> API defaults no longer grant
+    anything; a bot body without service_id is refused."""
     core_id = f"rec-{uuid.uuid4().hex[:6]}"
     driver = _recording_driver(core_id, "wireguard")
     _stub_catalog(monkeypatch, core_id, "wireguard", ["wg0", "wg1"])
     token = _sudo_token()
     _set_api_defaults(token, "all")
     name = f"mz{uuid.uuid4().hex[:10]}"
-
-    r = _mirza_create(token, name)
-    assert r.status_code == 200, r.text
-    assert r.json()["core_access"].get(core_id) == ["wg0", "wg1"]
-    assert driver.created, "the default grant never reached the core"
-    # and the GET the bot performs afterwards agrees
-    r = _client.get(f"/api/user/{name}", headers=_auth(token))
-    assert r.json()["core_access"].get(core_id) == ["wg0", "wg1"]
-    # the preview endpoint tells the operator what a bot user will get
+    r = _client.post("/api/user", headers=_auth(token), json={
+        "username": name, "proxies": {"shadowsocks": {}}})
+    assert r.status_code == 422, r.text
+    assert "Service" in r.text
+    assert not driver.created
+    # preview endpoint still reports the stored policy (display only)
     r = _client.get("/api/zagros/settings/api-defaults", headers=_auth(token))
     assert r.status_code == 200
     assert r.json()["core_access"] == "all"
-    assert r.json()["resolved_core_access"].get(core_id) == ["wg0", "wg1"]
 
 
 def test_api_defaults_policy_none_keeps_the_legacy_xray_only_behaviour(monkeypatch):
@@ -788,17 +830,17 @@ def test_api_defaults_policy_none_keeps_the_legacy_xray_only_behaviour(monkeypat
 
 def test_api_defaults_fixed_mapping_drops_unknown_tags_instead_of_failing(monkeypatch):
     core_id = f"rec-{uuid.uuid4().hex[:6]}"
-    driver = _recording_driver(core_id, "wireguard")
+    _recording_driver(core_id, "wireguard")
     _stub_catalog(monkeypatch, core_id, "wireguard", ["wg0", "wg1"])
     token = _sudo_token()
     saved = _set_api_defaults(token, {core_id: ["wg1", "gone-tag"], "ghost-core": ["x"]})
     assert saved["core_access"] == {core_id: ["wg1", "gone-tag"], "ghost-core": ["x"]}
     assert saved["resolved_core_access"] == {core_id: ["wg1"]}
     try:
+        # service-based create is unaffected by the stored defaults
         r = _mirza_create(token, f"mz{uuid.uuid4().hex[:10]}")
         assert r.status_code == 200, r.text
-        assert r.json()["core_access"] == {core_id: ["wg1"]}
-        assert driver.created
+        assert not (r.json()["core_access"] or {})
     finally:
         _set_api_defaults(token, "all")
 
@@ -811,16 +853,14 @@ def test_api_defaults_reject_a_malformed_policy():
         assert r.status_code == 422, (bad, r.text)
 
 
-def test_explicit_core_access_always_wins_over_the_defaults(monkeypatch):
-    """The dashboard and Zagros-aware clients send the key — even ``{}``."""
+def test_explicit_core_access_is_rejected_by_the_service_gate(monkeypatch):
     core_id = f"rec-{uuid.uuid4().hex[:6]}"
     driver = _recording_driver(core_id, "wireguard")
     _stub_catalog(monkeypatch, core_id, "wireguard", ["wg0"])
     token = _sudo_token()
     _set_api_defaults(token, "all")
     r = _mirza_create(token, f"mz{uuid.uuid4().hex[:10]}", core_access={})
-    assert r.status_code == 200, r.text
-    assert r.json()["core_access"] == {}
+    assert r.status_code == 422, r.text
     assert not driver.created
 
 
@@ -871,17 +911,14 @@ def test_subscription_url_follows_the_saved_subscription_settings():
 
 
 def test_edit_core_access_is_full_state_and_removals_revoke(monkeypatch):
-    """f-panel-6: the dashboard Edit/Save always sends the COMPLETE desired
-    core_access mapping. Removing a core — or clearing the mapping — must
-    revoke that core's accounts; a green "saved" toast that silently keeps
-    them was the bug (a partial mapping from API callers still keeps
-    unlisted cores: PATCH semantics stay for callers that omit the key)."""
+    """Service-only gate shape of f-panel-6: switching a user to a
+    service with fewer hosts revokes the removed core's accounts;
+    direct core_access edits are refused; omitting service_id keeps
+    the current grants (PATCH semantics)."""
     core_a = f"rec-{uuid.uuid4().hex[:6]}"
     core_b = f"rec-{uuid.uuid4().hex[:6]}"
     _recording_driver(core_a, "wireguard")
     _recording_driver(core_b, "ssh")
-    # one combined stub for BOTH cores — _stub_catalog replaces the catalog
-    # attribute, so two calls would clobber each other (only the last wins)
     from app.platform import provisioning as _prov
     from app.platform.inbounds import CatalogGroup, CatalogInbound
     extra_groups = [
@@ -892,12 +929,7 @@ def test_edit_core_access_is_full_state_and_removals_revoke(monkeypatch):
     ]
 
     async def _two_core_catalog(runtime):
-        # mirror _stub_catalog: wrap the real builder and inject/replace
-        # BOTH recording cores in one pass (a single setattr — two separate
-        # _stub_catalog calls would clobber each other)
-        groups = await _prov.__dict__["_real_catalog_original"](runtime) \
-            if "_real_catalog_original" in _prov.__dict__ \
-            else await _orig_build(runtime)
+        groups = await _orig_build(runtime)
         have = {g.core_id for g in groups}
         for g in extra_groups:
             if g.core_id in have:
@@ -911,45 +943,48 @@ def test_edit_core_access_is_full_state_and_removals_revoke(monkeypatch):
     token = _sudo_token()
     name = f"rx{uuid.uuid4().hex[:10]}"
 
+    def _svc(hosts):
+        r = _client.post("/api/zagros/services", headers=_auth(token), json={
+            "name": f"svc-{uuid.uuid4().hex[:8]}", "hosts": hosts})
+        assert r.status_code == 201, r.text
+        return r.json()["id"]
+
+    both = _svc([
+        {"core_id": core_a, "core_host_id": _core_host(core_a, "wg0")},
+        {"core_id": core_b, "core_host_id": _core_host(core_b, "ssh")},
+    ])
+    only_a = _svc([{"core_id": core_a, "core_host_id": _core_host(core_a, "wg0")}])
+
     created = _client.post("/api/user", headers=_auth(token), json={
-        "username": name, "proxies": {"shadowsocks": {}},
-        "core_access": {core_a: ["wg0"], core_b: ["ssh"]},
+        "username": name, "service_id": both,
     })
     assert created.status_code == 200, created.text
     rt = _runtime()
     row = rt.users.get_user_by_username(name)
     assert row is not None
+    assert {a["core_id"] for a in rt.users.accounts_of(row.id)} >= {core_a, core_b}
 
-    # remove core_b: the UI sends only the kept core — it must be revoked
-    print("DBG after create:", [(a["core_id"], a["protocol"], a.get("settings", {}).get("inbound_tags")) for a in rt.users.accounts_of(row.id)])
-    kept = _client.put(f"/api/user/{name}", headers=_auth(token), json={
+    # direct grant edit refused
+    refused = _client.put(f"/api/user/{name}", headers=_auth(token), json={
         "core_access": {core_a: ["wg0"]},
+    })
+    assert refused.status_code == 422, refused.text
+
+    # switch to the smaller service: core_b revoked, core_a kept
+    kept = _client.put(f"/api/user/{name}", headers=_auth(token), json={
+        "service_id": only_a,
     })
     assert kept.status_code == 200, kept.text
     accounts = rt.users.accounts_of(row.id)
-    print("DBG after keep-PUT:", [(a["core_id"], a["protocol"], a.get("settings", {}).get("inbound_tags")) for a in accounts], "kept.text=", kept.text[:200])
     assert not [a for a in accounts if a["core_id"] == core_b], (
-        "un-selected core's account survived a successful save")
+        "removed core's account survived a service switch")
     assert [a for a in accounts if a["core_id"] == core_a]
 
-    # clear the mapping entirely: every non-xray core account goes
-    cleared = _client.put(f"/api/user/{name}", headers=_auth(token), json={
-        "core_access": {},
-    })
-    assert cleared.status_code == 200, cleared.text
-    accounts = rt.users.accounts_of(row.id)
-    assert not [a for a in accounts if a["core_id"] != "xray"], (
-        "clearing core_access must revoke every core account")
-
-    # re-grant, then omit the key entirely: PATCH semantics keep the grants
-    re_granted = _client.put(f"/api/user/{name}", headers=_auth(token), json={
-        "core_access": {core_a: ["wg0"]},
-    })
-    assert re_granted.status_code == 200, re_granted.text
+    # omit service_id entirely: grants kept
     omitted = _client.put(f"/api/user/{name}", headers=_auth(token), json={
-        "note": "status/limit-style update without core_access",
+        "note": "status/limit-style update without service_id",
     })
     assert omitted.status_code == 200, omitted.text
     accounts = rt.users.accounts_of(row.id)
     assert [a for a in accounts if a["core_id"] == core_a], (
-        "omitted core_access must keep current grants")
+        "omitted service_id must keep current grants")

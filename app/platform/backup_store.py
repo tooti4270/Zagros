@@ -48,6 +48,9 @@ BACKUP_DIR_NAME = "backups"
 _EXCLUDES: tuple[str, ...] = (
     "./backups",
     "./cache",
+    # Restore staging holds uploaded archives (often a previous backup
+    # itself) — transient, and archiving it doubles the archive.
+    "./restore",
     "./db",
     "./cores/*/bin",
     "./cores/*/assets",
@@ -234,6 +237,26 @@ def _excluded(rel: str, patterns: Iterable[str]) -> bool:
     return False
 
 
+def _is_core_binary(path: Path, rel: str) -> bool:
+    """A re-installable core executable under ``cores/``.
+
+    Most cores keep their binary directly in ``cores/<core>/`` (sing-box,
+    gost, veilway, …), not under ``bin/`` — the old pattern exclusions
+    missed them, so a real panel archive carried ~200 MB of binaries,
+    compressed past Telegram's 50 MB delivery limit, and could never be
+    sent.  ELF magic is the discriminator: config, state, keys and hook
+    scripts (shebang text) under ``cores/`` are still archived.
+    """
+    parts = rel.replace(os.sep, "/").split("/")
+    if len(parts) < 3 or parts[0] != "cores":
+        return False
+    try:
+        with path.open("rb") as handle:
+            return handle.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
 def _build_panel_data_tar(data_dir: Path, out: Path, *, include_logs: bool) -> list[str]:
     """Archive the data directory, honouring the exclusion list.
 
@@ -265,7 +288,11 @@ def _build_panel_data_tar(data_dir: Path, out: Path, *, include_logs: bool) -> l
                             rel = os.path.join(rel_root, filename)
                             if _excluded(rel, patterns):
                                 continue
-                            tar.add(os.path.join(root, filename), arcname=rel)
+                            full = Path(root) / filename
+                            if _is_core_binary(full, rel):
+                                notes.append(rel.replace(os.sep, "/"))
+                                continue
+                            tar.add(str(full), arcname=rel)
                 else:
                     tar.add(str(entry), arcname=entry.name)
             except (PermissionError, OSError) as exc:  # unreadable subtree
@@ -419,8 +446,10 @@ def create(
             "include_logs": "yes" if include_logs else "no",
             **({"missing": ",".join(missing)} if missing else {}),
             **({"excluded": ",".join(skipped)} if skipped else {}),
-            "exclusions": "cores/*/bin, cores/*/assets, SoftEther runtime binaries, "
-                          "./cache, ./db (dumped separately), ./backups"
+            "exclusions": "core binaries (ELF under cores/, re-installable), "
+                          "cores/*/bin, cores/*/assets, SoftEther runtime binaries, "
+                          "./cache, ./restore (staging), ./db (dumped separately), "
+                          "./backups"
                           + ("" if include_logs else ", ./logs"),
         })
         _write_manifest_json(staging)
@@ -703,17 +732,70 @@ def manifest_of(archive: Path | str) -> dict[str, Any]:
     return json.loads(read_member(path, "manifest.json").decode("utf-8"))
 
 
+def _member_digest(path: Path, name: str) -> tuple[str, int]:
+    """(sha256, bytes) of one member, streamed — never loaded whole."""
+    digest = hashlib.sha256()
+    total = 0
+
+    def feed(handle) -> None:
+        nonlocal total
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+            total += len(chunk)
+
+    if _is_zip(path):
+        with zipfile.ZipFile(path) as zf:
+            with zf.open(name) as handle:
+                feed(handle)
+    else:
+        with tarfile.open(path, "r:*") as tar:
+            member = tar.getmember(name)
+            handle = tar.extractfile(member)
+            if handle is None:  # pragma: no cover - defensive
+                raise BackupError(f"{path.name}: unreadable {name}")
+            with handle:
+                feed(handle)
+    return digest.hexdigest(), total
+
+
 def verify(archive: Path | str) -> dict[str, Any]:
-    """Check the archive against its own manifest (structure + checksums)."""
+    """Check the archive against its own manifest — really.
+
+    Every indexed file must be present with the exact byte count and
+    SHA-256 the manifest recorded at creation time (streamed, so a big
+    panel-data member costs no memory).  Presence alone used to pass a
+    truncated or bit-rotted archive as "verified"; a scheduled backup is
+    only delivered after this passes, and restore preview runs the same
+    check, so what was sent is exactly what restore will accept.
+    """
     path = Path(archive)
     manifest = manifest_of(path)
     problems: list[str] = []
     names = archive_names(path)
-    for entry in manifest.get("files", []):
-        if entry["path"] not in names:
-            problems.append(f"missing: {entry['path']}")
+    entries = manifest.get("files", [])
+    if not entries:
+        problems.append("manifest lists no files")
+    for entry in entries:
+        member = str(entry.get("path") or "")
+        if member not in names:
+            problems.append(f"missing: {member}")
+            continue
+        try:
+            digest, size = _member_digest(path, member)
+        except Exception as exc:  # noqa: BLE001 - unreadable member = problem
+            problems.append(f"unreadable: {member} ({exc})")
+            continue
+        if entry.get("bytes") is not None and size != int(entry["bytes"]):
+            problems.append(
+                f"size mismatch: {member} is {size} bytes, "
+                f"manifest says {entry['bytes']}")
+        expected = str(entry.get("sha256") or "")
+        if expected and digest != expected:
+            problems.append(f"checksum mismatch: {member}")
     return {"ok": not problems, "problems": problems,
-            "files": len(manifest.get("files", [])), "archive": path.name}
+            "files": len(entries), "archive": path.name,
+            "archive_sha256": _sha256(path),
+            "size_bytes": path.stat().st_size}
 
 
 def delete(name: str, data_dir: str | os.PathLike[str] | None = None) -> bool:

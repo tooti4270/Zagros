@@ -212,13 +212,32 @@ def add_user(
        # API shape). It stays a timestamp forever for client
        # compatibility; this is intentional, not debt.
 
-    for proxy_type in new_user.proxies:
-        if not xray.config.inbounds_by_protocol.get(proxy_type):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Protocol {proxy_type} is disabled on your server",
-            )
+    # Service-only gate (operator decision, 2026-12-10): API creation requires a
+    # service; direct grants refused for sudo and non-sudo alike.
+    # Explicit inbounds count as direct grants (the validator's
+    # auto-fill for omitted inbounds does not).
+    from app.platform import service_gate
+    service_gate.require_service_for_create(
+        new_user.service_id, core_access=new_user.core_access,
+        proxies={str(k): v for k, v in (new_user.proxies or {}).items()},
+        inbounds=({str(k): v for k, v in new_user.inbounds.items()}
+                  if "inbounds" in new_user.model_fields_set else None))
+    # Placeholder proxy satisfies the engine invariant; the service
+    # rebuilds real grants (same shape as the dashboard API).
+    if not new_user.proxies:
+        from app.models.proxy import ProxySettings, ProxyTypes
+        new_user.proxies = {ProxyTypes.VLESS: ProxySettings.from_dict(
+            ProxyTypes.VLESS, {})}
+        new_user.inbounds = {}
     _restrict_inbounds(new_user, admin)
+    # Assignment gate: a rep may create only on an assigned service.
+    _caller_row = crud.get_admin(db, admin.username)
+    _runtime = _platform_runtime(request)
+    service_gate.require_service_assigned(
+        new_user.service_id, is_sudo=bool(admin.is_sudo),
+        admin_id=None if _caller_row is None else _caller_row.id,
+        session_factory=None if _runtime is None
+        else _runtime.session_factory)
 
     try:
         dbuser = crud.create_user(
@@ -235,24 +254,31 @@ def add_user(
 
     bg.add_task(xray.operations.add_user, dbuser=dbuser)
     bg.add_task(_sync_nodes_after_user_change, request)
-    # Marzban-compatible clients (bots, shops) never send ``core_access``:
-    # they get the panel's default grants (Settings → API defaults) so a
-    # bot-created user is not silently xray-only on a multi-core panel. An
-    # explicit mapping — even {} — is the caller's decision and wins.
-    grants = new_user.core_access
-    if grants is None:
-        grants = _default_api_grants(request)
+    # Service-only gate: no direct/default grants — the service derives
+    # the whole grant set.
     try:
-        platform_id = _bridge_sync(request, dbuser, grants)
+        platform_id = _bridge_sync(request, dbuser, None)
+        runtime = _platform_runtime(request)
+        dbuser = crud.set_user_service(
+            db, dbuser, int(new_user.service_id), runtime=runtime)
         _ensure_xray_bandwidth_identity(
             dbuser, platform_user_id=platform_id)
+    except (crud.ServiceAssignmentError, crud.AdminLimitError) as exc:
+        _bridge_remove(request, dbuser.username)
+        try:
+            crud.purge_user(db, dbuser)
+        except Exception:
+            db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
     except HTTPException:
         # Provisioning failed AFTER the legacy row committed — roll the whole
         # create back so the caller never gets a half-created user, and say
         # exactly which core rejected the grant.
         _bridge_remove(request, dbuser.username)
         try:
-            crud.remove_user(db, dbuser)
+            # Create rollback: the user was never announced, so this is
+            # the purge (hard) path, not a deletion (§2.5 step 5).
+            crud.purge_user(db, dbuser)
         except Exception:
             db.rollback()
         raise
@@ -296,6 +322,18 @@ def get_user(request: Request, dbuser: UserResponse = Depends(get_validated_user
     grants = _bridge_grants(request, dbuser.username)
     if grants is not None:
         dbuser.core_access = grants
+    # Item 6: links[] must match the subscription (all cores), not just
+    # the legacy xray-only list (empty for service users).
+    try:
+        from app.platform.users_api import portal_links
+
+        links = portal_links(
+            [dbuser.username],
+            runtime=_platform_runtime(request)).get(dbuser.username)
+        if links:
+            dbuser.links = links
+    except Exception:  # noqa: BLE001 — links never break the read
+        pass
     return dbuser
 
 
@@ -326,12 +364,29 @@ def modify_user(
     Note: Fields set to `null` or omitted will not be modified.
     """
 
-    for proxy_type in (modified_user.proxies or {}):
-        if not xray.config.inbounds_by_protocol.get(proxy_type):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Protocol {proxy_type} is disabled on your server",
-            )
+    # Service-only gate: direct grant changes refused; grandfathered
+    # users keep non-grant edits and may be assigned a service.
+    from app.platform import service_gate
+    service_gate.reject_direct_grant_update(
+        core_access=modified_user.core_access,
+        proxies=({str(k): v for k, v in modified_user.proxies.items()}
+                 if modified_user.proxies else None),
+        inbounds=({str(k): v for k, v in modified_user.inbounds.items()}
+                  if "inbounds" in modified_user.model_fields_set
+                  and modified_user.inbounds else None))
+    service_gate.reject_service_unassign(
+        getattr(dbuser, "service_id", None), modified_user.service_id,
+        service_change="service_id" in modified_user.model_fields_set)
+    if "service_id" in modified_user.model_fields_set:
+        # Assignment gate on service change/transfer (unchanged echo ok).
+        _caller_row = crud.get_admin(db, admin.username)
+        _runtime = _platform_runtime(request)
+        service_gate.require_service_assigned(
+            modified_user.service_id, is_sudo=bool(admin.is_sudo),
+            admin_id=None if _caller_row is None else _caller_row.id,
+            session_factory=None if _runtime is None
+            else _runtime.session_factory,
+            current_service_id=getattr(dbuser, "service_id", None))
     _restrict_inbounds(modified_user, admin)
 
     old_status = dbuser.status
@@ -344,11 +399,16 @@ def modify_user(
         raise HTTPException(status_code=403, detail=str(exc))
     user = UserResponse.model_validate(dbuser)
 
-    # Converge the platform projection + per-core accounts. An explicit
-    # core_access mapping applies a grant diff; omitted keeps grants and only
-    # syncs status/limits/enabled flags.
+    # Converge the platform projection + per-core accounts. Direct
+    # grants are gate-refused above; a service_id in the payload
+    # (re)assigns the service and derives grants from it.
     try:
-        platform_id = _bridge_sync(request, dbuser, modified_user.core_access)
+        platform_id = _bridge_sync(request, dbuser, None)
+        if "service_id" in modified_user.model_fields_set \
+                and modified_user.service_id:
+            dbuser = crud.set_user_service(
+                db, dbuser, int(modified_user.service_id),
+                runtime=_platform_runtime(request))
         _ensure_xray_bandwidth_identity(
             dbuser, platform_user_id=platform_id)
     except HTTPException:
@@ -407,9 +467,15 @@ def remove_user(
     dbuser: UserResponse = Depends(get_validated_user),
     admin: Admin = Depends(fastapi_dep("users", "edit")),
 ):
-    """Remove a user"""
-    _bridge_remove(request, dbuser.username)
-    crud.remove_user(db, dbuser)
+    """Remove a user — soft delete through the funnel (seam map §2.5):
+    the row stays as ``deleted``, the funnel revokes every platform
+    account (nodes drop the user at the next sync); the platform
+    projection is NOT removed (purge is the autodelete job's job)."""
+    try:
+        crud.remove_user(db, dbuser)
+    except crud.DeleteCapError as exc:
+        db.rollback()
+        raise HTTPException(status_code=403, detail=str(exc))
     bg.add_task(xray.operations.remove_user, dbuser=dbuser)
     bg.add_task(_sync_nodes_after_user_change, request)
 
@@ -428,7 +494,7 @@ def reset_user_data_usage(
     request: Request,
     db: Session = Depends(get_db),
     dbuser: UserResponse = Depends(get_validated_user),
-    admin: Admin = Depends(Admin.get_current),
+    admin: Admin = Depends(fastapi_dep("users", "edit")),
 ):
     """Reset user data usage"""
     dbuser = crud.reset_user_data_usage(db=db, dbuser=dbuser)
@@ -508,7 +574,7 @@ def revoke_user_subscription(
     bg: BackgroundTasks,
     db: Session = Depends(get_db),
     dbuser: UserResponse = Depends(get_validated_user),
-    admin: Admin = Depends(Admin.get_current),
+    admin: Admin = Depends(fastapi_dep("users", "edit")),
 ):
     """Revoke users subscription (Subscription link and proxies)"""
     dbuser = crud.revoke_user_sub(db=db, dbuser=dbuser)
@@ -601,6 +667,19 @@ def get_users(
             except Exception:  # noqa: BLE001 — listing must never 500 on grants
                 continue
 
+    # Item 6: same all-core links[] as the subscription, batch-built.
+    if users:
+        try:
+            from app.platform.users_api import portal_links
+
+            batch = portal_links([u.username for u in users],
+                                 runtime=runtime)
+            for u in users:
+                if batch.get(u.username):
+                    u.links = batch[u.username]
+        except Exception:  # noqa: BLE001 — listing must never 500 on links
+            pass
+
     return {"users": users, "total": count}
 
 
@@ -636,11 +715,16 @@ def active_next_plan(
     bg: BackgroundTasks,
     db: Session = Depends(get_db),
     dbuser: UserResponse = Depends(get_validated_user),
+    admin: Admin = Depends(fastapi_dep("users", "edit")),
 ):
-    """Reset user by next plan"""
+    """Reset user by next plan — activates the HEAD queued rule (§2.6).
+
+    Bug hunt §2 M4: this used to check ``dbuser.next_plan is None``
+    AFTER the reset consumed the plan, so it answered 404 even on
+    success. The funnel now reports success by its return value."""
     dbuser = crud.reset_user_by_next(db=db, dbuser=dbuser)
 
-    if (dbuser is None or dbuser.next_plan is None):
+    if dbuser is None:
         raise HTTPException(
             status_code=404,
             detail=f"User doesn't have next plan",
@@ -721,6 +805,7 @@ def get_expired_users(
 @router.delete("/users/expired", response_model=List[str])
 def delete_expired_users(
     bg: BackgroundTasks,
+    request: Request,
     expired_after: Optional[datetime] = Query(None, example="2024-01-01T00:00:00"),
     expired_before: Optional[datetime] = Query(None, example="2024-01-31T23:59:59"),
     db: Session = Depends(get_db),
@@ -736,14 +821,22 @@ def delete_expired_users(
     expired_after, expired_before = validate_dates(expired_after, expired_before)
 
     expired_users = get_expired_users_list(db, admin, expired_after, expired_before)
-    removed_users = [u.username for u in expired_users]
 
-    if not removed_users:
+    if not expired_users:
         raise HTTPException(
             status_code=404, detail="No expired users found in the specified date range"
         )
 
-    crud.remove_users(db, expired_users)
+    # Soft delete through the funnel (§2.5) — a cap-gated user is skipped
+    # and reported, never silently dropped or hard-deleted.
+    removed_users = []
+    for expired_user in expired_users:
+        try:
+            if crud.delete_user_funnel(db, expired_user):
+                removed_users.append(expired_user.username)
+        except crud.DeleteCapError as exc:
+            logger.warning(f"expired-user delete refused: {exc}")
+    bg.add_task(_sync_nodes_after_user_change, request)
 
     for removed_user in removed_users:
         logger.info(f'User "{removed_user}" deleted')

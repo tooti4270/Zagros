@@ -202,6 +202,128 @@ def test_singbox_tuic_runtime_test() -> None:
     asyncio.run(run())
 
 
+def _anytls(**over) -> UserAccount:
+    base = dict(user_id=4, username="dana", account_id="4.dana", protocol="anytls",
+                settings={"password": "anytls-secret"})
+    base.update(over)
+    return UserAccount(**base)
+
+
+def test_anytls_listed_in_core_catalog_protocols() -> None:
+    # the Cores catalog renders its protocol chips from driver metadata
+    assert "anytls" in SingBoxDriver.metadata.protocols
+
+
+def test_singbox_anytls_derived_listener_and_delivery() -> None:
+    """Derived (no studio document) render: anytls gets a TLS listener with
+    per-user passwords at parity with hysteria2/tuic, plus a valid
+    anytls:// share link whose password is the provisioned one."""
+    async def run():
+        driver, backend, _ = _driver({"advertise_host": "203.0.113.7"})
+        driver._studio_materialize_certificate = lambda *_args: ("/cert.pem", "/key.pem")
+        account = _anytls(settings={})  # no password: provisioning must mint one
+        await driver.create_account(account)
+        minted = account.settings["password"]
+        assert minted
+        inbound = _inbound(backend.configs[-1], "anytls-in")
+        assert inbound["type"] == "anytls"
+        assert inbound["listen_port"] == 8447
+        assert inbound["users"] == [{"name": "4.dana", "password": minted}]
+        # TLS is mandatory for anytls; TCP/TLS — no QUIC extras leak in
+        assert inbound["tls"] == {"enabled": True, "server_name": "",
+                                  "certificate_path": "/cert.pem", "key_path": "/key.pem"}
+        assert "congestion_control" not in inbound
+        assert "transport" not in inbound
+
+        profile = await driver.describe_delivery(account)
+        link = next(a.content for a in profile.sections[0].artifacts
+                    if getattr(a.kind, "value", a.kind) == "link")
+        parts = urllib.parse.urlsplit(link)
+        assert parts.scheme == "anytls"
+        # the anytls-go scheme carries the password as the URI userinfo
+        assert urllib.parse.unquote(parts.username or "") == minted
+        assert parts.hostname == "203.0.113.7" and parts.port == 8447
+        # the derived listener's panel-minted cert is self-signed → honest insecure=1
+        assert urllib.parse.parse_qs(parts.query)["insecure"] == ["1"]
+
+        cfg = await driver.build_client_config(account)
+        outbound = cfg.payload["outbounds"][0]
+        assert outbound["type"] == "anytls"
+        assert outbound["password"] == minted
+        assert outbound["tls"]["enabled"] is True and outbound["tls"]["insecure"] is True
+
+    asyncio.run(run())
+
+
+def test_singbox_anytls_usage_counted_once() -> None:
+    async def run() -> None:
+        driver, _b, stats = _driver()
+        driver._studio_materialize_certificate = lambda *_args: ("/cert.pem", "/key.pem")
+        await driver.create_account(_anytls())
+        # the account joins the stats user list exactly once
+        api = driver.render_config()["experimental"]["v2ray_api"]
+        assert api["stats"]["users"].count("4.dana") == 1
+        assert "anytls-in" in api["stats"]["inbounds"]
+
+        stats.counters = {"4.dana": (2000, 7000)}
+        first = await driver.get_usage()
+        assert len(first) == 1
+        assert (first[0].uplink_bytes, first[0].downlink_bytes) == (2000, 7000)
+        stats.counters = {"4.dana": (2500, 7000)}
+        second = await driver.get_usage()
+        assert len(second) == 1
+        assert (second[0].uplink_bytes, second[0].downlink_bytes) == (500, 0)
+
+    asyncio.run(run())
+
+
+def test_singbox_anytls_suspend_resume_parity() -> None:
+    async def main():
+        driver, backend, _s = _driver()
+        driver._studio_materialize_certificate = lambda *_args: ("/cert.pem", "/key.pem")
+        await driver.create_account(_anytls())
+        assert len(_inbound(backend.configs[-1], "anytls-in")["users"]) == 1
+        await driver.suspend_account("4.dana")
+        tags = {i["tag"] for i in backend.configs[-1]["inbounds"]}
+        assert "anytls-in" not in tags
+        await driver.resume_account(_anytls())
+        assert len(_inbound(backend.configs[-1], "anytls-in")["users"]) == 1
+
+    asyncio.run(main())
+
+
+def test_singbox_anytls_studio_padding_scheme_mirrored_to_client() -> None:
+    """A studio anytls listener's padding scheme reaches the sing-box JSON
+    client payload (the share link has no parameter for it)."""
+    async def run():
+        driver, backend, _ = _driver({"advertise_host": "203.0.113.7"})
+        driver._studio_materialize_certificate = lambda *_args: ("/cert.pem", "/key.pem")
+        await driver.apply_studio_document({"inbounds": [{
+            "tag": "anytls-studio", "protocol": "anytls",
+            "listen": "0.0.0.0", "port": 8447,
+            "transport": "tcp", "security": "tls", "sni": "at.example.com",
+            "password": "listener-secret",
+            "padding_scheme": "stop=8\n0=30-30",
+        }]})
+        account = _anytls()
+        await driver.create_account(account)
+        inbound = _inbound(backend.configs[-1], "anytls-studio")
+        # panel users replace the bootstrap listener user once assigned
+        assert inbound["users"] == [{"name": "4.dana", "password": "anytls-secret"}]
+        assert inbound["padding_scheme"] == ["stop=8", "0=30-30"]
+        items = await driver.client_config_items(account)
+        assert len(items) == 1
+        outbound = items[0].payload["outbounds"][0]
+        assert outbound["type"] == "anytls"
+        assert outbound["padding_scheme"] == ["stop=8", "0=30-30"]
+        profile = await driver.describe_delivery(account)
+        link = next(a.content for a in profile.sections[0].artifacts
+                    if getattr(a.kind, "value", a.kind) == "link")
+        assert link.startswith("anytls://anytls-secret@203.0.113.7:8447/")
+
+    asyncio.run(run())
+
+
 def test_render_contains_all_protocol_inbounds_and_users() -> None:
     async def main():
         driver, backend, _s = _driver()
@@ -584,3 +706,269 @@ def test_stats_source_when_no_dialect_matches_error_names_both() -> None:
         except CoreError as exc:
             assert "xray.app.stats.command.StatsService" in str(exc)
             assert "v2ray.core.app.stats.command.StatsService" in str(exc)
+
+
+def _shadowtls(**over) -> UserAccount:
+    base = dict(user_id=5, username="erin", account_id="5.erin",
+                protocol="shadowtls", settings={"password": "outer-secret"})
+    base.update(over)
+    return UserAccount(**base)
+
+
+def test_shadowtls_listed_in_core_catalog_protocols() -> None:
+    assert "shadowtls" in SingBoxDriver.metadata.protocols
+
+
+def test_singbox_shadowtls_two_layer_render_and_delivery(tmp_path) -> None:
+    """Outer shadowtls (zg-st: name) + inner Shadowsocks (account_id name,
+    no listen socket). Exactly one stats identity: the account_id."""
+    async def run():
+        driver, backend, _ = _driver(
+            {"advertise_host": "203.0.113.7", "work_dir": str(tmp_path)})
+        account = _shadowtls(settings={})  # provisioning mints outer pw
+        await driver.create_account(account)
+        minted = account.settings["password"]
+        assert minted
+        cfg = backend.configs[-1]
+        outer = _inbound(cfg, "shadowtls-in")
+        inner = _inbound(cfg, "zg-st-inner-shadowtls-in")
+        assert outer["type"] == "shadowtls" and outer["version"] == 3
+        assert outer["listen_port"] == 8448
+        assert outer["handshake"] == {"server": "www.microsoft.com",
+                                      "server_port": 443}
+        assert outer["strict_mode"] is True
+        assert outer["detour"] == "zg-st-inner-shadowtls-in"
+        assert outer["users"] == [{"name": "zg-st:5.erin", "password": minted}]
+        assert inner["type"] == "shadowsocks"
+        assert inner["method"] == "chacha20-ietf-poly1305"
+        assert "password" not in inner  # users only, no shared secret
+        assert "listen" not in inner and "listen_port" not in inner
+        assert inner["users"][0]["name"] == "5.erin"
+        assert inner["users"][0]["password"] != minted
+        # stats: account once, outer inbound excluded, inner included
+        api = cfg["experimental"]["v2ray_api"]
+        assert api["stats"]["users"].count("5.erin") == 1
+        assert "zg-st:5.erin" not in api["stats"]["users"]
+        assert "shadowtls-in" not in api["stats"]["inbounds"]
+        assert "zg-st-inner-shadowtls-in" in api["stats"]["inbounds"]
+
+        profile = await driver.describe_delivery(account)
+        link = next(a.content for a in profile.sections[0].artifacts
+                    if getattr(a.kind, "value", a.kind) == "link")
+        assert link.startswith("ss://")
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(link).query)
+        plugin = q["plugin"][0]
+        assert plugin.startswith("shadow-tls;host=www.microsoft.com;")
+        assert f"password={minted}" in plugin and plugin.endswith("version=3")
+        notes = [a.note for a in profile.sections[0].artifacts
+                 if getattr(a.kind, "value", a.kind) == "note"]
+        assert any("v2rayNG" in (n or "") for n in notes)
+
+        items = await driver.client_config_items(account)
+        outbounds = items[0].payload["outbounds"]
+        assert [o["type"] for o in outbounds] == ["shadowsocks", "shadowtls"]
+        assert outbounds[0]["detour"] == outbounds[1]["tag"]
+        assert outbounds[1]["version"] == 3
+        assert outbounds[1]["tls"]["server_name"] == "www.microsoft.com"
+        # inner client password matches the listener's per-user password
+        assert outbounds[0]["password"] == inner["users"][0]["password"]
+
+    asyncio.run(run())
+
+
+def test_singbox_shadowtls_studio_bootstrap_suspend_resume(tmp_path) -> None:
+    async def run():
+        driver, backend, stats = _driver({"work_dir": str(tmp_path)})
+        await driver.apply_studio_document({"inbounds": [{
+            "tag": "st-main", "protocol": "shadowtls",
+            "listen": "0.0.0.0", "port": 443,
+            "transport": "tcp", "security": "none",
+            "handshake_host": "www.apple.com",
+            "password": "listener-secret",
+        }]})
+        # bootstrap keeps both layers bound before any panel user
+        outer = _inbound(backend.configs[-1], "st-main")
+        assert outer["users"] == [{"name": "st-main",
+                                   "password": "listener-secret"}]
+        assert outer["handshake"]["server"] == "www.apple.com"
+        inner = _inbound(backend.configs[-1], "zg-st-inner-st-main")
+        assert inner["users"][0]["name"] == "zg-st-boot:st-main"
+
+        await driver.create_account(_shadowtls())
+        outer = _inbound(backend.configs[-1], "st-main")
+        assert outer["users"] == [{"name": "zg-st:5.erin",
+                                   "password": "outer-secret"}]
+        inner = _inbound(backend.configs[-1], "zg-st-inner-st-main")
+        assert inner["users"][0]["name"] == "5.erin"
+
+        # usage folds once from the inner identity
+        stats.counters = {"5.erin": (1000, 4000)}
+        recs = await driver.get_usage()
+        assert [(r.uplink_bytes, r.downlink_bytes) for r in recs] == [(1000, 4000)]
+
+        # suspend: both layers lose the user (bootstrap returns)
+        await driver.suspend_account("5.erin")
+        outer = _inbound(backend.configs[-1], "st-main")
+        assert outer["users"] == [{"name": "st-main",
+                                   "password": "listener-secret"}]
+        inner = _inbound(backend.configs[-1], "zg-st-inner-st-main")
+        assert inner["users"][0]["name"] == "zg-st-boot:st-main"
+
+        await driver.resume_account(_shadowtls())
+        outer = _inbound(backend.configs[-1], "st-main")
+        assert outer["users"][0]["name"] == "zg-st:5.erin"
+
+    asyncio.run(run())
+
+
+def test_singbox_shadowtls_rejects_bad_handshake_host(tmp_path) -> None:
+    async def run():
+        driver, _b, _s = _driver({"work_dir": str(tmp_path)})
+        try:
+            await driver.apply_studio_document({"inbounds": [{
+                "tag": "st-bad", "protocol": "shadowtls", "port": 443,
+                "transport": "tcp", "security": "none",
+                "handshake_host": "https://www.apple.com/x",
+                "password": "listener-secret",
+            }]})
+        except CoreError as exc:
+            assert "handshake host" in str(exc)
+        else:
+            raise AssertionError("bad handshake host accepted")
+
+    asyncio.run(run())
+
+
+def _snell(**over) -> UserAccount:
+    base = dict(user_id=6, username="frank", account_id="6.frank",
+                protocol="snell", settings={"password": "userkey-secret"})
+    base.update(over)
+    return UserAccount(**base)
+
+
+def test_snell_listed_in_core_catalog_protocols() -> None:
+    assert "snell" in SingBoxDriver.metadata.protocols
+
+
+def test_singbox_snell_derived_render_and_delivery(tmp_path) -> None:
+    """Derived snell-in: v5, server PSK persisted, users {name=account_id,
+    userkey}; stats identity exactly the account_id; snell:// link and
+    sing-box outbound carry psk+userkey."""
+    async def run():
+        driver, backend, _ = _driver(
+            {"advertise_host": "203.0.113.7", "work_dir": str(tmp_path)})
+        backend.version = lambda: "1.14.8"
+        account = _snell(settings={})  # provisioning mints the userkey
+        await driver.create_account(account)
+        minted = account.settings["password"]
+        assert minted
+        ib = _inbound(backend.configs[-1], "snell-in")
+        assert ib["type"] == "snell" and ib["version"] == 5
+        assert ib["listen_port"] == 8449
+        assert ib["psk"] and ib["psk"] != minted
+        assert ib["users"] == [{"name": "6.frank", "userkey": minted}]
+        assert "obfs_mode" not in ib
+        api = backend.configs[-1]["experimental"]["v2ray_api"]
+        assert api["stats"]["users"].count("6.frank") == 1
+        assert "snell-in" in api["stats"]["inbounds"]
+        # PSK is stable across renders (persisted under work_dir)
+        assert driver._snell_server_psk() == ib["psk"]
+
+        profile = await driver.describe_delivery(account)
+        link = next(a.content for a in profile.sections[0].artifacts
+                    if getattr(a.kind, "value", a.kind) == "link")
+        assert link.startswith("snell://")
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(link).query)
+        assert q["version"] == ["5"] and q["userkey"] == [minted]
+        notes = [a.note for a in profile.sections[0].artifacts
+                 if getattr(a.kind, "value", a.kind) == "note"]
+        assert any("Clash/mihomo" in (n or "") for n in notes)
+
+        items = await driver.client_config_items(account)
+        outbound = items[0].payload["outbounds"][0]
+        assert outbound["type"] == "snell" and outbound["version"] == 4
+        assert outbound["psk"] == ib["psk"]
+        assert outbound["userkey"] == minted
+
+    asyncio.run(run())
+
+
+def test_singbox_snell_studio_bootstrap_suspend_resume(tmp_path) -> None:
+    async def run():
+        driver, backend, stats = _driver({"work_dir": str(tmp_path)})
+        backend.version = lambda: "1.14.8"
+        await driver.apply_studio_document({"inbounds": [{
+            "tag": "snell-main", "protocol": "snell",
+            "listen": "0.0.0.0", "port": 8449,
+            "transport": "tcp", "security": "none",
+            "password": "server-psk", "obfs_mode": "http",
+            "obfs_host": "www.bing.com",
+        }]})
+        ib = _inbound(backend.configs[-1], "snell-main")
+        assert ib["psk"] == "server-psk" and ib["obfs_mode"] == "http"
+        # bootstrap user holds multi-user mode (never psk-only open)
+        assert len(ib["users"]) == 1
+        assert ib["users"][0]["name"] == "snell-main"
+        assert ib["users"][0]["userkey"] not in ("", "server-psk")
+
+        await driver.create_account(_snell())
+        ib = _inbound(backend.configs[-1], "snell-main")
+        assert ib["users"] == [{"name": "6.frank",
+                                "userkey": "userkey-secret"}]
+
+        stats.counters = {"6.frank": (2000, 8000)}
+        recs = await driver.get_usage()
+        assert [(r.uplink_bytes, r.downlink_bytes) for r in recs] == [(2000, 8000)]
+
+        await driver.suspend_account("6.frank")
+        ib = _inbound(backend.configs[-1], "snell-main")
+        assert [u["name"] for u in ib["users"]] == ["snell-main"]
+
+        await driver.resume_account(_snell())
+        ib = _inbound(backend.configs[-1], "snell-main")
+        assert ib["users"] == [{"name": "6.frank",
+                                "userkey": "userkey-secret"}]
+
+    asyncio.run(run())
+
+
+def test_singbox_snell_refused_on_old_binary_and_bad_obfs(tmp_path) -> None:
+    async def run():
+        driver, backend, _ = _driver({"work_dir": str(tmp_path)})
+        # fake backend reports 1.11.4 — snell must refuse honestly
+        try:
+            await driver.create_account(_snell())
+        except CoreError as exc:
+            assert "1.14" in str(exc)
+        else:
+            raise AssertionError("snell accepted on sing-box 1.11.4")
+
+        backend.version = lambda: "1.14.8"
+        try:
+            await driver.apply_studio_document({"inbounds": [{
+                "tag": "snell-bad", "protocol": "snell", "port": 8449,
+                "transport": "tcp", "security": "none",
+                "password": "server-psk", "obfs_mode": "tls",
+            }]})
+        except CoreError as exc:
+            assert "obfs_mode" in str(exc)
+        else:
+            raise AssertionError("tls obfs accepted for snell v5")
+
+    asyncio.run(run())
+
+
+def test_singbox_resume_with_empty_settings_keeps_credentials(tmp_path) -> None:
+    """Platform resume passes settings={} — stored credentials must
+    survive (live bug: resume failed with KeyError 'password')."""
+    async def run():
+        driver, backend, _ = _driver({"work_dir": str(tmp_path)})
+        backend.version = lambda: "1.14.8"
+        await driver.create_account(_snell())
+        await driver.suspend_account("6.frank")
+        await driver.resume_account(_snell(settings={}))
+        ib = _inbound(backend.configs[-1], "snell-in")
+        assert ib["users"] == [{"name": "6.frank",
+                                "userkey": "userkey-secret"}]
+
+    asyncio.run(run())

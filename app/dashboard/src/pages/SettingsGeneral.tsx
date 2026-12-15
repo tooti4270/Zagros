@@ -4,7 +4,7 @@
 // (: admins and user templates are no longer second-class Settings
 // widgets — both moved to first-class sidebar pages under "Management".)
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ImagePlus, Palette, Save, Settings as SettingsIcon, TerminalSquare } from "lucide-react";
+import { BellRing, BookOpen, Globe, ImagePlus, Lock, Palette, Save, Play, Send, Settings as SettingsIcon, ShieldCheck, TerminalSquare, Undo2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "../components/feedback";
 import { Badge, Button, Card, CardHeader, Field, Input, Select, Skeleton, Switch } from "../components/ui";
@@ -12,7 +12,10 @@ import { api, ApiError, adminQueryErrorKey } from "../lib/api";
 import { useDigits, formatDuration } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { applyUiState, useUI } from "../stores/ui";
+import { TOUR_EVENT } from "../lib/tourEvent";
+import { Link } from "react-router-dom";
 import type { CertificateInfo, PanelInfo, PanelNetworkSettings } from "../lib/types";
+import { DatabaseCard, SectionDomainsCard } from "./OverPanelCards";
 
 interface NetworkApplyAccepted { accepted: boolean; public_url: string; operation_id: string; status: string }
 interface NetworkApplyStatus { status: string; message?: string; rolled_back?: boolean; public_url?: string }
@@ -124,6 +127,12 @@ export default function SettingsGeneral() {
 
         <WhiteLabelCard />
 
+        <DomainSSLCard />
+
+        <div className="lg:col-span-2"><SectionDomainsCard /></div>
+
+        <DatabaseCard />
+
         <Card className="lg:col-span-2">
           <CardHeader title={t("Panel Network")} subtitle={t("validated host binding and managed TLS certificate")} />
           {networkQ.isError ? (
@@ -150,6 +159,22 @@ export default function SettingsGeneral() {
         </Card>
 
         <UsageCoefficientsCard />
+
+        <AlertBotCard />
+
+        <Card>
+          <CardHeader title={<span className="inline-flex items-center gap-2"><BookOpen size={16} className="text-brand" />{t("help.title")}</span>} />
+          <p className="text-[12.5px] leading-6 text-content-2">{t("help.which")}</p>
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <Button variant="secondary" onClick={() => window.dispatchEvent(new Event(TOUR_EVENT))}>
+              <Play size={14} />{t("help.restartTour")}
+            </Button>
+            <Link to="/help" className="rounded-xl border border-border px-3 py-1.5 text-xs font-medium text-content-2 hover:bg-surface-2">
+              {t("nav.help")}
+            </Link>
+          </div>
+        </Card>
+
 
         <Card>
           <CardHeader title={<span className="inline-flex items-center gap-2"><TerminalSquare size={16} className="text-brand" /> Advanced Mode</span>} />
@@ -481,6 +506,405 @@ function WhiteLabelCard() {
           <p className="mt-2 text-[11px] text-content-3">{t("settings.branding.previewHint")}</p>
         </div>
       </div>
+    </Card>
+  );
+}
+
+
+// --------------------------------------------------------------------------- //
+// Operator alert bot (Telegram) — notifications only, NOT sales. The token
+// is entered here by the operator, stored encrypted server-side and never
+// returned; the form only ever shows "saved". /status in the bot answers
+// with cores/nodes/disk/CPU/RAM health.
+// --------------------------------------------------------------------------- //
+
+interface AlertBotSettings {
+  enabled: boolean;
+  chat_id: string;
+  disk_threshold_pct: number;
+  cooldown_minutes: number;
+  notify_core: boolean;
+  notify_node: boolean;
+  notify_disk: boolean;
+  notify_panel: boolean;
+  token_set: boolean;
+  configured: boolean;
+  bot_username: string;
+  last_check_at: number | null;
+  last_error: string;
+  active_alerts: Array<{ key: string; title: string; since: number | null }>;
+}
+
+function AlertBotCard() {
+  const t = useT();
+  const qc = useQueryClient();
+  const [form, setForm] = useState<AlertBotSettings | null>(null);
+  const [token, setToken] = useState("");
+  const q = useQuery({
+    queryKey: ["zagros", "alert-bot"],
+    queryFn: () => api.get<AlertBotSettings>("/zagros/settings/alert-bot"),
+  });
+  useEffect(() => { if (q.data) setForm(q.data); }, [q.data]);
+
+  const save = useMutation({
+    mutationFn: () => api.put<AlertBotSettings>("/zagros/settings/alert-bot", {
+      enabled: form!.enabled,
+      chat_id: form!.chat_id.trim(),
+      token: token.trim(),
+      clear_token: false,
+      disk_threshold_pct: form!.disk_threshold_pct,
+      cooldown_minutes: form!.cooldown_minutes,
+      notify_core: form!.notify_core,
+      notify_node: form!.notify_node,
+      notify_disk: form!.notify_disk,
+      notify_panel: form!.notify_panel,
+    }),
+    onSuccess: (data) => {
+      setToken("");
+      setForm(data);
+      qc.invalidateQueries({ queryKey: ["zagros", "alert-bot"] });
+      toast.ok(t("common.saved"));
+    },
+    onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
+  });
+  const test = useMutation({
+    mutationFn: () => api.post<{ ok: boolean; bot_username: string }>(
+      "/zagros/settings/alert-bot/test",
+      { token: token.trim(), chat_id: form!.chat_id.trim() }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["zagros", "alert-bot"] });
+      toast.ok(t("alertBot.testOk"));
+    },
+    onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
+  });
+
+  return (
+    <Card className="lg:col-span-2">
+      <CardHeader
+        title={<span className="inline-flex items-center gap-2"><BellRing size={16} className="text-brand" />{t("alertBot.title")}</span>}
+        subtitle={t("alertBot.subtitle")}
+      />
+      {q.isError ? (
+        <p className="py-4 text-xs text-content-3">{t(adminQueryErrorKey(q.error))}</p>
+      ) : !form ? <Skeleton className="h-56" /> : (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Switch checked={form.enabled} onChange={(v) => setForm({ ...form, enabled: v })} label={t("alertBot.enabled")} />
+            <span className="text-sm">{t("alertBot.enabled")}</span>
+            <Badge tone={form.configured ? "ok" : "warn"} dot>
+              {form.configured ? t("alertBot.statusConfigured") : t("alertBot.statusNotConfigured")}
+            </Badge>
+            {form.bot_username && (
+              <span className="text-xs text-content-3">{t("alertBot.bot")}: <span dir="ltr">@{form.bot_username}</span></span>
+            )}
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label={t("alertBot.token")} hint={t("alertBot.tokenHint")}>
+              <Input type="password" value={token} onChange={(e) => setToken(e.target.value)}
+                dir="ltr" autoComplete="off"
+                placeholder={form.token_set ? t("alertBot.tokenSaved") : "123456789:AA…"} />
+            </Field>
+            <Field label={t("alertBot.chatId")} hint={t("alertBot.chatIdHint")}>
+              <Input value={form.chat_id} onChange={(e) => setForm({ ...form, chat_id: e.target.value })}
+                dir="ltr" inputMode="numeric" placeholder="123456789" />
+            </Field>
+            <Field label={t("alertBot.diskThreshold")}>
+              <Input type="number" min={50} max={99} value={form.disk_threshold_pct}
+                onChange={(e) => setForm({ ...form, disk_threshold_pct: Number(e.target.value) || 90 })} dir="ltr" />
+            </Field>
+            <Field label={t("alertBot.cooldown")}>
+              <Input type="number" min={1} max={1440} value={form.cooldown_minutes}
+                onChange={(e) => setForm({ ...form, cooldown_minutes: Number(e.target.value) || 30 })} dir="ltr" />
+            </Field>
+          </div>
+
+          <div className="grid gap-2.5 sm:grid-cols-2">
+            {([
+              ["notify_core", "alertBot.notifyCore"],
+              ["notify_node", "alertBot.notifyNode"],
+              ["notify_disk", "alertBot.notifyDisk"],
+              ["notify_panel", "alertBot.notifyPanel"],
+            ] as const).map(([key, label]) => (
+              <label key={key} className="flex items-center gap-2.5 text-sm text-content-2">
+                <Switch checked={form[key]} onChange={(v) => setForm({ ...form, [key]: v })} label={t(label)} />
+                {t(label)}
+              </label>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button onClick={() => save.mutate()} loading={save.isPending}><Save size={14} />{t("common.save")}</Button>
+            <Button variant="secondary" onClick={() => test.mutate()} loading={test.isPending}>
+              <Send size={14} />{t("alertBot.test")}
+            </Button>
+          </div>
+
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-[12.5px] sm:grid-cols-3">
+            <Meta k={t("alertBot.lastCheck")} v={form.last_check_at
+              ? <span dir="ltr">{new Date(form.last_check_at * 1000).toLocaleString()}</span> : "—"} />
+            <Meta k={t("alertBot.activeAlerts")} v={form.active_alerts.length
+              ? form.active_alerts.map((a) => a.title).join("، ") : t("alertBot.none")} />
+          </dl>
+          {form.last_error && (
+            <p role="alert" className="rounded-xl border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-content-2" dir="ltr">{form.last_error}</p>
+          )}
+          <p className="text-[12.5px] leading-6 text-content-2">{t("alertBot.help")}</p>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+// --------------------------------------------------------------------------- //
+// One-click domain + SSL: DNS check -> Let's Encrypt HTTP-01 -> host-agent
+// HTTPS apply (panel + subscription), auto-renew, safe revert to HTTP.
+// Server verdicts arrive as plain Persian (message_fa/guidance_fa).
+// --------------------------------------------------------------------------- //
+
+interface DomainSSLStatus {
+  enabled: boolean;
+  domain: string | null;
+  https_port: number;
+  public_url: string | null;
+  certificate: { domain: string; days_left: number | null; expired: boolean; staging: boolean } | null;
+  host_agent_ready: boolean;
+  port80: { free: boolean; message_fa: string };
+  server_ips: string[];
+  subscription: { listener_mode: string; base_url: string | null; follows_panel: boolean };
+  message_fa: string;
+}
+
+interface DomainSSLResult {
+  ok: boolean;
+  staging?: boolean;
+  applied?: boolean;
+  operation_id?: string;
+  public_url?: string;
+  message_fa: string;
+  guidance_fa?: string;
+  https_port_conflict?: string | null;
+  https_port_message_fa?: string;
+  port80?: { free: boolean; message_fa: string };
+}
+
+function domainSslError(e: unknown): { message: string; guidance: string } {
+  if (e instanceof ApiError) {
+    const detail = (e.payload as { detail?: { message_fa?: string; guidance_fa?: string; detail?: string } })?.detail;
+    return {
+      message: detail?.message_fa || e.message,
+      guidance: [detail?.guidance_fa, detail?.detail].filter(Boolean).join("\n"),
+    };
+  }
+  return { message: String(e), guidance: "" };
+}
+
+function DomainSSLCard() {
+  const t = useT();
+  const qc = useQueryClient();
+  const q = useQuery({
+    queryKey: ["zagros", "domain-ssl"],
+    queryFn: () => api.get<DomainSSLStatus>("/zagros/settings/domain-ssl"),
+  });
+  const [domain, setDomain] = useState("");
+  const [email, setEmail] = useState("");
+  const [httpsPort, setHttpsPort] = useState(443);
+  const [staging, setStaging] = useState(false);
+  const [notice, setNotice] = useState<{ ok: boolean; message: string; guidance: string } | null>(null);
+  const [transition, setTransition] = useState("");
+
+  useEffect(() => {
+    if (q.data) {
+      if (q.data.domain) setDomain((d) => d || q.data!.domain || "");
+      setHttpsPort((p) => (p === 443 ? q.data!.https_port || 443 : p));
+    }
+  }, [q.data]);
+
+  const refresh = () => {
+    qc.invalidateQueries({ queryKey: ["zagros", "domain-ssl"] });
+    qc.invalidateQueries({ queryKey: ["zagros", "panel-network"] });
+    qc.invalidateQueries({ queryKey: ["zagros", "certificates"] });
+  };
+
+  const waitForNewOrigin = async (publicUrl: string, operationId?: string) => {
+    if (!publicUrl || !operationId) { refresh(); return; }
+    setTransition(t("domainSsl.waiting"));
+    const deadline = Date.now() + 210_000;
+    while (Date.now() < deadline) {
+      try {
+        const status = await api.get<NetworkApplyStatus>(
+          `/zagros/settings/panel-network/apply-status?operation_id=${encodeURIComponent(operationId)}`);
+        if (status.status === "failed") {
+          setTransition("");
+          setNotice({ ok: false, message: status.message || "apply failed", guidance: "" });
+          refresh();
+          return;
+        }
+      } catch { /* expected while the listener is recreated */ }
+      try {
+        await probeNewOrigin(publicUrl, operationId);
+        window.location.assign(
+          `${publicUrl.replace(/\/$/, "")}${window.location.pathname}${window.location.search}${window.location.hash}`);
+        return;
+      } catch { /* not healthy yet */ }
+      await sleep(1000);
+    }
+    setTransition("");
+    refresh();
+  };
+
+  const onError = (e: unknown) => {
+    const err = domainSslError(e);
+    setNotice({ ok: false, message: err.message, guidance: err.guidance });
+    toast.error(err.message);
+  };
+
+  const checkDns = useMutation({
+    mutationFn: () => api.post<DomainSSLResult & { ok: boolean }>(
+      "/zagros/settings/domain-ssl/check-dns",
+      { domain: domain.trim(), https_port: httpsPort }),
+    onSuccess: (data) => {
+      const extra = [data.https_port_conflict ? data.https_port_message_fa : "",
+                     data.port80 && !data.port80.free ? data.port80.message_fa : ""]
+        .filter(Boolean).join("\n");
+      setNotice({ ok: data.ok && !data.https_port_conflict,
+                  message: data.message_fa, guidance: [data.guidance_fa, extra].filter(Boolean).join("\n") });
+    },
+    onError,
+  });
+
+  const enable = useMutation({
+    mutationFn: () => api.post<DomainSSLResult>("/zagros/settings/domain-ssl/enable", {
+      domain: domain.trim(), email: email.trim() || null,
+      https_port: httpsPort, staging,
+    }),
+    onSuccess: async (data) => {
+      setNotice({ ok: true, message: data.message_fa, guidance: data.guidance_fa || "" });
+      toast.ok(data.message_fa);
+      refresh();
+      if (data.applied && data.public_url) {
+        await waitForNewOrigin(data.public_url, data.operation_id);
+      }
+    },
+    onError,
+  });
+
+  const revert = useMutation({
+    mutationFn: () => api.post<DomainSSLResult>("/zagros/settings/domain-ssl/revert", {}),
+    onSuccess: async (data) => {
+      setNotice({ ok: true, message: data.message_fa, guidance: "" });
+      refresh();
+      if (data.public_url) await waitForNewOrigin(data.public_url, data.operation_id);
+    },
+    onError,
+  });
+
+  const renew = useMutation({
+    mutationFn: () => api.post<DomainSSLResult>("/zagros/settings/domain-ssl/renew",
+      { domain: domain.trim() || null }),
+    onSuccess: (data) => {
+      setNotice({ ok: true, message: data.message_fa, guidance: "" });
+      refresh();
+    },
+    onError,
+  });
+
+  const busy = checkDns.isPending || enable.isPending || revert.isPending || renew.isPending;
+  const status = q.data;
+  const serverIp = status?.server_ips?.[0] || "—";
+
+  return (
+    <Card className="lg:col-span-2">
+      <CardHeader
+        title={<span className="inline-flex items-center gap-2"><ShieldCheck size={16} className="text-brand" />{t("domainSsl.title")}</span>}
+        subtitle={t("domainSsl.subtitle")}
+      />
+      {q.isError ? (
+        <p className="py-4 text-xs text-content-3">{t(adminQueryErrorKey(q.error))}</p>
+      ) : !status ? <Skeleton className="h-56" /> : (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Badge tone={status.enabled ? "ok" : "warn"} dot>
+              {status.enabled ? t("domainSsl.enabled") : t("domainSsl.disabled")}
+            </Badge>
+            {status.public_url && (
+              <span className="text-xs text-content-2" dir="ltr">{status.public_url}</span>
+            )}
+            {status.certificate && status.certificate.days_left != null && (
+              <span className="text-xs text-content-3">
+                {t("domainSsl.certDays", { days: status.certificate.days_left })}
+              </span>
+            )}
+            <span className="ms-auto text-xs text-content-3">
+              {t("domainSsl.serverIp")}: <span dir="ltr">{serverIp}</span>
+            </span>
+          </div>
+
+          <ol className="space-y-1.5 rounded-xl border border-line/60 bg-surface-2 p-3 text-[12.5px] leading-6 text-content-2">
+            <li>{t("domainSsl.step1", { ip: serverIp })}</li>
+            <li>{t("domainSsl.step2", { port: httpsPort })}</li>
+            <li>{t("domainSsl.step3")}</li>
+          </ol>
+
+          <div className="grid gap-4 sm:grid-cols-3">
+            <Field label={t("domainSsl.domain")} hint={t("domainSsl.domainHint")}>
+              <Input value={domain} onChange={(e) => setDomain(e.target.value)}
+                dir="ltr" placeholder="panel.example.com" autoComplete="off" />
+            </Field>
+            <Field label={t("domainSsl.email")} hint={t("domainSsl.emailHint")}>
+              <Input value={email} onChange={(e) => setEmail(e.target.value)}
+                dir="ltr" type="email" placeholder="you@example.com" autoComplete="off" />
+            </Field>
+            <Field label={t("domainSsl.httpsPort")} hint={t("domainSsl.httpsPortHint")}>
+              <Input type="number" min={1} max={65535} value={httpsPort}
+                onChange={(e) => setHttpsPort(Number(e.target.value) || 443)} dir="ltr" />
+            </Field>
+          </div>
+
+          <label className="flex items-center gap-2.5 text-sm text-content-2">
+            <Switch checked={staging} onChange={setStaging} label={t("domainSsl.staging")} />
+            <span>{t("domainSsl.staging")}</span>
+            <span className="text-[11.5px] text-content-3">{t("domainSsl.stagingHint")}</span>
+          </label>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" onClick={() => checkDns.mutate()}
+              loading={checkDns.isPending} disabled={busy || !domain.trim()}>
+              <Globe size={14} />{t("domainSsl.checkDns")}
+            </Button>
+            <Button onClick={() => enable.mutate()} loading={enable.isPending}
+              disabled={busy || !domain.trim()}>
+              <Lock size={14} />{t("domainSsl.enable")}
+            </Button>
+            {status.certificate && (
+              <Button variant="secondary" onClick={() => renew.mutate()}
+                loading={renew.isPending} disabled={busy}>
+                {t("domainSsl.renew")}
+              </Button>
+            )}
+            {status.enabled && (
+              <Button variant="ghost" disabled={busy} loading={revert.isPending}
+                onClick={() => { if (window.confirm(t("domainSsl.confirmRevert"))) revert.mutate(); }}>
+                <Undo2 size={14} />{t("domainSsl.revert")}
+              </Button>
+            )}
+          </div>
+
+          {transition && (
+            <p role="status" className="rounded-xl border border-brand/30 bg-brand-soft px-3 py-2 text-xs text-content-2">{transition}</p>
+          )}
+          {notice && (
+            <div role={notice.ok ? "status" : "alert"}
+              className={`rounded-xl border px-3 py-2 text-[12.5px] leading-6 text-content-2 ${notice.ok ? "border-ok/30 bg-ok-soft" : "border-danger/30 bg-danger-soft"}`}>
+              <p>{notice.message}</p>
+              {notice.guidance && <p className="mt-1 whitespace-pre-line text-content-3">{notice.guidance}</p>}
+            </div>
+          )}
+          {!notice && status.message_fa && (
+            <p className="text-[12.5px] leading-6 text-content-2">{status.message_fa}</p>
+          )}
+        </div>
+      )}
     </Card>
   );
 }

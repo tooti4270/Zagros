@@ -80,6 +80,26 @@ def _legacy_status(value: Any) -> str:
     return getattr(value, "value", value) or "active"
 
 
+def account_enabled(user: Any) -> bool:
+    """The §0.3 status decision — the ONLY place effective on-core
+    enablement is computed (seam map §0.3):
+
+        enabled = (legacy status == active)
+                  AND NOT users.admin_limit_disabled
+                  AND users.service_limit_disabled_at IS NULL
+
+    The two markers have disjoint owners: ``admin_limit_disabled`` is
+    written only by ``crud.enforce_admin_consumption``;
+    ``service_limit_disabled_at`` only by the service reconcile
+    (``app/platform/services.py`` §1.4). No reconciler, job, or endpoint
+    may write account ``enabled`` except through this decision."""
+    return (
+        _legacy_status(getattr(user, "status", None)) == "active"
+        and not bool(getattr(user, "admin_limit_disabled", False))
+        and getattr(user, "service_limit_disabled_at", None) is None
+    )
+
+
 def _legacy_expire_dt(user: Any) -> datetime | None:
     expire = getattr(user, "expire", None)
     if not expire:
@@ -98,26 +118,101 @@ def _legacy_used_bytes(user: Any) -> int:
         return 0
 
 
-def _platform_admin_id(runtime, user: Any) -> int | None:
-    """Map the legacy owner admin to the platform admin row BY USERNAME.
+def platform_admin_id_for_username(runtime, username: str) -> int | None:
+    """Platform ``admins.id`` for a legacy admin username, mirror-on-use.
 
     Legacy admin ids are meaningless on the platform engine (separate
-    tables/sequences) — copying them blindly would violate the FK. When the
-    platform has no such admin yet, ownership stays NULL (honest unknown);
-    the admin-management bridge can backfill it later.
+    tables/sequences) — copying them blindly would violate the FK, and
+    comparing a platform ``UserModel.admin_id`` against the caller's
+    LEGACY id (sales spec §1.4.2) only worked while both sequences
+    happened to agree. Ownership must therefore always be resolved by
+    username. When the platform has no mirror row yet (an admin created
+    after the migration — e.g. the sales-panel bridge admin), the first
+    ownership-taking call mirrors the identity, same rule as the
+    application-owner lookup in routers: authentication keeps reading
+    the legacy table, this row creates no credential.
     """
-    admin = getattr(user, "admin", None)
-    username = getattr(admin, "username", None)
     if not username:
         return None
     from sqlalchemy import select
+    from sqlalchemy.exc import IntegrityError
 
     from app.persistence.models import AdminModel
 
     with runtime.session_factory() as s:
-        return s.execute(
+        row_id = s.execute(
             select(AdminModel.id).where(AdminModel.username == username)
         ).scalar_one_or_none()
+        if row_id is not None:
+            return row_id
+        from app.db import GetDB, crud
+
+        with GetDB() as legacy_db:
+            legacy = crud.get_admin(legacy_db, username=username)
+            if legacy is None:
+                return None
+            mirror = AdminModel(
+                username=legacy.username,
+                password_hash=legacy.hashed_password or "",
+                is_sudo=bool(legacy.is_sudo),
+                telegram_id=legacy.telegram_id)
+        s.add(mirror)
+        try:
+            s.commit()
+        except IntegrityError:
+            s.rollback()
+            return s.execute(
+                select(AdminModel.id).where(
+                    AdminModel.username == username)
+            ).scalar_one_or_none()
+        return mirror.id
+
+
+def caller_owns_platform_user(runtime, admin: Any, user: Any) -> bool:
+    """§1 C1/H1 ownership: does this (non-sudo) caller own ``user``?
+
+    ``user`` is the platform row; its ``admin_id`` is a PLATFORM admin
+    id, while ``admin.id`` is the legacy id — compare through the
+    username mapping, never id-to-id. Rows synced before the mirror
+    existed carry ``admin_id NULL``; when the legacy owner is the
+    caller, backfill the mirror value and allow (self-healing, the
+    legacy row is the truth).
+    """
+    username = getattr(admin, "username", None)
+    platform_id = platform_admin_id_for_username(runtime, username or "")
+    if platform_id is not None and getattr(user, "admin_id", None) == platform_id:
+        return True
+    if getattr(user, "admin_id", None) is not None or not username:
+        return False
+    from app.db import GetDB, crud
+
+    with GetDB() as legacy_db:
+        legacy_user = crud.get_user(legacy_db, user.username)
+        owner = getattr(legacy_user, "admin", None) if legacy_user else None
+        if getattr(owner, "username", None) != username:
+            return False
+    if platform_id is not None:
+        from sqlalchemy import update
+
+        from app.persistence.models import UserModel
+
+        with runtime.session_factory() as s:
+            s.execute(update(UserModel)
+                      .where(UserModel.id == user.id,
+                             UserModel.admin_id.is_(None))
+                      .values(admin_id=platform_id))
+            s.commit()
+        user.admin_id = platform_id
+    return True
+
+
+def _platform_admin_id(runtime, user: Any) -> int | None:
+    """Map the legacy owner admin to the platform admin row BY USERNAME."""
+    admin = getattr(user, "admin", None)
+    username = getattr(admin, "username", None)
+    if not username:
+        return None
+    return platform_admin_id_for_username(runtime, username)
 
 
 async def sync_platform_user(runtime, user: Any) -> int:
@@ -148,6 +243,18 @@ async def sync_platform_user(runtime, user: Any) -> int:
     # limit must clear the mirror too, so reconcile the exact value:
     await asyncio.to_thread(_reconcile_access_limits, runtime, platform_id,
                             ip_limit, device_limit)
+    # Rebecca Services (§1.0): the service membership + marker mirror with
+    # the same exact-value semantics — a cleared legacy value clears the
+    # mirror, never the other way round (legacy is the truth, O-1).
+    await asyncio.to_thread(
+        _reconcile_service_membership, runtime, platform_id,
+        getattr(user, "service_id", None),
+        getattr(user, "service_limit_disabled_at", None))
+    # Rebecca Clients (§2.3): the credential key mirror, same exact-value
+    # semantics — the key-subscription token resolves against it.
+    await asyncio.to_thread(
+        _reconcile_credential_key, runtime, platform_id,
+        getattr(user, "credential_key", None))
     # Upgrade/bootstrap mirror: never reset an already-live unified quota on
     # every User Edit.  The old reset-then-add sequence raced the recorder and
     # could erase a concurrent core delta.  Bring a missing/older platform row
@@ -179,6 +286,46 @@ def _reconcile_access_limits(runtime, platform_id: int, ip_limit: int | None,
         s.commit()
 
 
+def _reconcile_service_membership(runtime, platform_id: int,
+                                  service_id: int | None,
+                                  service_limit_disabled_at) -> None:
+    """Mirror the Rebecca service fields verbatim (§1.0), including a
+    cleared marker. The legacy timestamp is naive UTC; the platform
+    column is UtcDateTime — normalize on the way across."""
+    from sqlalchemy import update
+
+    from app.persistence.models import UserModel
+
+    stamp = service_limit_disabled_at
+    if stamp is not None and getattr(stamp, "tzinfo", None) is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    with runtime.session_factory() as s:
+        s.execute(
+            update(UserModel)
+            .where(UserModel.id == platform_id)
+            .values(service_id=service_id,
+                    service_limit_disabled_at=stamp)
+        )
+        s.commit()
+
+
+def _reconcile_credential_key(runtime, platform_id: int,
+                              credential_key: str | None) -> None:
+    """Mirror the credential key verbatim (§2.3), including a cleared
+    legacy value clearing the mirror."""
+    from sqlalchemy import update
+
+    from app.persistence.models import UserModel
+
+    with runtime.session_factory() as s:
+        s.execute(
+            update(UserModel)
+            .where(UserModel.id == platform_id)
+            .values(credential_key=credential_key)
+        )
+        s.commit()
+
+
 def _proxy_rows(user: Any) -> Iterable[tuple[str, dict[str, Any], list[str]]]:
     """(protocol, settings, excluded_tags) from the legacy proxy records."""
     rows: list[tuple[str, dict[str, Any], list[str]]] = []
@@ -202,7 +349,7 @@ async def sync_legacy_accounts(runtime, user: Any, platform_id: int) -> None:
      Removed proxies are dropped from the mirror (the legacy stack removes
     them from the xray config itself).
     """
-    enabled = _legacy_status(user.status) == "active"
+    enabled = account_enabled(user)
     wanted: set[str] = set()
     for protocol, settings, excluded in _proxy_rows(user):
         account_id = platform_account_id(user.id, user.username, protocol)
@@ -233,6 +380,19 @@ async def sync_legacy_accounts(runtime, user: Any, platform_id: int) -> None:
 async def _catalog_map(runtime):
     groups = await build_inbound_catalog(runtime)
     return {g.core_id: g for g in groups}
+
+
+def accountless_protocols(runtime, core_id: str) -> set[str]:
+    """Protocols of ``core_id`` that take no per-user accounts (site-to-site).
+
+    Declared by the driver in its metadata; empty for ordinary cores and
+    on any lookup failure (provisioning must never break on this read).
+    """
+    try:
+        driver = runtime.core_manager.get(core_id)
+        return set(getattr(driver.metadata, "accountless_protocols", None) or ())
+    except Exception:  # noqa: BLE001 — a metadata read must not break grants
+        return set()
 
 
 def _resolve_tag_protocols(core_id: str, tags: list[str],
@@ -284,7 +444,7 @@ async def apply_grants(runtime, user: Any, platform_id: int,
     semantics for callers that intentionally send partial mappings.
     """
     catalog = await _catalog_map(runtime)
-    active = _legacy_status(user.status) == "active"
+    active = account_enabled(user)
     current = await asyncio.to_thread(runtime.users.accounts_of, platform_id)
 
     if revoke_missing:
@@ -317,6 +477,13 @@ async def apply_grants(runtime, user: Any, platform_id: int,
         existing = [a for a in current if a["core_id"] == core_id]
         wanted = _resolve_tag_protocols(core_id, list(tags or []), catalog,
                                         repair=repair) if tags else {}
+        # Site-to-site protocols (e.g. GRE) have no per-user accounts:
+        # their inbounds may ride along in a grant (the default "all"
+        # selection, a dashboard pre-selection) but must never turn into
+        # a provision attempt — the driver rightly refuses those, and the
+        # refusal used to hard-fail the whole user creation.
+        for protocol in accountless_protocols(runtime, core_id):
+            wanted.pop(protocol, None)
         if repair and tags and not wanted:
             logger.warning("grant for core '%s' contained only dangling tags "
                            "(%s) — leaving its accounts untouched; re-save "
@@ -429,9 +596,12 @@ async def apply_grants(runtime, user: Any, platform_id: int,
 
 
 async def sync_grants_enabled(runtime, user: Any, platform_id: int) -> None:
-    """Push the legacy active/disabled state onto every platform account."""
-    active = _legacy_status(user.status) == "active"
-    accounts = await asyncio.to_thread(runtime.users.accounts_of, platform_id, decrypt=False)
+    """Push the §0.3 enablement decision onto every platform account.
+
+    This is the only writer of account ``enabled`` flags; the decision
+    itself lives in :func:`account_enabled`."""
+    active = account_enabled(user)
+    accounts = await asyncio.to_thread(runtime.users.accounts_of, platform_id, decrypt=True)
     for acc in accounts:
         if acc["enabled"] == active:
             continue
@@ -442,7 +612,7 @@ async def sync_grants_enabled(runtime, user: Any, platform_id: int) -> None:
                     await driver.resume_account(UserAccount(
                         user_id=platform_id, username=user.username,
                         account_id=acc["account_id"], protocol=acc["protocol"],
-                        enabled=True, settings={},
+                        enabled=True, settings=dict(acc.get("settings") or {}),
                     ))
                 else:
                     await driver.suspend_account(acc["account_id"])
@@ -511,6 +681,35 @@ async def grants_of(runtime, username: str) -> dict[str, list[str]]:
         out.setdefault(acc["core_id"], [])
         out[acc["core_id"]].extend(t for t in tags if t not in out[acc["core_id"]])
     return out
+
+
+def derive_service_grants(runtime, user: Any) -> dict[str, list[str]] | None:
+    """S-2 grant derivation (seam map §1.2) — the ONE derivation function.
+
+    ``None`` when the user is not service-managed (legacy behaviour);
+    otherwise the FULL-STATE mapping of non-legacy cores → inbound tags
+    implied by the service's ordered, effectively-enabled rhosts (legacy
+    xray membership is rebuilt on the legacy side by
+    ``crud.set_user_service``; it is not part of this mapping). May be
+    ``{}`` = revoke everything non-legacy. Disabled and dangling rhosts
+    never contribute tags (§4.2)."""
+    service_id = getattr(user, "service_id", None)
+    if service_id is None:
+        return None
+    from app.platform import services as _services
+
+    sf = runtime.session_factory
+    grants: dict[str, list[str]] = {}
+    for member in _services.service_rhosts(sf, service_id):
+        rhost = member["rhost"]
+        if rhost["core_id"] == LEGACY_CORE_ID:
+            continue
+        if _services.rhost_effective_disabled(sf, rhost):
+            continue
+        tags = grants.setdefault(rhost["core_id"], [])
+        if rhost["inbound_tag"] not in tags:
+            tags.append(rhost["inbound_tag"])
+    return grants
 
 
 async def reconcile_accounts_after_inbound_change(runtime, core_id: str) -> dict:

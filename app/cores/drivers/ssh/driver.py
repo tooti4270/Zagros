@@ -529,6 +529,25 @@ class SSHTunnelDriver(BaseCoreDriver):
         except ValueError as exc:
             raise CoreError(str(exc)) from exc
 
+    def _check_unix_name_free(self, account: UserAccount) -> str:
+        """Bug hunt §3 H2: refuse to provision when a DIFFERENT account
+        id already owns the unix name this id folds to — the old code
+        silently merged the two accounts (shared password, shared
+        traffic). Fails loudly so the operator can rename instead."""
+        name = self._unix_name(account)
+        for other_id in self._accounts:
+            if other_id == account.account_id:
+                continue
+            try:
+                other_name = sanitize_username(other_id)
+            except ValueError:
+                continue
+            if other_name == name:
+                raise CoreError(
+                    f"SSH accounts '{other_id}' and '{account.account_id}' "
+                    f"both map to unix user '{name}' — refusing to merge them")
+        return name
+
     def _provision_credentials(self, account: UserAccount) -> None:
         """Alpha.7.2 contract: provisioning NEVER fails on a missing
         password — the panel mints a secure random one IN PLACE (the grant
@@ -548,8 +567,17 @@ class SSHTunnelDriver(BaseCoreDriver):
         """Explicit account password wins; the studio-set DEFAULT password
         (the wizard's Password field) is the fallback for accounts that carry
         none."""
-        return str(account.settings.get("password")
-                   or self.settings.get("default_password") or "")
+        password = str(account.settings.get("password")
+                       or self.settings.get("default_password") or "")
+        # The password is fed to chpasswd as one `user:password` line —
+        # CR/LF would inject extra records (up to root's; bug hunt §3 C2).
+        # Same guard as PPTP's _validate_account, applied at resolution so
+        # every provisioning path inherits it.
+        if any(ch in password for ch in "\r\n\0"):
+            raise CoreError(
+                f"SSH account '{account.account_id}' password contains a "
+                "newline/control character")
+        return password
 
     def account_teardown_capability(self) -> str:
         return "targeted"
@@ -559,7 +587,7 @@ class SSHTunnelDriver(BaseCoreDriver):
         self._provision_credentials(account)
         self._ensure_credentials(account)
         password = self._account_password(account)
-        name = self._unix_name(account)
+        name = self._check_unix_name_free(account)
         if not await asyncio.to_thread(self._backend.user_exists, name):
             await asyncio.to_thread(
                 self._backend.create_user, name, password,
@@ -622,6 +650,15 @@ class SSHTunnelDriver(BaseCoreDriver):
         if uid is not None and callable(forget_transport):
             await asyncio.to_thread(forget_transport, uid)
         await asyncio.to_thread(self._backend.delete_user, name)
+        # §3 M10: userdel alone leaves this account's per-UID iptables
+        # accounting rules (ZG-SSH-ACCT / ZG-SSH-MARK / ZG-SSH-ACCT-IN)
+        # behind, and a recycled UID would inherit them. Converge the
+        # rule set to the SURVIVING accounts whenever the deleted
+        # account was part of it.
+        acct_sync = getattr(self._backend, "acct_sync_users", None)
+        if uid is not None and callable(acct_sync):
+            remaining = await asyncio.to_thread(self._current_acct_uids)
+            await asyncio.to_thread(acct_sync, remaining)
 
     async def suspend_account(self, account_id: str) -> None:
         existing = self._accounts.get(account_id)
@@ -631,8 +668,9 @@ class SSHTunnelDriver(BaseCoreDriver):
 
     async def resume_account(self, account: UserAccount) -> None:
         self._ensure_supported(account.protocol)
+        name = self._check_unix_name_free(account)
         self._accounts[account.account_id] = account.model_copy(update={"enabled": True})
-        await asyncio.to_thread(self._backend.unlock_user, self._unix_name(account))
+        await asyncio.to_thread(self._backend.unlock_user, name)
 
     async def sync_accounts(self, accounts: list[UserAccount]) -> None:
         # reconcile: (re)create desired accounts; delete panel accounts that
@@ -708,6 +746,16 @@ class SSHTunnelDriver(BaseCoreDriver):
         if lookup is None:
             return None
         return lookup(self._unix_name(account))
+
+    def _current_acct_uids(self) -> set[int]:
+        """UIDs of the accounts the driver currently serves (§3 M10:
+        the set acct_sync_users must converge the rules to)."""
+        uids: set[int] = set()
+        for account in self._accounts.values():
+            uid = self._uid_of_account(account)
+            if uid is not None:
+                uids.add(int(uid))
+        return uids
 
     def supports(self, capability: Capability) -> bool:
         # Environment-gated capability: the registry means this engine CAN

@@ -67,8 +67,8 @@ _TLS_CAPABLE = {"vless", "trojan", "vmess", "hysteria2", "tuic", "anytls", "naiv
 _REALITY_CAPABLE = {"vless"}
 # transports that carry an HTTP request (path + Host header) — plus the
 # RAW/TCP HTTP-header camouflage, see :func:`_carries_http_request`
-_PATH_TRANSPORTS = {"ws", "http", "httpupgrade", "splithttp"}
-_HOST_TRANSPORTS = {"ws", "http", "httpupgrade", "splithttp"}
+_PATH_TRANSPORTS = {"ws", "http", "httpupgrade", "splithttp", "xhttp"}
+_HOST_TRANSPORTS = {"ws", "http", "httpupgrade", "splithttp", "xhttp"}
 
 
 def _carries_http_request(s: Mapping[str, Any]) -> bool:
@@ -114,6 +114,15 @@ class HostEntry:
     noise_setting: str | None = None
     random_user_agent: bool = False
     use_sni_as_host: bool = False
+    # Rebecca address/SNI/host rotation: comma lists pick "random" per
+    # render (default, Marzban behaviour) or "ttl" — stable inside each
+    # TTL-second bucket, rotating deterministically between buckets.
+    address_selection_mode: str = "random"
+    address_selection_ttl: int | None = None
+    sni_selection_mode: str = "random"
+    sni_selection_ttl: int | None = None
+    host_selection_mode: str = "random"
+    host_selection_ttl: int | None = None
     extras: dict[str, Any] = field(default_factory=dict)
 
 
@@ -129,6 +138,7 @@ def delivery_variables(user: PortalUserView) -> dict[str, Any]:
     tests) degrade to the minimal honest set — never raise into delivery.
     """
     extra: dict[str, Any] = {
+        "id": user.user_id,
         "username": user.username,
         "status": user.status,
         "used_traffic": user.used_bytes or 0,
@@ -141,17 +151,95 @@ def delivery_variables(user: PortalUserView) -> dict[str, Any]:
 
         return setup_format_variables(extra)
     except Exception:  # noqa: BLE001 — legacy stack stubbed/unavailable
-        return defaultdict(lambda: "<missing>", {"USERNAME": user.username})
+        return _local_variables(user)
 
 
-def render_host_value(value: str | None, variables: Mapping[str, Any]) -> str | None:
-    """comma random-pick → ``*`` salt → ``{VARS}`` — xray-parity order
-    (MultipleHost/MultipleSNI only make sense on address/sni/host)."""
+def _local_variables(user: PortalUserView) -> dict[str, Any]:
+    """Full variable set without the legacy stack (circular-import-safe):
+    same values setup_format_variables would produce for this user."""
+    from datetime import datetime, timezone
+
+    def _size(n: int | None) -> str:
+        if not n:
+            return "0 B"
+        value = float(n)
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if value < 1024 or unit == "TB":
+                return f"{value:.2f} {unit}" if unit != "B" else f"{int(value)} B"
+            value /= 1024
+        return f"{value:.2f} TB"
+
+    status = str(user.status or "")
+    emojis = {"active": "✅", "expired": "⌛️", "limited": "🪫",
+              "disabled": "❌", "on_hold": "🔌"}
+    texts = {"active": "Active", "expired": "Expired", "limited": "Limited",
+             "disabled": "Disabled", "on_hold": "On Hold"}
+    if user.expire_at:
+        expire = user.expire_at
+        if expire.tzinfo is None:
+            expire = expire.replace(tzinfo=timezone.utc)
+        seconds = int((expire - datetime.now(timezone.utc)).total_seconds())
+        days_left: Any = max(0, seconds // 86400 + (1 if seconds > 0 else 0))
+        expire_date: Any = expire.date().isoformat()
+        try:
+            from jdatetime import date as _jd
+
+            jalali: Any = _jd.fromgregorian(
+                year=expire.year, month=expire.month,
+                day=expire.day).strftime("%Y-%m-%d")
+        except Exception:  # noqa: BLE001
+            jalali = expire_date
+        time_left: Any = f"{days_left}d" if seconds > 0 else "0"
+    else:
+        days_left = time_left = expire_date = jalali = "∞"
+    limit = user.data_limit_bytes
+    return defaultdict(lambda: "<missing>", {
+        "SERVER_IP": "", "SERVER_IPV6": "",
+        "USERNAME": user.username, "user_id": user.user_id,
+        "USER_ID": user.user_id,
+        "DATA_USAGE": _size(user.used_bytes or 0),
+        "DATA_LIMIT": _size(limit) if limit else "∞",
+        "DATA_LEFT": _size(max(0, limit - (user.used_bytes or 0)))
+                     if limit else "∞",
+        "DAYS_LEFT": days_left, "TIME_LEFT": time_left,
+        "EXPIRE_DATE": expire_date, "JALALI_EXPIRE_DATE": jalali,
+        "STATUS_EMOJI": emojis.get(status, ""),
+        "STATUS_TEXT": texts.get(status, status),
+    })
+
+
+def select_rotation(parts: list[str], mode: str | None = "random",
+                    ttl: int | None = None, seed: str = "",
+                    now: float | None = None) -> str:
+    """Rebecca rotation pick: random per render, or TTL-bucketed stable.
+
+    TTL mode: every fetch inside the same ``ttl``-second bucket gets the
+    SAME member (clients don't flap on every subscription refresh), the
+    next bucket rotates to the next member; ``seed`` (host identity +
+    field) offsets hosts so they don't all rotate in lockstep.
+    """
+    if not parts:
+        return ""
+    if len(parts) == 1 or (mode or "random") != "ttl":
+        return random.choice(parts)
+    import hashlib
+    import time as _time
+
+    bucket = int((now if now is not None else _time.time())
+                 // max(1, int(ttl or 60)))
+    offset = int(hashlib.sha256(seed.encode()).hexdigest()[:8], 16)
+    return parts[(bucket + offset) % len(parts)]
+
+
+def render_host_value(value: str | None, variables: Mapping[str, Any],
+                      mode: str | None = "random",
+                      ttl: int | None = None, seed: str = "") -> str | None:
+    """comma rotation-pick → ``*`` salt (wildcard) → ``{VARS}``."""
     if not value:
         return value
     parts = [p.strip() for p in str(value).split(",") if p.strip()]
     if len(parts) > 1:
-        value = random.choice(parts)
+        value = select_rotation(parts, mode, ttl, seed or str(value))
     return render_host_single(value, variables)
 
 
@@ -212,6 +300,7 @@ def _emit(parsed: ParsedShareURL, remark: str) -> str:
             params["spx"] = s.get("reality_spider_x")
         if s.get("flow"):
             params["flow"] = s["flow"]
+        # native UDP (see delivery.py)
         _emit_transport_params(s, params)
         if s.get("allow_insecure") and security in ("tls", "reality"):
             params["allowInsecure"] = "1"
@@ -283,10 +372,20 @@ def _emit(parsed: ParsedShareURL, remark: str) -> str:
             params["fp"] = s["fingerprint"]
         if s.get("allow_insecure"):
             params["insecure"] = "1"
+        # Task D: no caps by default (BBR); explicit caps only.
+        _up = int(s.get("up_mbps") or s.get("upmbps") or 0)
+        _down = int(s.get("down_mbps") or s.get("downmbps") or 0)
+        if _up > 0:
+            params["upmbps"] = _up
+        if _down > 0:
+            params["downmbps"] = _down
         return f"hy2://{quote(str(s['password']), safe='')}@{server}:{port}?{_q(params)}#{tag}"
 
     if proto == "tuic":
-        params = {}
+        # BBR/native/h3 defaults: absent params made clients fall
+        # back to cubic + quic relay, which collapse on loss.
+        params = {"congestion_control": "bbr", "udp_relay_mode": "native",
+                  "alpn": "h3", "zero_rtt_handshake": "1"}
         for key in ("congestion_control", "udp_relay_mode", "alpn", "sni"):
             if s.get(key):
                 params[key] = s[key]
@@ -309,6 +408,17 @@ def _emit(parsed: ParsedShareURL, remark: str) -> str:
             params["fp"] = s["fingerprint"]
         qs = f"?{_q(params)}" if params else ""
         return f"anytls://{quote(str(s['password']), safe='')}@{server}:{port}/{qs}#{tag}"
+
+    if proto == "snell":
+        params = {"version": s.get("version") or "4"}
+        if s.get("userkey"):
+            params["userkey"] = s["userkey"]
+        if s.get("obfs_mode"):
+            params["obfs"] = s["obfs_mode"]
+            if s.get("obfs_host"):
+                params["obfs-host"] = s["obfs_host"]
+        return (f"snell://{quote(str(s['psk']), safe='')}@{server}:{port}"
+                f"?{_q(params)}#{tag}")
 
     if proto in ("naive", "socks", "http"):
         auth = ""
@@ -339,6 +449,20 @@ def _emit_transport_params(s: dict[str, Any], params: dict[str, Any]) -> None:
             params["host"] = s["host"]
     if net == "grpc" and s.get("serviceName"):
         params["serviceName"] = s["serviceName"]
+    if net in ("xhttp", "splithttp"):
+        # mode/extra are part of the endpoint identity — dropping
+        # them on host re-emission silently changed the transport.
+        if s.get("mode"):
+            params["mode"] = s["mode"]
+        if s.get("extra"):
+            params["extra"] = s["extra"]
+    if net == "xdrive":
+        # storage transport: without these the re-emitted link dials
+        # nothing — carry both de-facto JSON shapes + flat fields
+        for key in ("extra", "xdrive", "service", "remoteFolder",
+                    "secrets"):
+            if s.get(key):
+                params[key] = s[key]
     if net == "tcp" and s.get("headerType") not in (None, "none"):
         params["headerType"] = s["headerType"]
 
@@ -432,7 +556,10 @@ class HostSettingsEngine:
         # the link expander; files/fields use the section-level fallbacks.
         local_vars = defaultdict(lambda: "<missing>", variables)
         local_vars.setdefault("PROTOCOL", section.protocol or "")
-        local_vars.setdefault("TRANSPORT", _PROTO_TRANSPORT.get(
+        # The section's own listener transport wins (OpenVPN serves UDP
+        # or TCP per inbound — a protocol-level guess mislabels one of
+        # them); the map only covers fixed-transport protocols.
+        local_vars.setdefault("TRANSPORT", section.transport or _PROTO_TRANSPORT.get(
             (section.protocol or "").lower(), "tcp"))
         local_vars.setdefault("SERVER_IP", "")
         for artifact in section.artifacts:
@@ -466,14 +593,34 @@ class HostSettingsEngine:
         section_proto: str | None = None,
     ) -> list[DeliveryArtifact]:
         scheme = artifact.content.split(":", 1)[0].lower() if artifact.content else ""
-        if scheme in ("l2tp", "l2tp+ipsec"):
-            # f-l2tplink-1: SoftEther dial links, not proxy outbounds —
-            # parse_share_url has no OutboundKind for them (rightly), so the
-            # generic path rejected them and the ORIGINAL link was kept,
-            # leaking the panel's request domain into every subscriber link
-            # even when Host Settings defined an address.
-            return self._expand_l2tp_link(artifact, entries, variables,
-                                          inapplicable)
+        if scheme == "veilway":
+            # veilway://doc#v1.… is a SIGNED subscription document —
+            # host overrides cannot rewrite it without breaking the
+            # signature, so keep it verbatim and silently (no warning
+            # comment in the subscriber's subscription).
+            return [artifact]
+        if scheme in ("l2tp", "l2tp+ipsec", "tg", "mierus", "ssh", "pptp"):
+            # Dial links, not proxy outbounds — parse_share_url has no
+            # OutboundKind for them (rightly), so the generic path rejected
+            # them and the ORIGINAL link was kept with a "could not be
+            # parsed" note in every subscription, even when Host Settings
+            # defined an address. Rewrite only the dial target.
+            return self._expand_authority_link(artifact, entries, variables,
+                                               inapplicable)
+        if scheme == "tt":
+            # tt:// is an opaque TLV (hostname + address + pinned cert):
+            # rewriting the dial target without rebuilding the document
+            # would desync it from the pinned cert. Keep verbatim like
+            # veilway; only a REAL address/port override is reported.
+            for entry in entries:
+                addr = (entry.address or "").strip()
+                if (addr and addr != "{SERVER_IP}") or entry.port is not None:
+                    inapplicable.append(
+                        "TrustTunnel link is a sealed document — host "
+                        "address/port overrides cannot rewrite it; set "
+                        "advertise_host on the core instead")
+                    break
+            return [artifact]
         try:
             parsed = _parse(artifact.content)
         except Exception as exc:  # noqa: BLE001 — honest: not expandable, keep as-is
@@ -494,14 +641,20 @@ class HostSettingsEngine:
             new = {**parsed.settings}
             name = entry.remark or entry.address or "host"
 
-            def _r(value: str | None) -> str | None:
-                return render_host_value(value, local)
+            def _r(value: str | None, field: str = "") -> str | None:
+                return render_host_value(
+                    value, local,
+                    mode=getattr(entry, f"{field}_selection_mode", "random")
+                    if field else "random",
+                    ttl=getattr(entry, f"{field}_selection_ttl", None)
+                    if field else None,
+                    seed=f"{entry.remark}|{field}")
 
             def _s(value: str | None) -> str | None:
                 return render_host_single(value, local)
 
             if entry.address:
-                new["server"] = _r(entry.address)
+                new["server"] = _r(entry.address, "address")
             if entry.port is not None:
                 new["server_port"] = entry.port
 
@@ -542,7 +695,7 @@ class HostSettingsEngine:
             )
             if entry.sni:
                 if proto in _TLS_CAPABLE and tls_effective:
-                    new["sni"] = _r(entry.sni)
+                    new["sni"] = _r(entry.sni, "sni")
                 else:
                     inapplicable.append(
                         f"entry '{name}': SNI has no meaning for {proto}/{eff_security}")
@@ -560,7 +713,7 @@ class HostSettingsEngine:
                         f"entry '{name}': fingerprint requires TLS")
             if entry.host:
                 if _carries_http_request(new):
-                    new["host"] = _r(entry.host)
+                    new["host"] = _r(entry.host, "host")
                 else:
                     inapplicable.append(
                         f"entry '{name}': an HTTP host header does not apply "
@@ -624,53 +777,78 @@ class HostSettingsEngine:
         return out
 
     # ------------------------------------------------------------------ #
-    # f-l2tplink-1: l2tp:// and l2tp+ipsec:// authority rewrite
+    # dial-link authority rewrite (l2tp / tg / mierus / ssh / pptp)
     # ------------------------------------------------------------------ #
-    def _expand_l2tp_link(
+    def _expand_authority_link(
         self,
         artifact: DeliveryArtifact,
         entries: list[HostEntry],
         variables: Mapping[str, Any],
         inapplicable: list[str],
     ) -> list[DeliveryArtifact]:
-        """Rewrite ONLY the authority (host:port) of a SoftEther dial link.
+        """Rewrite ONLY the dial target of a non-outbound link.
 
-        The query (hub, psk, ...) and credentials are preserved
-        byte-for-byte; the fragment becomes the per-entry remark like every
-        other link. A dial link has no TLS/transport knobs — overrides for
-        those are reported as inapplicable instead of being dropped
-        silently.
+        Shapes: ``l2tp://``/``ssh://``/``pptp://`` carry host:port in the
+        authority; ``mierus://`` carries the host in the authority and the
+        port in the query; ``tg://proxy?server=&port=&secret=`` carries
+        both in the query. Credentials and remaining query params are
+        preserved; the fragment becomes the per-entry remark (except tg,
+        which has no fragment semantics). A dial link has no TLS/transport
+        knobs — overrides for those are reported as inapplicable instead
+        of being dropped silently.
         """
-        from urllib.parse import unquote, urlsplit
+        from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
         parts = urlsplit(artifact.content)
-        if not parts.hostname:
+        scheme = parts.scheme.lower()
+        query_pairs = parse_qsl(parts.query, keep_blank_values=True)
+        query_map = dict(query_pairs)
+        is_webproxy = scheme == "tg" and parts.netloc.lower() == "webproxy"
+        if scheme == "tg":
+            orig_host = query_map.get("server") or ""
+            orig_port = int(query_map["port"]) if query_map.get("port", "").isdigit() else None
+        else:
+            orig_host = parts.hostname or ""
+            orig_port = parts.port
+            if orig_port is None and query_map.get("port", "").isdigit():
+                orig_port = int(query_map["port"])
+        if not orig_host:
             inapplicable.append(
                 f"link '{artifact.label}' is missing a server address; "
                 "original kept")
             return [artifact]
         userinfo = ""
         if parts.username is not None:
-            userinfo = unquote(parts.username)
+            userinfo = quote(unquote(parts.username), safe="")
             if parts.password is not None:
-                userinfo += f":{unquote(parts.password)}"
+                userinfo += f":{quote(unquote(parts.password), safe='')}"
             userinfo += "@"
-        query = f"?{parts.query}" if parts.query else ""
+        transport = {"l2tp": "udp", "l2tp+ipsec": "udp", "tg": "tcp",
+                     "mierus": query_map.get("protocol", "tcp").lower(),
+                     "ssh": "tcp", "pptp": "tcp"}.get(scheme, "tcp")
         out: list[DeliveryArtifact] = []
         for entry in entries:
             local = defaultdict(lambda: "<missing>", variables)
-            local["SERVER_IP"] = parts.hostname or ""
-            local.setdefault("PROTOCOL", "l2tp")
-            local["TRANSPORT"] = "udp"
+            local["SERVER_IP"] = orig_host
+            local.setdefault("PROTOCOL", scheme)
+            local["TRANSPORT"] = transport
             name = entry.remark or entry.address or "host"
             host = None
             if entry.address:
-                host = render_host_value(entry.address, local)
-            host = host or parts.hostname
-            port = entry.port if entry.port is not None else parts.port
+                host = render_host_value(entry.address, local, entry.address_selection_mode, entry.address_selection_ttl, f"{entry.remark}|address")
+            host = host or orig_host
+            port = entry.port if entry.port is not None else orig_port
+            if is_webproxy:
+                # fixed 443 by protocol: a host-entry port override has
+                # no meaning and the link must stay portless
+                if entry.port is not None:
+                    inapplicable.append(
+                        f"entry '{name}': Telegram WEB always uses port "
+                        f"443; the host port override is ignored")
+                port = 443
             if not host or port is None:
                 inapplicable.append(
-                    f"entry '{name}': an l2tp dial link needs an address "
+                    f"entry '{name}': a {scheme} dial link needs an address "
                     "and a port; original kept")
                 continue
             for attr, label in (("security", "security"), ("sni", "SNI"),
@@ -682,15 +860,35 @@ class HostSettingsEngine:
                                 ("noise_setting", "noise")):
                 if getattr(entry, attr, None):
                     inapplicable.append(
-                        f"entry '{name}': {label} has no meaning on an "
-                        "l2tp dial link")
+                        f"entry '{name}': {label} has no meaning on a "
+                        f"{scheme} dial link")
             remark = render_host_remark(entry.remark or DEFAULT_REMARK, local) \
                 or artifact.label
-            link = (f"{parts.scheme}://{userinfo}{host}:{int(port)}"
-                    f"{query}#{quote(remark)}")
+            if is_webproxy:
+                pairs = [(k, host if k == "server" else v)
+                         for k, v in query_pairs if k != "port"]
+                link = f"tg://webproxy?{urlencode(pairs)}"
+            elif scheme == "tg":
+                pairs = [(k, host if k == "server" else
+                          str(port) if k == "port" else v)
+                         for k, v in query_pairs]
+                link = f"tg://proxy?{urlencode(pairs)}"
+            elif scheme == "mierus":
+                pairs = [(k, str(port) if k == "port" else v)
+                         for k, v in query_pairs]
+                query = f"?{urlencode(pairs)}" if pairs else ""
+                link = (f"mierus://{userinfo}{host}{query}"
+                        f"#{quote(remark)}")
+            else:
+                query = f"?{parts.query}" if parts.query else ""
+                link = (f"{parts.scheme}://{userinfo}{host}:{int(port)}"
+                        f"{query}#{quote(remark)}")
             out.append(DeliveryArtifact(kind=ArtifactKind.LINK, label=remark,
                                         content=link, qr=artifact.qr))
         return out
+
+    # Back-compat name (f-l2tplink-1 tests/callers).
+    _expand_l2tp_link = _expand_authority_link
 
     # ------------------------------------------------------------------ #
     _OVPN_REMOTE = re.compile(r"(?m)^(\s*remote\s+)(\S+)([ \t]+\d+)?(.*)$")
@@ -709,7 +907,7 @@ class HostSettingsEngine:
             local = dict(variables)
             if entry.address and not local.get("SERVER_IP"):
                 local["SERVER_IP"] = str(entry.address).split(",")[0].strip()
-            host = render_host_value(entry.address, variables) if entry.address else None
+            host = render_host_value(entry.address, variables, entry.address_selection_mode, entry.address_selection_ttl, f"{entry.remark}|address") if entry.address else None
             if host is None and entry.port is None:
                 continue  # nothing a file could take from this entry
             content = artifact.content
@@ -731,7 +929,14 @@ class HostSettingsEngine:
                         f"{m.group(1)}{use_host}"
                 content = self._WG_ENDPOINT.sub(_wg, content)
             else:
-                continue  # unknown file shape — never patch blindly
+                # Unknown file shape (CA certificate, MASQUE Xray
+                # JSON, ...): a host override cannot rewrite it
+                # blindly, but DROPPING it silently broke IKEv2/
+                # MASQUE delivery whenever a default host entry
+                # existed. Pass it through verbatim, once.
+                if not any(a.content == artifact.content for a in out):
+                    out.append(artifact)
+                continue
             label = render_host_remark(entry.remark or DEFAULT_REMARK, local) or artifact.label
             original = artifact.filename or "config"
             stem = re.sub(r"[^A-Za-z0-9._-]+", "-", label)
@@ -759,13 +964,25 @@ class HostSettingsEngine:
     ) -> list[DeliveryArtifact]:
         out: list[DeliveryArtifact] = []
         for entry in entries:
-            host = render_host_value(entry.address, variables) if entry.address else None
+            host = render_host_value(entry.address, variables, entry.address_selection_mode, entry.address_selection_ttl, f"{entry.remark}|address") if entry.address else None
             if host is None and entry.port is None:
                 continue
             fields: list[DeliveryField] = []
             for f in artifact.fields:
                 if host is not None and f.key.lower() in _FIELDS_HOST_KEYS:
-                    fields.append(f.model_copy(update={"value": host}))
+                    # "host:port" field values (OpenConnect server)
+                    # keep their port — replacing the whole value
+                    # with the bare host silently moved the dial
+                    # target to the scheme default port.
+                    value = host
+                    m = re.match(r"^(?:\[[^\]]+\]|[^:]+):(\d{1,5})$",
+                                 str(f.value or ""))
+                    port = (entry.port or int(m.group(1))) if m else None
+                    if port:
+                        value = f"[{host}]:{port}" if ":" in host \
+                            and not host.startswith("[") \
+                            else f"{host}:{port}"
+                    fields.append(f.model_copy(update={"value": value}))
                 elif entry.port is not None and f.key.lower() in _FIELDS_PORT_KEYS:
                     fields.append(f.model_copy(update={"value": str(entry.port)}))
                 else:
@@ -812,7 +1029,7 @@ async def reconcile_default_hosts(store, core_id: str,
     return grouped
 
 
-_NON_LINK = {"wireguard", "openvpn", "ssh", "softether", "sstp", "l2tp", "l2tp_raw", "etherip"}
+_NON_LINK = {"wireguard", "amneziawg", "openvpn", "ssh", "softether", "sstp", "l2tp", "l2tp_raw", "etherip"}
 _TLS_LINK = {"vless", "trojan", "vmess", "hysteria2", "hy2", "tuic"}
 
 
@@ -843,8 +1060,12 @@ def host_field_matrix(protocol: str, *, engine: str | None = None) -> list[str]:
     return fields
 
 
-#: engine-truth transports for the default template on non-link sections
+#: engine-truth transports for the default template on non-link sections.
+#: Only FIXED-transport protocols belong here — a protocol whose transport
+#: is a listener property (OpenVPN: "ovpn" sections) declares it on the
+#: DeliverySection itself and never reaches this map.
 _PROTO_TRANSPORT = {
-    "wireguard": "udp", "tuic": "udp", "hysteria2": "udp", "hy2": "udp",
-    "openvpn": "udp/tcp", "softether": "tcp/udp", "ssh": "tcp",
+    "wireguard": "udp", "amneziawg": "udp", "tuic": "udp", "hysteria2": "udp", "hy2": "udp",
+    "ikev2": "udp", "l2tp": "udp", "l2tp_raw": "udp",
+    "openconnect": "tcp/udp", "softether": "tcp/udp", "ssh": "tcp",
 }

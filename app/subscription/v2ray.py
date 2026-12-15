@@ -113,6 +113,8 @@ class V2rayShareLink(str):
                 heartbeatPeriod=inbound.get("heartbeatPeriod", 0),
                 keepAlivePeriod=inbound.get("keepAlivePeriod", 0),
                 xmux=inbound.get("xmux", {}),
+                encryption=inbound.get("vless_encryption", ""),
+                xdrive=inbound.get("xdrive"),
             )
 
         elif inbound["protocol"] == "trojan":
@@ -155,10 +157,86 @@ class V2rayShareLink(str):
                 password=settings["password"],
                 method=settings["method"],
             )
+
+        elif inbound["protocol"] == "hysteria":
+            link = self.hysteria(
+                remark=remark,
+                address=address,
+                port=inbound["port"],
+                password=settings.get("password", ""),
+                sni=inbound.get("sni", ""),
+                ais=inbound.get("ais", ""),
+            )
+            if not link:
+                return
+
+        elif inbound["protocol"] == "naive":
+            # NaiveProxy (NAIVE-track xray only): the raw link is the
+            # whole delivery — no client config format carries naive.
+            link = self.naive(
+                remark=remark,
+                address=address,
+                port=inbound["port"],
+                username=settings.get("username", ""),
+                password=settings.get("password", ""),
+                sni=inbound.get("sni", ""),
+                ais=inbound.get("ais", ""),
+                network=inbound.get("naive_network", "tcp"),
+            )
+            if not link:
+                return
+
         else:
             return
 
         self.add_link(link=link)
+
+    @classmethod
+    def hysteria(cls, remark: str, address: str, port: int,
+                 password: str, sni="", ais=""):
+        """``hy2://auth@host:port?sni=&insecure=1#remark`` — the same
+        wire/link as every other Hysteria 2 core."""
+        if not password:
+            return ""
+        if isinstance(sni, list):
+            sni = sni[0] if sni else ""
+        params = {}
+        if sni:
+            params["sni"] = sni
+        if ais:
+            params["insecure"] = "1"
+        qs = ("?" + urlparse.urlencode(params)) if params else ""
+        return (f"hy2://{quote(str(password), safe='')}@{address}:{port}"
+                f"{qs}#{quote(remark, safe='')}")
+
+    @classmethod
+    def naive(
+            cls,
+            remark: str,
+            address: str,
+            port: int,
+            username: str,
+            password: str,
+            sni: Union[str, list] = "",
+            ais: Union[bool, str] = "",
+            network: str = "tcp",
+    ):
+        """``naive+https://user:pass@host:port#remark`` — the import form
+        NekoBox/NekoRay and naiveproxy itself accept. A udp-only wire is
+        HTTP/3 and must use ``naive+quic``. The host is the SNI when one
+        is known (the TLS name IS the endpoint name for naive); the
+        quoted userinfo keeps an email-shaped username intact."""
+        if not username or not password:
+            return ""
+        if isinstance(sni, list):
+            sni = sni[0] if sni else ""
+        host = sni or address
+        scheme = "naive+quic" if network == "udp" else "naive+https"
+        userinfo = f"{quote(str(username), safe='')}:{quote(str(password), safe='')}"
+        params = ""
+        if ais:
+            params = "?allowInsecure=1"
+        return f"{scheme}://{userinfo}@{host}:{port}{params}#{quote(remark, safe='')}"
 
     @classmethod
     def vmess(
@@ -222,8 +300,10 @@ class V2rayShareLink(str):
         elif tls == "reality":
             payload["sni"] = sni
             payload["fp"] = fp
-            payload["pbk"] = pbk
-            payload["sid"] = sid
+            if pbk:
+                payload["pbk"] = pbk
+            if sid:
+                payload["sid"] = sid
             if spx:
                 payload["spx"] = spx
 
@@ -289,17 +369,29 @@ class V2rayShareLink(str):
               heartbeatPeriod: int = 0,
               keepAlivePeriod: int = 0,
               xmux: dict = {},
+              encryption: str = "",
+              xdrive: dict | None = None,
               ):
 
         payload = {
             "security": tls,
             "type": net,
-            "headerType": type
+            "headerType": type,
+            # VLESS Encryption client string, or the classic none
+            "encryption": encryption or "none",
         }
-        if flow and (tls in ('tls', 'reality') and net in ('tcp', 'raw', 'kcp') and type != 'http'):
+        if flow and net != "xdrive" and (
+                (tls in ('tls', 'reality') or encryption)
+                and net in ('tcp', 'raw', 'kcp') and type != 'http'):
             payload['flow'] = flow
 
-        if net == 'grpc':
+        if net == "xdrive":
+            # no standard link: both de-facto JSON shapes + flat fields
+            from app.xray.vlessenc import xdrive_link_params
+
+            payload.update(xdrive_link_params(xdrive or {}))
+            payload["security"] = "none"
+        elif net == 'grpc':
             payload['serviceName'] = path
             payload["authority"] = host
             if multiMode:
@@ -355,8 +447,10 @@ class V2rayShareLink(str):
         elif tls == "reality":
             payload["sni"] = sni
             payload["fp"] = fp
-            payload["pbk"] = pbk
-            payload["sid"] = sid
+            if pbk:
+                payload["pbk"] = pbk
+            if sid:
+                payload["sid"] = sid
             if spx:
                 payload["spx"] = spx
 
@@ -462,8 +556,10 @@ class V2rayShareLink(str):
         elif tls == "reality":
             payload["sni"] = sni
             payload["fp"] = fp
-            payload["pbk"] = pbk
-            payload["sid"] = sid
+            if pbk:
+                payload["pbk"] = pbk
+            if sid:
+                payload["sid"] = sid
             if spx:
                 payload["spx"] = spx
 
@@ -809,7 +905,8 @@ class V2rayJsonConfig(str):
         }
 
     @staticmethod
-    def vless_config(address=None, port=None, id=None, flow="") -> dict:
+    def vless_config(address=None, port=None, id=None, flow="",
+                     encryption="") -> dict:
         return {
             "vnext": [
                 {
@@ -819,7 +916,7 @@ class V2rayJsonConfig(str):
                         {
                             "id": id,
                             "security": "auto",
-                            "encryption": "none",
+                            "encryption": encryption or "none",
                             "email": "https://github.com/zagros-panel/zagros",
                             "alterId": 0,
                             "flow": flow
@@ -1016,15 +1113,18 @@ class V2rayJsonConfig(str):
                                                      id=settings['id'])
 
         elif inbound['protocol'] == 'vless':
-            if net in ('tcp', 'raw', 'kcp') and headers != 'http' and tls in ('tls', 'reality'):
+            if net == 'xdrive':
+                flow = None  # upstream refuses flow on XDRIVE
+            elif net in ('tcp', 'raw', 'kcp') and headers != 'http' and (
+                    tls in ('tls', 'reality')
+                    or inbound.get('vless_encryption')):
                 flow = settings.get('flow', '')
             else:
                 flow = None
 
-            outbound["settings"] = self.vless_config(address=address,
-                                                     port=port,
-                                                     id=settings['id'],
-                                                     flow=flow)
+            outbound["settings"] = self.vless_config(
+                address=address, port=port, id=settings['id'], flow=flow,
+                encryption=inbound.get('vless_encryption', ''))
 
         elif inbound['protocol'] == 'trojan':
             outbound["settings"] = self.trojan_config(address=address,
@@ -1036,6 +1136,44 @@ class V2rayJsonConfig(str):
                                                            port=port,
                                                            password=settings['password'],
                                                            method=settings['method'])
+
+        elif inbound['protocol'] == 'naive':
+            # NaiveProxy client config for the (patched) Xray core: the
+            # settings ARE the endpoint + Basic credential; the wire in
+            # the protocol settings picks H2 (standard TLS stream) or H3
+            # (the naive transport) exactly as the core normalizes it.
+            wire = inbound.get('naive_network', 'tcp')
+            outbound["settings"] = {
+                "address": address,
+                "port": port,
+                "username": settings.get("username", ""),
+                "password": settings.get("password", ""),
+                "network": wire,
+            }
+            outbound["_naive_wire"] = wire
+
+        elif inbound['protocol'] == 'hysteria':
+            outbound["settings"] = {
+                "version": 2,
+                "address": address,
+                "port": port,
+            }
+            outbound["_hysteria_auth"] = settings.get("password", "")
+
+        elif inbound['protocol'] == 'masque':
+            # MASQUE CONNECT-IP: endpoint in settings, Basic auth +
+            # path in masqueSettings, wire picked by ALPN. No share
+            # link exists — this JSON section is the delivery.
+            outbound["settings"] = {
+                "address": address,
+                "port": port,
+            }
+            outbound["_masque"] = {
+                "username": settings.get("username", ""),
+                "password": settings.get("password", ""),
+                "mode": inbound.get('masque_mode', 'both'),
+                "path": inbound.get('path') or "/.well-known/masque/ip/*/*/",
+            }
 
         outbounds = [outbound]
         dialer_proxy = ''
@@ -1071,6 +1209,88 @@ class V2rayJsonConfig(str):
             heartbeatPeriod=inbound.get("heartbeatPeriod", 0),
             keepAlivePeriod=inbound.get("keepAlivePeriod", 0),
         )
+
+        if inbound['protocol'] == 'vless' and net == 'xdrive':
+            # storage transport: exact native stream + mandatory mux
+            # (Xray refuses an XDRIVE client without mux.cool)
+            from app.xray.vlessenc import validate_xdrive_settings
+
+            outbound["streamSettings"] = {
+                "network": "xdrive",
+                "security": "none",
+                "xdriveSettings": validate_xdrive_settings(
+                    inbound.get('xdrive') or {}),
+            }
+            outbound["mux"] = {"enabled": True, "concurrency": 8}
+
+        if inbound['protocol'] == 'hysteria':
+            auth = outbound.pop("_hysteria_auth", "")
+            sni_value = inbound['sni']
+            if isinstance(sni_value, list):
+                sni_value = sni_value[0] if sni_value else address
+            tls_settings = {"serverName": sni_value or address,
+                            "alpn": ["h3"]}
+            if inbound.get('ais', ''):
+                tls_settings["allowInsecure"] = True
+            outbound["streamSettings"] = {
+                "network": "hysteria",
+                "security": "tls",
+                "hysteriaSettings": {
+                    "version": 2, "udpIdleTimeout": 60, "auth": auth},
+                "tlsSettings": tls_settings,
+            }
+
+        if inbound['protocol'] == 'masque':
+            masque = outbound.pop("_masque", {})
+            sni_value = inbound['sni']
+            if isinstance(sni_value, list):
+                sni_value = sni_value[0] if sni_value else address
+            mode = masque.get("mode", "both")
+            tls_settings = {
+                "serverName": sni_value or address,
+                "alpn": (["h3"] if mode == "h3" else
+                         ["h2"] if mode == "h2" else ["h3", "h2"]),
+            }
+            # allowInsecure was removed upstream; a self-signed
+            # endpoint is pinned by cert hash in the portal delivery.
+            # The legacy JSON cannot know the pin, so it carries none
+            # rather than a dead allowInsecure key the core rejects.
+            outbound["streamSettings"] = {
+                "network": "masque",
+                "security": "tls",
+                "masqueSettings": {
+                    "host": sni_value or address,
+                    "path": masque.get("path")
+                            or "/.well-known/masque/ip/*/*/",
+                    "user": masque.get("username", ""),
+                    "pass": masque.get("password", ""),
+                },
+                "tlsSettings": tls_settings,
+            }
+
+        if inbound['protocol'] == 'naive':
+            # make_stream_setting has no naive transport; emit the exact
+            # stream the patched core expects instead of its guess.
+            wire = outbound.pop("_naive_wire", "tcp")
+            sni_value = inbound['sni']
+            if isinstance(sni_value, list):
+                sni_value = sni_value[0] if sni_value else address
+            tls_settings = {"serverName": sni_value or address}
+            if inbound.get('ais', ''):
+                tls_settings["allowInsecure"] = True
+            if wire == "udp":
+                outbound["streamSettings"] = {
+                    "network": "naive",
+                    "security": "tls",
+                    "tlsSettings": tls_settings,
+                    "naiveSettings": {"network": "udp"},
+                }
+            else:
+                outbound["streamSettings"] = {
+                    "network": "tcp",
+                    "security": "tls",
+                    "tlsSettings": tls_settings,
+                }
 
         mux_json = json.loads(self.mux_template)
         mux_config = mux_json["v2ray"]

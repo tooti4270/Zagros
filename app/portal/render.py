@@ -40,7 +40,8 @@ _STRINGS: dict[str, dict[str, str]] = {
                           "اختصاصی اپ خود وارد شوید.",
         "app_only_no_apps": "لینک دانلود اپلیکیشن هنوز توسط مدیر سرویس تنظیم نشده است.",
         "stats_status": {"active": "فعال", "limited": "اتمام حجم", "expired": "منقضی",
-                          "disabled": "غیرفعال", "on_hold": "در انتظار اتصال"},
+                          "disabled": "غیرفعال", "on_hold": "در انتظار اتصال",
+                          "deleted": "حذف‌شده"},
         "online_now": "آنلاین", "offline": "آفلاین",
         "footer_powered": "قدرت‌گرفته از",
         "protocols_hint": "سرویس‌های شما",
@@ -67,7 +68,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "app_only_no_apps": "The app download link has not been configured by your "
                              "service provider yet.",
         "stats_status": {"active": "Active", "limited": "Data used up", "expired": "Expired",
-                          "disabled": "Disabled", "on_hold": "Awaiting first connection"},
+                          "disabled": "Disabled", "on_hold": "Awaiting first connection",
+                          "deleted": "Deleted"},
         "online_now": "Online", "offline": "Offline",
         "footer_powered": "Powered by",
         "protocols_hint": "Your services",
@@ -242,9 +244,14 @@ _THEME_BTN = '<button class="iconbtn" onclick="zgTheme()" title="theme" aria-lab
 
 
 def _status_pill(page: PortalPage) -> str:
+    # Display status interpretation lives in ONE place (seam map §2.4):
+    # app.models.user.effective_status — the pill never re-derives it.
+    from app.models.user import effective_status
+
+    status = effective_status(page.user)
     statuses = _STRINGS.get(page.lang, _STRINGS["en"])["stats_status"]
-    label = statuses.get(page.user.status, page.user.status)
-    tone = {"active": "ok", "on_hold": "warn"}.get(page.user.status, "bad")
+    label = statuses.get(status, status)
+    tone = {"active": "ok", "on_hold": "warn"}.get(status, "bad")
     return f'<span class="pill {tone}">{_esc(label)}</span>'
 
 

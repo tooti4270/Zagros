@@ -599,9 +599,10 @@ class LocalWireGuardBackend:
             out = self._run([self.executable, "--version"])
         except CoreError:
             return None
-        # wireguard-tools prints: "wireguard-tools v1.0.20210914 - URL".
+        # wireguard-tools prints: "wireguard-tools v1.0.20210914 - URL";
+        # amneziawg-tools prints the same shape with its own name.
         # Returning the last token exposed the project URL as the version.
-        match = re.search(r"\bwireguard-tools\s+v?([^\s]+)", out)
+        match = re.search(r"\b(?:wireguard|amneziawg)-tools\s+v?([^\s]+)", out)
         return f"v{match.group(1).lstrip('v')}" if match else None
 
     def logs(self, tail: int = 200) -> Sequence[str]:
@@ -621,7 +622,173 @@ class LocalWireGuardBackend:
             dump = self.dump()
         except CoreError:
             return stats
-        stats.active_accounts = len(dump.peers)
+        # the operator's online-count ruling: one account's keypair appears once
+        # PER INTERFACE in a `wg show all` dump — count distinct keys,
+        # never peer rows, so a user served by several inbounds of this
+        # core still counts once.
+        stats.active_accounts = len({p.public_key for p in dump.peers})
         stats.network_rx_bytes = sum(p.transfer_rx for p in dump.peers)
         stats.network_tx_bytes = sum(p.transfer_tx for p in dump.peers)
         return stats
+
+
+class LocalAmneziaWgBackend(LocalWireGuardBackend):
+    """AmneziaWG backend — same lifecycle as WireGuard, `awg` tooling.
+
+    AmneziaWG is WireGuard plus obfuscation, driven by the forked
+    wireguard-tools (`awg` / `awg-quick`): identical CLI, identical
+    `show all dump` shape, plus the Jc/Jmin/Jmax/S1/S2/H1-H4 interface
+    keys.  The data plane is the `amneziawg` kernel module where the
+    host provides it; on hosts without it, awg-quick falls back to the
+    userspace `amneziawg-go` implementation when that binary is on PATH
+    (the panel container runs host-network, so either host setup works
+    unchanged — the backend only ever talks to the tools).
+    """
+
+    _REQUIRED_TOOLS: dict[str, str] = {
+        "awg": "amneziawg-tools",
+        "awg-quick": "amneziawg-tools",
+        "ip": "iproute2",
+        "iptables": "iptables",
+    }
+
+    #: Side-by-side tooling roots baked into the panel/node images.
+    #: 1.0 also lives on PATH (/usr/local/bin) as the historic default;
+    #: 3.1 lives ONLY here so installing it can never shadow the 1.0
+    #: tools an existing gaming inbound depends on. awg-quick prepends
+    #: its own directory to PATH, so a versioned awg-quick always pairs
+    #: with the awg + amneziawg-go of its own generation.
+    _VERSION_ROOTS = {
+        "1.0": "/opt/zagros/amneziawg/1.0/bin",
+        "3.1": "/opt/zagros/amneziawg/3.1/bin",
+    }
+
+    def __init__(self, settings: dict):
+        settings = dict(settings)
+        from app.cores.drivers.wireguard.wgtool import normalize_awg_version
+
+        self.awg_version = normalize_awg_version(settings.get("awg_version"))
+        root = self._VERSION_ROOTS[self.awg_version]
+        # An operator-pinned executable wins; otherwise the picker
+        # version selects the baked tooling set. 1.0 keeps the historic
+        # PATH lookup (image route / PPA route both satisfy it); 3.1
+        # MUST resolve to its own directory — falling back to a PATH
+        # awg would silently run 1.0 tools under a 3.1 label.
+        if self.awg_version == "3.1":
+            settings.setdefault("executable_wg", f"{root}/awg")
+            settings.setdefault("executable_wgquick", f"{root}/awg-quick")
+        else:
+            settings.setdefault("executable_wg", "awg")
+            settings.setdefault("executable_wgquick", "awg-quick")
+        super().__init__(settings)
+
+    #: Route 1 of install_packages: the pinned, SHA-256-verified tooling
+    #: baked into the panel/node images at build time (Dockerfile stage
+    #: ``amneziawg-*-build``, provenance in vendor/amneziawg/manifest.json).
+    _IMAGE_ROUTE_TOOLS = ("awg", "awg-quick")
+
+    def _image_route_present(self) -> bool:
+        """True when the image-baked tooling for THIS version exists.
+
+        1.0: the baked binaries land in /usr/local/bin, which precedes
+        the OS package locations on PATH, so a plain lookup is the
+        honest detection. 3.1: only its own side-by-side directory
+        counts — a PATH awg is the 1.0 set and must never satisfy a
+        3.1 install (that would be a fake version label).
+        """
+        if self.awg_version == "3.1":
+            root = self._VERSION_ROOTS["3.1"]
+            return all(
+                os.path.isfile(os.path.join(root, tool))
+                and os.access(os.path.join(root, tool), os.X_OK)
+                for tool in (*self._IMAGE_ROUTE_TOOLS, "amneziawg-go"))
+        return all(shutil.which(tool) for tool in self._IMAGE_ROUTE_TOOLS)
+
+    def _install_missing_helpers(self) -> str:
+        """Install only the generic wg-quick helpers (ip/iptables) that
+        are still missing, via the host's package manager.  Used by the
+        in-image route: the AWG tools themselves need no install, but
+        `_ensure_host_tools` may still call install_packages when a
+        helper is absent — the PPA route must not run (and fail) just
+        because `ip` is missing."""
+        missing = {
+            tool for tool, _pkg in self._REQUIRED_TOOLS.items()
+            if tool not in self._IMAGE_ROUTE_TOOLS and shutil.which(tool) is None
+        }
+        if not missing:
+            return (f"amneziawg {self.awg_version} tooling already present "
+                    "(image-baked, pinned)")
+        by_manager = {
+            "apt-get": {"ip": "iproute2", "iptables": "iptables"},
+            "dnf": {"ip": "iproute", "iptables": "iptables"},
+            "yum": {"ip": "iproute", "iptables": "iptables"},
+            "pacman": {"ip": "iproute2", "iptables": "iptables"},
+        }
+        for manager, mapping in by_manager.items():
+            if shutil.which(manager):
+                packages = sorted({mapping[tool] for tool in missing})
+                if manager == "apt-get":
+                    self._run(["apt-get", "update"], timeout=600)
+                    return self._run(
+                        ["apt-get", "install", "-y", *packages], timeout=600)
+                if manager == "pacman":
+                    return self._run(
+                        ["pacman", "-S", "--noconfirm", *packages], timeout=600)
+                return self._run(
+                    [manager, "install", "-y", *packages], timeout=600)
+        raise CoreError("no supported package manager found (apt/dnf/yum/pacman).")
+
+    def install_packages(self) -> str:
+        """Install the AmneziaWG tooling (called by the WireGuard core's
+        install alongside the plain WireGuard tooling).
+
+        Route 1 — in-image: the panel/node images bake the pinned,
+        SHA-256-verified tools at build time (see
+        vendor/amneziawg/manifest.json); when they are on PATH the
+        prescription is already satisfied and no package manager runs
+        (only still-missing generic helpers are installed).  Route 2 —
+        host packages: Debian/Ubuntu ship the tools only in the Amnezia
+        PPA, so apt hosts get the PPA added when the direct install
+        misses; other managers get their native package names.  Fails
+        loudly with guidance when no route yields `awg` — never a
+        silent skip.
+        """
+        if self._image_route_present():
+            return self._install_missing_helpers()
+        if self.awg_version == "3.1":
+            # No package route can yield 3.1 tooling (the PPA ships
+            # 1.0); pretending otherwise would fake the version.
+            raise CoreError(
+                "AmneziaWG 3.1 tooling is not present in this image "
+                f"({self._VERSION_ROOTS['3.1']}/awg missing) — redeploy "
+                "with a panel/node image that bakes the pinned 3.1 set, "
+                "or switch the core back to AmneziaWG 1.0.")
+        for manager, argv in (
+            ("dnf", ["dnf", "install", "-y", "amneziawg-tools", "iproute", "iptables"]),
+            ("yum", ["yum", "install", "-y", "amneziawg-tools", "iproute", "iptables"]),
+            ("pacman", ["pacman", "-S", "--noconfirm", "amneziawg-tools", "iproute2", "iptables"]),
+        ):
+            if shutil.which(manager):
+                return self._run(argv, timeout=600)
+        if shutil.which("apt-get"):
+            self._run(["apt-get", "update"], timeout=600)
+            try:
+                return self._run(
+                    ["apt-get", "install", "-y", "amneziawg-tools",
+                     "iproute2", "iptables"], timeout=600)
+            except CoreError:
+                pass  # not in the base repos — fall through to the PPA
+            if shutil.which("add-apt-repository"):
+                self._run(["add-apt-repository", "-y", "ppa:amnezia/ppa"],
+                          timeout=600)
+                self._run(["apt-get", "update"], timeout=600)
+                return self._run(
+                    ["apt-get", "install", "-y", "amneziawg", "amneziawg-tools",
+                     "iproute2", "iptables"], timeout=600)
+            raise CoreError(
+                "amneziawg-tools is not in this host's apt repositories and "
+                "add-apt-repository is unavailable; add the Amnezia PPA "
+                "(ppa:amnezia/ppa) or install amneziawg-tools manually, "
+                "then retry the core install."
+            )
+        raise CoreError("no supported package manager found (apt/dnf/yum/pacman).")

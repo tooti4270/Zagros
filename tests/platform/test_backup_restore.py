@@ -100,14 +100,14 @@ def xui_db(tmp_path):
         "stream_settings,tag) VALUES (?,?,?,?,?,?,?,?,?)",
         (1, "Main-VLESS", 1, "0.0.0.0", 443, "vless",
          json.dumps({"clients": [
-             {"id": "cid-1", "email": "Ali@Mail.com", "limitIp": 4, "flow": "xtls-rprx-vision"},
+             {"id": "cid-1", "email": "the operator@Mail.com", "limitIp": 4, "flow": "xtls-rprx-vision"},
              {"id": "cid-2", "email": "sara", "limitIp": 0}]}),
          json.dumps({"security": "reality",
                      "realitySettings": {"serverNames": ["sni.test"]},
                      "wsSettings": {"path": "/p", "headers": {"Host": "h"}}}),
          "in-1"))
     con.execute("INSERT INTO client_traffics (inbound_id,enable,email,up,down,expiry_time,total)"
-                " VALUES (?,?,?,?,?,?,?)", (1, 1, "Ali@Mail.com", 1000, 2000, 0, 0))
+                " VALUES (?,?,?,?,?,?,?)", (1, 1, "the operator@Mail.com", 1000, 2000, 0, 0))
     con.execute("INSERT INTO client_traffics (inbound_id,enable,email,up,down,expiry_time,total)"
                 " VALUES (?,?,?,?,?,?,?)", (1, 0, "sara", 5, 5, 1789000000000, 107374182400))
     con.execute("INSERT INTO users (username,password) VALUES (?,?)", ("boss", "nothash"))
@@ -237,7 +237,7 @@ def test_3x_ui_mapping(xui_db):
 
 def test_username_sanitisation_is_unique():
     taken: set[str] = set()
-    first, note = restore_sources.sanitize_username("Ali@Mail.com", taken)
+    first, note = restore_sources.sanitize_username("the operator@Mail.com", taken)
     assert first == "ali_mail_com" and note
     second, _ = restore_sources.sanitize_username("ali mail com", taken)
     assert second != first
@@ -371,7 +371,7 @@ class TestFormats:
             "  KEY `ix_users_username` (`username`)\n"
             ") ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4;\n"
             "LOCK TABLES `users` WRITE;\n"
-            "INSERT INTO `users` VALUES (1,'Ali\\'s','active',42),(2,'bob','disabled',0);\n"
+            "INSERT INTO `users` VALUES (1,'the operator\\'s','active',42),(2,'bob','disabled',0);\n"
             "UNLOCK TABLES;\n",
             encoding="utf-8")
         built = restore_formats.materialize_database(dump, tmp_path)
@@ -382,7 +382,7 @@ class TestFormats:
         finally:
             con.close()
         # the backslash escape was decoded, not stored literally
-        assert rows == [("Ali's", "active", 42), ("bob", "disabled", 0)]
+        assert rows == [("the operator's", "active", 42), ("bob", "disabled", 0)]
 
     def test_a_dump_without_data_is_refused_loudly(self, tmp_path):
         dump = tmp_path / "empty.sql"
@@ -657,7 +657,7 @@ def test_backup_service_prunes_before_the_telegram_size_gate(tmp_path, monkeypat
     keep = 2
     settings = types.SimpleNamespace(
         schedule="", cron="0 3 * * *", include_logs=False,
-        bot_token="", chat_id="", keep=keep)
+        bot_token="999:legacy", chat_id="-100123", keep=keep)
     state = types.SimpleNamespace(
         last_run_at=None, last_status="", last_size_bytes=0,
         last_archive="", last_error="", delivered=False)
@@ -684,6 +684,11 @@ def test_backup_service_prunes_before_the_telegram_size_gate(tmp_path, monkeypat
             __import__("datetime").timezone.utc))
     monkeypatch.setattr(backup_store, "create",
                         lambda **kw: big_archive)
+    # the sparse file is not a real archive; this test is about prune
+    # ordering vs the size gate, integrity has its own tests
+    monkeypatch.setattr(backup_store, "verify",
+                        lambda path: {"ok": True, "problems": [],
+                                      "archive_sha256": "0" * 64})
     monkeypatch.setattr(backup_store, "path_for",
                         lambda name, d: Path(d) / name)
     monkeypatch.setattr(backup_service, "backup_store", backup_store)
@@ -694,7 +699,8 @@ def test_backup_service_prunes_before_the_telegram_size_gate(tmp_path, monkeypat
 
     result = backup_service.run_once(runtime)
     assert result["delivered"] is False
-    assert "50 MB" in (result.get("reason") or state.last_error)
+    assert "۵۰ مگابایت" in (result.get("reason") or "")
+    assert "50 MB" in state.last_error
     remaining = sorted(p.name for p in Path(data_dir).glob("*.tar.gz"))
     # prune ran BEFORE the early return: keep newest `keep` (incl. the big one)
     assert len(remaining) <= keep, remaining
