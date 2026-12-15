@@ -227,11 +227,60 @@ class XRayCore:
         for func in self._on_start_funcs:
             threading.Thread(target=func, daemon=True).start()
 
+    @contextmanager
+    def _usage_flush_gate(self):
+        """Bill xray's uncollected usage tail before the process dies.
+
+        Xray counters live only in the daemon; the 60 s recorder sweep
+        is the only collector, so a restart/stop between sweeps used
+        to lose the tail permanently. The recorder's sync gate flushes
+        first and holds the pass lock across the stop/start. It is a
+        no-op when the gate is disabled (boot hydration, hostctl,
+        shutdown teardown — the final shutdown flush covers that), when
+        a manager gate already holds the lock (depth check), or when
+        no platform runtime exists yet. Runtime lookup must never
+        trigger the lazy app build, hence the vars() probe.
+        """
+        runtime = None
+        if self.started:
+            try:
+                import app as _app_pkg
+
+                fastapi_app = vars(_app_pkg).get("app")
+                runtime = getattr(
+                    getattr(fastapi_app, "state", None), "zagros", None)
+            except Exception:  # noqa: BLE001 — flush is best-effort
+                runtime = None
+        if runtime is None:
+            yield
+            return
+        from app.platform.usage_recorder import destructive_core_op_sync
+
+        with destructive_core_op_sync(runtime, "xray"):
+            yield
+
     def stop(self):
         if not self.started:
             return
+        with self._usage_flush_gate():
+            self._stop_locked()
 
-        self.process.terminate()
+    def _stop_locked(self):
+        # Bug hunt §3 H4: terminate() alone is fire-and-forget — restart()
+        # spawned the replacement immediately, racing the dying process
+        # for its ports (address-in-use, or the old process surviving and
+        # serving the old config), and the dropped handle was never
+        # reaped. Wait for exit, escalate to kill, and reap.
+        proc = self.process
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                logger.warning("Xray core process did not exit after kill")
         self.process = None
         self.bandwidth_user_ids = set()
         logger.warning("Xray core stopped")
@@ -249,8 +298,12 @@ class XRayCore:
             logger.warning("Restarting Xray core...")
             self._ensure_binary()
             self._validate_config(config)  # keep the current process alive on rejection
-            self.stop()
-            self.start(config)
+            # Flush the usage tail as late as possible and hold the
+            # recorder pass lock across stop+start; the inner stop()
+            # sees the gate depth and does not flush twice.
+            with self._usage_flush_gate():
+                self.stop()
+                self.start(config)
         finally:
             self.restarting = False
 

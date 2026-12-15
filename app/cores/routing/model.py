@@ -7,6 +7,7 @@ silently dropping rules is considered a bug and is caught by tests.
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 from datetime import datetime, timezone
 from enum import Enum
@@ -99,8 +100,40 @@ class RoutingRule(BaseModel):
 
     @model_validator(mode="after")
     def _validate(self) -> "RoutingRule":
-        if self.matcher.is_empty():
-            raise ValueError(f"Routing rule '{self.name}' has an empty matcher.")
+        # help-batch2: an empty matcher is a deliberate catch-all
+        # ("matches ALL traffic" on the card) — it must save and deploy,
+        # not be rejected. Translators emit it as an unconditional rule.
+        # The CIDR form field accepts geoip:private (its placeholder says
+        # so); normalize it into geoips so every translator emits it in
+        # the native slot instead of an invalid ip_cidr entry.
+        moved = [c.split(":", 1)[1].strip().lower()
+                 for c in self.matcher.ip_cidrs
+                 if str(c).strip().lower().startswith("geoip:")]
+        if moved:
+            self.matcher.ip_cidrs = [
+                c for c in self.matcher.ip_cidrs
+                if not str(c).strip().lower().startswith("geoip:")]
+            self.matcher.geoips = sorted({*self.matcher.geoips, *moved})
+        for cidr in [*self.matcher.ip_cidrs, *self.matcher.source_ip_cidrs]:
+            value = str(cidr).strip()
+            if value.lower().startswith("geoip:"):
+                continue
+            try:
+                ipaddress.ip_network(value, strict=False)
+            except ValueError:
+                raise ValueError(
+                    f"Routing rule '{self.name}': invalid CIDR '{cidr}'.")
+        for port in self.matcher.ports:
+            if not 1 <= int(port) <= 65535:
+                raise ValueError(
+                    f"Routing rule '{self.name}': invalid port {port}.")
+        for spec in self.matcher.port_ranges:
+            match = re.fullmatch(r"(\d{1,5})-(\d{1,5})", str(spec).strip())
+            if not match or not (1 <= int(match.group(1))
+                                 <= int(match.group(2)) <= 65535):
+                raise ValueError(
+                    f"Routing rule '{self.name}': invalid port range "
+                    f"'{spec}' (use e.g. 1000-2000).")
         if self.action is RuleAction.ROUTE_TO and not self.outbound:
             raise ValueError(f"Rule '{self.name}': action route_to requires 'outbound'.")
         if self.action is RuleAction.REDIRECT and not (

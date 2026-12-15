@@ -17,8 +17,9 @@ from app.cores.types import UserAccount
 from app.persistence.repositories import SQLQuotaStore, UserRepository
 from app.portal.models import PortalUserView
 from app.portal.service import SubscriptionContext
+from app.utils.online import ONLINE_WINDOW_SECONDS
 
-_ONLINE_GRACE_SECONDS = 90
+_ONLINE_GRACE_SECONDS = ONLINE_WINDOW_SECONDS
 
 
 def _user_record_view(row, used: int) -> dict[str, Any]:
@@ -174,16 +175,82 @@ class SQLOnlineDataAdapter:
         return await asyncio.to_thread(self._materialize, user_id)
 
     # ---------------- portal ---------------- #
+    def _service_render(self, user_id: int):
+        """Block C (C-1/C-8): the member service's render inputs.
+
+        Returns ``(service_order, placeholder_json)``: the service's
+        effectively-enabled rhosts as ordered ``(core_id, inbound_tag)``
+        pairs (§1.6 — sort order, ties by rhost id, first occurrence
+        wins for a repeated inbound) and the raw S-8 placeholder JSON.
+        Service-less users get ``([], None)``; ANY failure also degrades
+        to that — the pre-C-1 render — rather than breaking the sub.
+        """
+        try:
+            from sqlalchemy import select
+
+            from app.persistence.models import UserModel
+
+            with self._sf() as s:
+                service_id = s.execute(
+                    select(UserModel.service_id)
+                    .where(UserModel.id == user_id)).scalar_one_or_none()
+            if not service_id:
+                return [], None
+            from app.platform import services as svc
+
+            order: list[tuple[str, str]] = []
+            seen: set[tuple[str, str]] = set()
+            for entry in svc.service_rhosts(self._sf, service_id):
+                rhost = entry["rhost"]
+                if svc.rhost_effective_disabled(self._sf, rhost):
+                    continue
+                key = (rhost["core_id"], rhost["inbound_tag"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                order.append(key)
+            service = svc.get_service(self._sf, service_id) or {}
+            return order, service.get("subscription_placeholder_settings")
+        except Exception:  # noqa: BLE001 — render fail-safe (see docstring)
+            return [], None
+
+    def _admin_placeholder(self, user_id: int):
+        """Per-admin placeholder policy for this user (admin × service,
+        falling back to the admin's "*" policy). Stored in settings KV
+        ``subscription_placeholders_by_admin``; fail-safe None."""
+        try:
+            from sqlalchemy import select
+
+            from app.persistence.models import UserModel
+            from app.platform import settings_kv
+
+            with self._sf() as s:
+                admin_id, service_id = s.execute(
+                    select(UserModel.admin_id, UserModel.service_id)
+                    .where(UserModel.id == user_id)).first() or (None, None)
+            if not admin_id:
+                return None
+            store = settings_kv.load(
+                self._sf, "subscription_placeholders_by_admin", {}) or {}
+            per_admin = store.get(str(admin_id)) or {}
+            policy = per_admin.get(str(service_id)) or per_admin.get("*")
+            return policy if isinstance(policy, dict) and policy else None
+        except Exception:  # noqa: BLE001 — render fail-safe
+            return None
+
     async def get_subscription_context(self, user_id: int):
         record = await self.get_user_record(user_id)
         if record is None:
             return None
-        pairs = await self.get_core_accounts(user_id)
         username = str(record["username"])
+        # Independent reads concurrently (speed pass).
+        pairs, extras, service_render = await asyncio.gather(
+            self.get_core_accounts(user_id),
+            asyncio.to_thread(_legacy_subscription_extras, username),
+            asyncio.to_thread(self._service_render, user_id))
         # enrich account identities for display
         for _, account in pairs:
             account.username = username
-        extras = await asyncio.to_thread(_legacy_subscription_extras, username)
         # Marzban's lifetime_used_traffic = current counter + every reset
         used = int(record["used_bytes"] or 0)
         lifetime = used + extras["reset_used_bytes"] if "reset_used_bytes" in extras else None
@@ -205,4 +272,10 @@ class SQLOnlineDataAdapter:
             sub_last_user_agent=extras.get("sub_last_user_agent"),
             app_username=record.get("app_username"),
         )
-        return SubscriptionContext(user=view, accounts=pairs)
+        service_order, placeholder_json = service_render
+        return SubscriptionContext(
+            user=view, accounts=pairs,
+            service_order=service_order,
+            service_placeholder_settings=placeholder_json,
+            admin_placeholder_settings=await asyncio.to_thread(
+                self._admin_placeholder, user_id))

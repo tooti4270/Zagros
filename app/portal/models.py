@@ -99,6 +99,22 @@ class PortalSettings(BaseModel):
     # Selection is by name only — the renderer resolves it inside the managed
     # directory, so a settings value can never reach outside it.
     subscription_template: str | None = None
+    # Expired/limited/disabled placeholder (Rebecca parity): instead of an
+    # empty subscription the client receives ONE clearly-named dummy config
+    # whose remark is rendered live with the host variables ({USERNAME},
+    # {DATA_LEFT}, {DAYS_LEFT}, {JALALI_EXPIRE_DATE}, {STATUS_EMOJI}…).
+    # A service's subscription_placeholder_settings JSON and a per-admin
+    # override may replace these per key (see PortalService).
+    subscription_placeholder_enabled: bool = True
+    expired_remark: str = Field(
+        default="⌛️ اشتراک {USERNAME} منقضی شده | حجم باقی‌مانده {DATA_LEFT} | انقضا {JALALI_EXPIRE_DATE}",
+        max_length=255)
+    limited_remark: str = Field(
+        default="🪫 حجم اشتراک {USERNAME} تمام شده | مصرف {DATA_USAGE} از {DATA_LIMIT} | انقضا {JALALI_EXPIRE_DATE}",
+        max_length=255)
+    disabled_remark: str = Field(
+        default="❌ اشتراک {USERNAME} غیرفعال شده | وضعیت {STATUS_TEXT}",
+        max_length=255)
 
     def public_base_url(self) -> str | None:
         if self.public_domain:
@@ -183,6 +199,12 @@ class PortalSettings(BaseModel):
             "tls_certificate_id": certificate,
             "listen_address": self.listen_address.strip(),
             "qr_base_url": qr_base,
+            "expired_remark": (self.expired_remark or "").strip()
+                or "⌛️ اشتراک {USERNAME} منقضی شده",
+            "limited_remark": (self.limited_remark or "").strip()
+                or "🪫 حجم اشتراک {USERNAME} تمام شده",
+            "disabled_remark": (self.disabled_remark or "").strip()
+                or "❌ اشتراک {USERNAME} غیرفعال شده",
             "public_scheme": scheme,
         })
 

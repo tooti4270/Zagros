@@ -33,10 +33,28 @@ _SSHD_SESSION = re.compile(
 
 
 def sanitize_username(account_id: str) -> str:
-    """Map a panel account id to a safe, panel-namespaced unix username."""
+    """Map a panel account id to a safe, panel-namespaced unix username.
+
+    Bug hunt §3 H2 (revised after the D-wave gate): the fold itself
+    (case/punctuation → ``-``) is the DEPLOYED naming scheme — every
+    live unix account follows it (``1.alice`` → ``zg-1-alice``) — and
+    over the panel's minted id space (``{user_id}.{username}.{protocol}``
+    with case-insensitively-unique usernames) the numeric prefix keeps
+    folded names distinct. The one step that provably erases a
+    distinguishing suffix is TRUNCATION at 32 chars, so only there is
+    the name made injective: a short hash of the full original id is
+    appended. Any residual collision from a foreign id shape is caught
+    loudly at provision time by the driver (``_check_unix_name_free``)
+    instead of silently merging two accounts into one unix user.
+    """
+    import hashlib
+
     clean = re.sub(r"[^a-z0-9_\-]", "-", account_id.lower())
     candidate = clean if clean.startswith("zg-") else "zg-" + clean
-    candidate = candidate[:32]
+    if len(candidate) > 32:
+        digest = hashlib.sha256(account_id.encode("utf-8")).hexdigest()[:8]
+        base = candidate[: 32 - 1 - len(digest)].rstrip("-") or "zg"
+        candidate = f"{base}-{digest}"
     if not _SAFE_USER.match(candidate):
         raise ValueError(f"cannot derive a safe unix username from '{account_id}'")
     return candidate

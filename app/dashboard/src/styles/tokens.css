@@ -4,41 +4,60 @@
 
 /* ---------------------------------------------------------------------------
    Zagros design tokens — one source of truth for both themes.
-   Identity: deep graphite surfaces + cyan-teal "glacier" brand, tuned for
-   dense ops UIs. PasarGuard-inspired *pattern language*, original palette.
+   Identity (the operator-approved skin, Dec 2026): blue-dominant + banjani
+   (eggplant) accent over a solid very dark navy background. The live
+   aurora/particles were removed at the operator's request — concentration
+   first. Skeleton/layout unchanged — skin only. Light theme calm.
 --------------------------------------------------------------------------- */
 :root {
-  --brand: #17b8d8;
-  --brand-strong: #0e9dbd;
-  --brand-soft: rgb(23 184 216 / 0.14);
-  --brand-content: #04151c;
+  --brand: #4a95ff;
+  --brand-strong: #2f7bf6;
+  --brand-soft: rgb(74 149 255 / 0.18);
+  --brand-content: #ffffff;
+  /* banjani (eggplant) = secondary accent: selected states, highlights */
+  --banjani: #c08fd8;
+  --banjani-strong: #9b5bb5;
+  --banjani-deep: #4a235a;
+  --banjani-soft: rgb(155 91 181 / 0.22);
+  /* chart series — each line its own colour, never all blue */
+  --chart-down: #4a95ff;
+  --chart-up: #e06fc0;
+  --chart-total: #2dd4bf;
+  --chart-4: #ffb020;
+  --brand-grad: linear-gradient(135deg, #38bdf8 0%, #2563eb 58%, #4a235a 125%);
 
-  --ok: #22c55e;
-  --ok-soft: rgb(34 197 94 / 0.14);
-  --warn: #f59e0b;
-  --warn-soft: rgb(245 158 11 / 0.16);
-  --danger: #ef4444;
-  --danger-soft: rgb(239 68 68 / 0.14);
-  --info: #60a5fa;
-  --info-soft: rgb(96 165 250 / 0.14);
+  --ok: #2fdc8f;
+  --ok-soft: rgb(47 220 143 / 0.16);
+  --warn: #ffb020;
+  --warn-soft: rgb(255 176 32 / 0.17);
+  --danger: #ff5c7a;
+  --danger-soft: rgb(255 92 122 / 0.16);
+  --info: #38c8f8;
+  --info-soft: rgb(56 200 248 / 0.16);
 }
 
 html.dark {
   color-scheme: dark;
-  --surface: #0b0f14;
-  --surface-1: #10161e;
-  --surface-2: #151d27;
-  --surface-3: #1b2530;
-  --border: #232e3b;
-  --border-strong: #314052;
-  --content: #e7eef6;
-  --content-2: #9fb0c2;
-  --content-3: #64748b;
+  /* Calm layering: background is the darkest solid navy; cards/tabs
+     sit ONE shade lighter with hairline borders, so layers separate
+     by lightness alone — no glow, no motion behind the work. */
+  --surface: #060d1f;
+  --surface-1: #0b1730;
+  --surface-2: #0f1f40;
+  --surface-3: #16294f;
+  --border: rgb(120 160 220 / 0.16);
+  --border-strong: rgb(147 190 240 / 0.34);
+  --content: #f2f6ff;
+  --content-2: #c3d2f2;
+  --content-3: #9db1da;
 }
 
 html.light, html:not(.dark) {
   color-scheme: light;
-  --surface: #f4f6f9;
+  --brand: #1d6fe0;
+  --brand-strong: #185cb8;
+  --brand-soft: rgb(29 111 224 / 0.12);
+  --surface: #eef3fc;
   --surface-1: #ffffff;
   --surface-2: #eef2f7;
   --surface-3: #e4eaf2;
@@ -75,12 +94,16 @@ html.light, html:not(.dark) {
 
 @layer components {
   .glass {
-    background: color-mix(in srgb, var(--surface-1) 78%, transparent);
-    backdrop-filter: blur(14px) saturate(1.35);
-    -webkit-backdrop-filter: blur(14px) saturate(1.35);
+    /* sidebar/header: solid card-layer navy, no blur */
+    background: var(--surface-1);
   }
+  html.light .glass { background: rgb(255 255 255 / 0.92); }
   .card {
-    @apply rounded-2xl border bg-surface-1 shadow-card;
+    @apply rounded-2xl border bg-surface-1;
+    box-shadow: 0 10px 28px -16px rgb(0 0 0 / 0.7);
+  }
+  html.light .card {
+    box-shadow: 0 1px 2px rgb(20 40 90 / 0.06), 0 8px 24px -12px rgb(20 40 90 / 0.18);
   }
   .skeleton {
     @apply relative overflow-hidden rounded-md bg-surface-3;
@@ -121,4 +144,49 @@ input[type="checkbox"] {
   width: 1.05rem;
   height: 1.05rem;
   accent-color: var(--brand, #22d3ee);
+}
+
+/* ---------------------------------------------------------------------------
+   Background (dark skin): solid very dark navy, static. No aurora,
+   no particles, no vignette — the operator found the motion distracting.
+--------------------------------------------------------------------------- */
+.live-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background: #060d1f;
+}
+.live-bg-light {
+  background: linear-gradient(160deg, #f2f7ff 0%, #eef3fc 55%, #f3eefc 100%);
+}
+
+/* Primary brand surfaces carry the blue -> banjani gradient (dark skin).
+   Unlayered on purpose: wins over the bg-brand utility. */
+html.dark .bg-brand {
+  background-image: var(--brand-grad);
+  box-shadow: 0 6px 20px -6px rgb(37 99 235 / 0.65), inset 0 1px 0 rgb(255 255 255 / 0.3);
+}
+html.dark .bg-brand:hover { filter: brightness(1.1); }
+
+/* Dialogs/drawers/menus: solid card-layer navy. */
+html.dark [role="dialog"] .bg-surface-1,
+html.dark .shadow-pop.bg-surface-1 {
+  background-color: var(--surface-1);
+  box-shadow: 0 24px 60px -18px rgb(2 10 40 / 0.8);
+}
+
+/* ---- colour roles in practice (dark) ---------------------------------- */
+/* table rows: hover lifts to surface-2 with a banjani edge */
+html.dark tbody tr { transition: background-color 120ms ease; }
+html.dark tbody tr:hover { background-color: var(--surface-2); }
+/* inputs: blue focus ring, clearly visible on solid surfaces */
+html.dark input:focus, html.dark select:focus, html.dark textarea:focus {
+  box-shadow: 0 0 0 3px rgb(74 149 255 / 0.28);
+}
+/* selected chips/tabs (aria-selected / data-state) go banjani, not blue */
+html.dark [aria-selected="true"] {
+  background-color: var(--banjani-soft) !important;
+  color: var(--banjani) !important;
 }

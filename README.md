@@ -7,7 +7,6 @@
 A multi-core VPN control panel that runs your cores on this host — and on as many nodes as you add.
 
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Docker](https://img.shields.io/badge/docker-ghcr.io%2Fzagrosgm%2Fzagros-2496ED?logo=docker&logoColor=white)](https://github.com/ZagrosGM/Zagros/pkgs/container/zagros)
 [![Docs](https://img.shields.io/badge/docs-zagros--docs-success)](https://github.com/ZagrosGM/zagros-docs)
 [![Cores](https://img.shields.io/badge/cores-7-orange)](#supported-cores)
 
@@ -16,6 +15,18 @@ A multi-core VPN control panel that runs your cores on this host — and on as m
 </div>
 
 ---
+
+> **About this fork:** this repository is a fork of
+> [ZagrosGM/Zagros](https://github.com/ZagrosGM/Zagros) (itself a fork of
+> [Marzban](https://github.com/Gozargah/Marzban)), extended with additional
+> cores, a sales panel and a companion-app API. It is free software under the
+> **GNU AGPL-3.0** — see [LICENSE](LICENSE) and
+> [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Original copyright and
+> attribution notices are preserved.
+>
+> Large prebuilt core binaries are not stored in git; cores download their
+> pinned official upstream binaries at install time (see each core's
+> `MANIFEST.md` for provenance and checksums).
 
 ## What Zagros is
 
@@ -115,63 +126,23 @@ start, meter and uninstall mean the same thing regardless of the engine undernea
 
 ## Installation
 
-One command. Pick the line that matches the database you want — everything else is provisioned for
-you, including Docker if it is missing.
-
-> **Requirements:** a fresh 64-bit Linux VPS (Ubuntu 22.04+ / Debian 12+ recommended), root access,
-> and 1 GB RAM or more.
-
-### SQLite — the default, best for small deployments
+Build from source (Docker required):
 
 ```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/main/zagros.sh)" -- install
+git clone https://github.com/tooti4270/Zagros.git
+cd Zagros
+cp .env.example .env   # edit .env first
+docker build -t zagros:local .
+docker compose up -d   # set image: zagros:local in docker-compose.yml
 ```
 
-### MySQL
+Then open **`http://<server-ip>:8000/dashboard/`** and create your first admin
+inside the container. Put the panel behind TLS before using it for anything
+real.
 
-```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/main/zagros.sh)" -- install --database mysql
-```
-
-### MariaDB
-
-```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/main/zagros.sh)" -- install --database mariadb
-```
-
-### PostgreSQL
-
-```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/main/zagros.sh)" -- install --database postgresql
-```
-
-When it finishes, open **`http://<server-ip>:8000/dashboard/`** and create your first admin:
-
-```bash
-sudo zagros advanced create-admin --sudo
-```
-
-> Put the panel behind TLS before you use it for anything real — see
-> [TLS for the panel](https://github.com/ZagrosGM/zagros-docs/blob/main/examples/panel-tls.md).
-
-### Adding a node
-
-On the new server:
-
-```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/main/install-node.sh)"
-```
-
-Then in the panel: **Nodes → the node you created → Connect**, and confirm the fingerprint the
-installer printed.
-
-### Updating
-
-```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/main/zagros.sh)" -- update
-```
-
-The update takes a backup first and rolls itself back if the health check fails.
+> The one-command installer in the upstream
+> [ZagrosGM/Zagros](https://github.com/ZagrosGM/Zagros) project installs the
+> upstream image, not this fork.
 
 ---
 

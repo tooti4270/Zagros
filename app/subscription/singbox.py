@@ -292,6 +292,18 @@ class SingBoxConfiguration(str):
         if net in ("kcp", "splithttp", "xhttp") or (net == "quic" and inbound["header_type"] != "none"):
             return
 
+        # sing-box has no naive outbound type — the account is delivered
+        # as the raw naive+https link in the link-list format instead of
+        # an outbound this JSON could never validate.
+        if inbound["protocol"] in ("naive", "masque"):
+            return
+
+        # Upstream sing-box has neither VLESS Encryption nor XDRIVE
+        # (only the hiddify fork does) — skip honestly instead of
+        # emitting an outbound that can never authenticate.
+        if net == "xdrive" or inbound.get("vless_encryption"):
+            return
+
         if net in ("grpc", "gun"):
             path = get_grpc_gun(path)
 
@@ -302,7 +314,8 @@ class SingBoxConfiguration(str):
 
         outbound = self.make_outbound(
             remark=remark,
-            type=inbound['protocol'],
+            type=("hysteria2" if inbound['protocol'] == 'hysteria'
+                  else inbound['protocol']),
             address=address,
             port=inbound['port'],
             net=net,
@@ -332,5 +345,9 @@ class SingBoxConfiguration(str):
         elif inbound['protocol'] == 'shadowsocks':
             outbound['password'] = settings['password']
             outbound['method'] = settings['method']
+
+        elif inbound['protocol'] == 'hysteria':
+            outbound['password'] = settings['password']
+            outbound.pop('multiplex', None)
 
         self.add_outbound(outbound)

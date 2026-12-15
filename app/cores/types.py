@@ -121,6 +121,11 @@ class CoreMetadata(BaseModel):
     #: intentional stop+cleanup operation rather than a request to restart an
     #: empty process.
     stop_when_no_inbounds: bool = False
+    #: Protocols whose inbounds are site-to-site / service-level and take
+    #: NO per-user accounts (e.g. GRE). Provisioning must never create an
+    #: account for them and default grants must not include their tags —
+    #: a plain user creation must not fail because such an inbound exists.
+    accountless_protocols: set[str] = Field(default_factory=set)
 
 
 class CoreMetrics(BaseModel):
@@ -220,6 +225,22 @@ class ListenerClaim(BaseModel):
     address: str = "0.0.0.0"
     port: int = Field(ge=1, le=65535)
     label: str
+
+    def conflicts_with(self, other: "ListenerClaim") -> bool:
+        """True when both claims would bind the same host socket.
+
+        Same port + same transport + overlapping listen address; the
+        wildcard addresses (``0.0.0.0`` / ``::`` / ``*``) overlap every
+        address of their family — the same rule the panel's network
+        settings conflict display has always used.
+        """
+        if self.port != other.port:
+            return False
+        if self.transport.lower() != other.transport.lower():
+            return False
+        wildcards = {"0.0.0.0", "::", "*", ""}
+        a, b = (self.address or "").strip(), (other.address or "").strip()
+        return a in wildcards or b in wildcards or a == b
 
 
 class ChainEndpoint(BaseModel):

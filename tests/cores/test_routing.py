@@ -63,12 +63,10 @@ async def _setup() -> tuple[RoutingEngine, CoreManager, FakeXrayBackend, FakeSin
 
 
 def test_rule_validation() -> None:
-    # empty matcher
-    try:
-        RoutingRule(name="empty", matcher=RuleMatcher(), action=RuleAction.BLOCK)
-        raise AssertionError("empty matcher must be rejected")
-    except ValueError:
-        pass
+    # empty matcher = deliberate catch-all (help-batch2): must save
+    catch_all = RoutingRule(name="empty", matcher=RuleMatcher(),
+                            action=RuleAction.BLOCK)
+    assert catch_all.matcher.is_empty()
     # route_to needs an outbound
     try:
         RoutingRule(name="rt", matcher=RuleMatcher(domains=["a.com"]), action=RuleAction.ROUTE_TO)

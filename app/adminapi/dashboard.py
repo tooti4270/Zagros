@@ -75,7 +75,15 @@ class DashboardSnapshot(BaseModel):
     users_total: int
     users_online: int
     users_active: int = 0
+    # Rebecca-parity item 5: the status counters + traffic split the
+    # dashboard's first page shows (all exclude soft-deleted users).
+    users_on_hold: int = 0
+    users_limited: int = 0
+    users_expired: int = 0
+    users_disabled: int = 0
     usage_total_bytes: int
+    usage_upload_bytes: int = 0
+    usage_download_bytes: int = 0
     usage_by_core: list[LiveUsageGauge] = Field(default_factory=list)
     cores: list[CoreHealthView] = Field(default_factory=list)
     nodes: list[NodeHealthView] = Field(default_factory=list)
@@ -163,9 +171,18 @@ class DashboardService:
             )
             for s in statuses
         ]
-        totals = await self._users.user_totals()
-        usage_map = await self._usage.usage_by_core()
-        nodes = await self._nodes.node_states() if self._nodes else []
+        # Independent reads concurrently (speed pass); core statuses
+        # themselves come from the manager's probe cache.
+        import asyncio
+
+        async def _nodes():
+            return await self._nodes.node_states() if self._nodes else []
+
+        totals, usage_map, nodes, quota = await asyncio.gather(
+            self._users.user_totals(), self._usage.usage_by_core(),
+            _nodes(),
+            self._users.quota_alerts(ratio=self._ratio,
+                                     limit=self._limit))
 
         devices_active = 0
         if self._devices is not None:
@@ -201,9 +218,7 @@ class DashboardService:
                 alerts.append(Alert(severity=AlertSeverity.WARNING,
                                     code="node.offline", target=node.name,
                                     message=f"Node '{node.name}' is {node.status}"))
-        alerts.extend(await self._users.quota_alerts(
-            ratio=self._ratio, limit=self._limit
-        ))
+        alerts.extend(quota)
         severity_order = {AlertSeverity.CRITICAL: 0, AlertSeverity.WARNING: 1,
                           AlertSeverity.INFO: 2}
         alerts.sort(key=lambda a: severity_order[a.severity])
@@ -213,7 +228,13 @@ class DashboardService:
             users_total=totals.get("total", 0),
             users_online=totals.get("online", 0),
             users_active=totals.get("active", 0),
+            users_on_hold=totals.get("on_hold", 0),
+            users_limited=totals.get("limited", 0),
+            users_expired=totals.get("expired", 0),
+            users_disabled=totals.get("disabled", 0),
             usage_total_bytes=sum(up + down for up, down in usage_map.values()),
+            usage_upload_bytes=sum(up for up, _down in usage_map.values()),
+            usage_download_bytes=sum(down for _up, down in usage_map.values()),
             usage_by_core=[LiveUsageGauge(core_id=c, uplink_bytes=up, downlink_bytes=down)
                            for c, (up, down) in sorted(usage_map.items())],
             cores=core_views,

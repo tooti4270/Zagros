@@ -23,6 +23,7 @@ Resolution order:
 """
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -117,17 +118,83 @@ def link_shape(*, force: bool = False) -> dict[str, Any]:
     return shape
 
 
-def subscription_url(token: str) -> str:
+def subscription_url(token: str, admin_username: str | None = None) -> str:
     """The public subscription URL for *token* (absolute when the panel knows
-    its public identity, else the relative canonical path)."""
+    its public identity, else the relative canonical path).
+
+    Rebecca per-admin subscription domain: when the owning admin has a
+    dedicated base URL configured (Operator Tools → دامنه اشتراک هر ادمین),
+    their users' links are handed out on that domain instead."""
     import secrets
 
     shape = link_shape()
     path = f"/{shape['path']}/{token}"
     base = shape["base"]
+    if admin_username:
+        try:
+            from app.platform.rebecca_gaps import admin_domain_for
+            dedicated = admin_domain_for(_runtime(), admin_username)
+            if dedicated:
+                base = dedicated.rstrip("/")
+        except Exception:  # noqa: BLE001 - never break a user response
+            pass
     if not base:
         return path
     if "*" in base:
         # legacy wildcard prefix: a random label per link (Marzban behaviour)
         base = base.replace("*", secrets.token_hex(8))
     return f"{base}{path}"
+
+
+def effective_settings_for_service(runtime, service_json: str | None) -> dict:
+    """S-8 (seam map §1.6): a service's ``subscription_placeholder_settings``
+    JSON merged OVER the global subscription settings, per key — a key
+    present in the service JSON wins; absent keys fall back to the
+    global value. Non-service users see the global settings only (the
+    caller passes ``None``). The render integration is Block C (C-8);
+    this merge is the single implementation of the rule."""
+    settings = _read_portal_settings(runtime) if runtime is not None else None
+    merged: dict[str, Any] = {}
+    if settings is not None:
+        merged = settings.model_dump()
+    if service_json:
+        try:
+            overrides = json.loads(service_json)
+        except (TypeError, ValueError):
+            overrides = None
+        if isinstance(overrides, dict):
+            merged.update(overrides)
+    return merged
+
+
+def apply_service_overrides(settings, service_json: str | None):
+    """C-8 render integration: ``PortalSettings`` + a service's S-8
+    placeholder JSON → the effective settings for a member's render.
+
+    Only keys that exist on ``PortalSettings`` are honoured; the merged
+    document is re-validated and normalized. Fail-safe by contract: a
+    malformed JSON, an unknown shape, or a value the model rejects all
+    return the GLOBAL settings unchanged — a broken service document
+    must never break a member's subscription.
+    """
+    if settings is None or not service_json:
+        return settings
+    try:
+        overrides = json.loads(service_json)
+        if not isinstance(overrides, dict):
+            return settings
+        allowed = set(type(settings).model_fields)
+        merged = settings.model_dump()
+        # Rebecca placeholder policy spelling -> portal field
+        if "enabled" in overrides:
+            overrides = {**overrides,
+                         "subscription_placeholder_enabled":
+                             bool(overrides["enabled"])}
+        for key, value in overrides.items():
+            if key in allowed:
+                merged[key] = value
+        return type(settings).model_validate(merged).normalize()
+    except Exception:  # noqa: BLE001 — fail-safe (see docstring)
+        logger.warning("invalid service placeholder settings; "
+                       "using global portal settings", exc_info=True)
+        return settings

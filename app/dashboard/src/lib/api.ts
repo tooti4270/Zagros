@@ -38,7 +38,16 @@ function detailMessage(data: unknown, status: number): string {
   const detail = (data as { detail?: unknown })?.detail;
   return typeof detail === "string" ? detail
     : Array.isArray(detail) ? detail.map((d: { msg?: string }) => d.msg).join("; ")
-    : `request failed (${status})`;
+    : detail && typeof detail === "object" && typeof (detail as { message?: unknown }).message === "string"
+      ? (detail as { message: string }).message
+      : `request failed (${status})`;
+}
+
+/** Machine-readable error code from a structured detail ({code, message}). */
+export function errorCode(err: unknown): string | null {
+  if (!(err instanceof ApiError)) return null;
+  const detail = (err.payload as { detail?: { code?: unknown } } | undefined)?.detail;
+  return typeof detail?.code === "string" ? detail.code : null;
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -113,6 +122,11 @@ export const api = {
       body: body === undefined ? undefined : (body instanceof FormData ? body : JSON.stringify(body)),
     }),
   delete: <T>(path: string) => request<T>(path, { method: "DELETE" }),
+  del: <T>(path: string, body?: unknown) =>
+    request<T>(path, {
+      method: "DELETE",
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }),
   form: <T>(path: string, form: Record<string, string>) =>
     request<T>(path, {
       method: "POST",
@@ -122,15 +136,19 @@ export const api = {
 };
 
 export const auth = {
-  async login(username: string, password: string): Promise<void> {
+  async login(username: string, password: string, totpCode?: string): Promise<{ totpEnrollmentRequired: boolean }> {
     // A stale token from a previous session must not ride along on the
     // sign-in request, and nothing issued before this moment may touch the
     // new session (see sessionGeneration).
     setToken("");
     bumpSession();
-    const t = await api.form<{ access_token: string }>(LOGIN_PATH, { username, password });
+    const t = await api.form<{ access_token: string; totp_enrollment_required?: boolean }>(
+      LOGIN_PATH,
+      { username, password, ...(totpCode ? { totp_code: totpCode } : {}) },
+    );
     setToken(t.access_token);
     bumpSession();
+    return { totpEnrollmentRequired: Boolean(t.totp_enrollment_required) };
   },
   logout(): void { setToken(""); bumpSession(); },
 };

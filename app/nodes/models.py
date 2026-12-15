@@ -56,7 +56,21 @@ class InstallerCommand(BaseModel):
     # Returned exactly once, at creation time. The panel stores only its
     # SHA-256 and can never show it again.
     registration_token: str | None = None
+    # The short form of the same command: the panel serves a bootstrap
+    # script (addressed by the token itself) that runs the real installer
+    # with the same arguments. Composed by the API layer, which knows the
+    # panel's public address; None when no live token exists.
+    bootstrap_command: str | None = None
+    # When the one-time token stops authorising automatic pairing.
+    token_expires_at: str | None = None
     notes: list[str] = Field(default_factory=list)
+    # Fast path facts for the dashboard steps: the prebuilt pinned agent
+    # image the panel serves (no compile on the node), and the two TCP
+    # ports the operator must open in the cloud firewall before pasting
+    # the one command.
+    agent_image: str | None = None
+    prebuilt_image: bool = False
+    firewall_ports: list[int] = Field(default_factory=list)
 
 
 class Discovery(BaseModel):
@@ -130,7 +144,11 @@ class NodeView(BaseModel):
     add_as_new_host: bool
     agent_type: str
     agent_identity: str | None = None
+    # Deadline of the live one-time registration token (pending nodes);
+    # None once paired or when the token carries no recorded deadline.
+    registration_token_expires_at: str | None = None
     certificate_fingerprint: str | None = None
+    expected_certificate_fingerprint: str | None = None
     agent_version: str | None = None
     last_seen: str | None = None
     last_error: str | None = None
@@ -156,3 +174,24 @@ class SyncResult(BaseModel):
     # f-noderouting-2 (phase A): the outcome of the policy push — applied /
     # unsupported per rule, or the honest reason nothing was pushed.
     policy: dict[str, Any] | None = None
+
+
+class PairingStatus(BaseModel):
+    """Live, plain-language pairing state for the dashboard.
+
+    ``stage`` is machine-readable; ``message_fa``/``hint_fa`` are what the
+    operator actually reads — a stuck node must say WHY in plain Persian
+    and what to do next, never just show a raw socket error.
+    """
+
+    node_id: int
+    stage: str  # paired|agent_up|waiting_install|token_expired|cert_mismatch|not_waiting|error
+    status: str
+    reachable: bool
+    message_fa: str
+    hint_fa: str
+    firewall_ports: list[int] = Field(default_factory=list)
+    token_expires_at: str | None = None
+    agent_version: str | None = None
+    last_error: str | None = None
+    checked_at: str | None = None

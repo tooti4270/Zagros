@@ -163,4 +163,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     # Monitoring history and accounting rollups are intentionally retained.
     # Dropping them would destroy real operational/accounting data.
-    pass
+    raise RuntimeError(
+        "downgrade unsupported: this revision is intentionally "
+        "non-destructive (see above) — refusing to report a "
+        "successful downgrade that changes nothing (§4 L8)")
+

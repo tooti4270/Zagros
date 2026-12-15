@@ -20,20 +20,21 @@ oblivion, so the UI can say *why* a node is stuck.
 """
 from __future__ import annotations
 
-import asyncio
 import threading
 import time
 
 from app import logger, scheduler
+from app.utils import job_loop
 from app.nodes.service import native_nodes, reconnect, sync_node
 
 # Short enough that a node finishing its install shows up while the operator is
 # still looking at the page; long enough to stay out of the way.
-_SWEEP_SECONDS = 45
+_SWEEP_SECONDS = 15
 # Heartbeat healthy nodes on a slower cadence: that is a liveness proof, not a
 # poll loop, and every call is a signed round-trip to another machine.
-_HEALTH_EVERY_CYCLES = 8
-# Backoff for nodes that keep failing: 45s → 90s → 3m → 5m (then 5m).
+_HEALTH_EVERY_CYCLES = 24  # 15s x 24 = same ~6 min heartbeat cadence
+# Backoff for paired nodes that keep failing: 45s → 90s → 3m → 5m.
+# Unpaired nodes are retried every 15s sweep — the operator is watching.
 _BACKOFF = (45.0, 90.0, 180.0, 300.0)
 
 _lock = threading.Lock()
@@ -54,11 +55,14 @@ def _reconcile_node(runtime, node_id: int, name: str) -> None:
     with _lock:
         if now < _reconciled_at.get(node_id, 0.0):
             return
-        _reconciled_at[node_id] = now
+        # §2 M6: store the cooldown DEADLINE — storing `now` made the
+        # guard above compare against a past instant, so the cooldown
+        # never actually suppressed a re-sync.
+        _reconciled_at[node_id] = now + _RECONCILE_COOLDOWN
 
     def _run() -> None:
         try:
-            asyncio.run(sync_node(runtime, node_id))
+            job_loop.run(sync_node(runtime, node_id))
         except Exception as exc:  # noqa: BLE001 — never crash the sweep
             logger.warning("node '%s' reconcile sync failed: %s", name, exc)
 
@@ -142,7 +146,7 @@ def node_reconnect() -> None:
     if runtime is None:
         return
     try:
-        stats = asyncio.run(_sweep(runtime))
+        stats = job_loop.run(_sweep(runtime))
     except Exception as exc:  # noqa: BLE001
         logger.warning("node reconnect sweep failed: %s", exc)
         return

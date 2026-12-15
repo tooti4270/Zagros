@@ -1,3 +1,5 @@
+import logging
+import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -18,6 +20,8 @@ from config import (
 )
 from xray_api import XRay as XRayAPI
 from xray_api import exc as xray_exc
+
+logger = logging.getLogger(__name__)
 
 
 def safe_execute(db: Session, stmt, params=None):
@@ -40,8 +44,27 @@ def safe_execute(db: Session, stmt, params=None):
                 raise err
 
     else:
-        db.connection().execute(stmt, params)
-        db.commit()
+        # §2 M8: the counters this writes were already RESET at read
+        # time in Xray — a transient SQLite lock here (the recorder,
+        # the review job and the API all write concurrently) used to
+        # lose the interval's bytes permanently. Retry transient lock
+        # contention with backoff before giving up; anything else
+        # still raises immediately.
+        from sqlalchemy.exc import OperationalError as _SAOperationalError
+
+        delays = (0.25, 0.5, 1.0)
+        for attempt in range(len(delays) + 1):
+            try:
+                db.connection().execute(stmt, params)
+                db.commit()
+                return
+            except _SAOperationalError as err:
+                message = str(err).lower()
+                transient = "locked" in message or "deadlock" in message
+                if not transient or attempt == len(delays):
+                    raise
+                db.rollback()
+                time.sleep(delays[attempt])
 
 
 def record_user_stats(params: list, node_id: Union[int, None],
@@ -178,6 +201,19 @@ def record_user_usages():
 
 
 def record_node_usages():
+    # §2 M8: never let a write failure vanish into APScheduler's
+    # generic log — the Xray counters were already reset at read time,
+    # so a lost batch is lost traffic; say so, with the totals.
+    try:
+        _record_node_usages()
+    except Exception:  # noqa: BLE001 — job boundary: log, don't crash
+        logger.exception(
+            "record_node_usages failed — this interval's node/system "
+            "totals could not be persisted (Xray counters were already "
+            "reset at read time)")
+
+
+def _record_node_usages():
     api_instances = {None: xray.api}
     with ThreadPoolExecutor(max_workers=10) as executor:
         futures = {node_id: executor.submit(get_outbounds_stats, api) for node_id, api in api_instances.items()}

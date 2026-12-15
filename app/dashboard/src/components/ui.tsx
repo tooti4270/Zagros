@@ -62,6 +62,7 @@ const tones = {
   danger: "bg-danger-soft text-danger",
   info: "bg-info-soft text-info",
   brand: "bg-brand-soft text-brand",
+  banjani: "bg-banjani-soft text-banjani",
   muted: "bg-surface-3 text-content-2",
 } as const;
 export function Badge({ tone = "muted", children, dot }: { tone?: keyof typeof tones; children: ReactNode; dot?: boolean }) {
@@ -209,10 +210,19 @@ export function StatusDot({ tone, pulse }: { tone: "ok" | "warn" | "danger" | "m
 }
 
 export function Progress({ value, tone = "brand", className }: { value: number; tone?: "brand" | "ok" | "warn" | "danger"; className?: string }) {
-  const colors = { brand: "bg-brand", ok: "bg-ok", warn: "bg-warn", danger: "bg-danger" };
+  const pct = Math.min(100, Math.max(0, value));
+  // Usage bars change colour as they fill: blue -> banjani -> amber -> red.
+  const fill =
+    tone !== "brand"
+      ? { ok: "var(--ok)", warn: "var(--warn)", danger: "var(--danger)" }[tone]
+      : pct >= 90
+        ? "linear-gradient(90deg, var(--warn), var(--danger))"
+        : pct >= 70
+          ? "linear-gradient(90deg, var(--brand), var(--warn))"
+          : "linear-gradient(90deg, var(--brand), var(--banjani-strong))";
   return (
     <div className={cn("h-1.5 w-full overflow-hidden rounded-full bg-surface-3", className)}>
-      <div className={cn("h-full rounded-full transition-all", colors[tone])} style={{ width: `${Math.min(100, Math.max(0, value))}%` }} />
+      <div className="h-full rounded-full transition-all" style={{ width: `${pct}%`, background: fill }} />
     </div>
   );
 }
@@ -244,7 +254,7 @@ export function Tabs({ tabs, active, onChange }: { tabs: { id: string; label: Re
           onClick={() => onChange(t.id)}
           className={cn(
             "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3.5 py-1.5 text-xs font-medium transition-colors",
-            active === t.id ? "bg-brand-soft text-brand" : "text-content-2 hover:text-content",
+            active === t.id ? "bg-banjani-soft text-banjani" : "text-content-2 hover:text-content",
           )}
         >
           {t.icon}{t.label}

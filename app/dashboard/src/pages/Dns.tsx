@@ -71,8 +71,10 @@ export default function Dns() {
       setModel({
         servers,
         disable_cache: Boolean(d.disable_cache ?? d.disableCache ?? false),
-        fallback: "",
-        strategy: String(d.strategy ?? d.query_strategy ?? "prefer_ipv4"),
+        // help-batch2: the fallback resolver is the LAST resolver in the
+        // saved list — it round-trips instead of vanishing on save.
+        fallback: servers.length ? servers[servers.length - 1].address : "",
+        strategy: String(d.strategy ?? d.queryStrategy ?? d.query_strategy ?? "prefer_ipv4"),
       });
       setDirty(false);
     } catch { setModel(TEMPLATES.clean); }
@@ -81,10 +83,39 @@ export default function Dns() {
   const save = useMutation({
     mutationFn: async () => {
       if (!model) return;
-      const doc = model.servers.some((s) => s.domains)
-        ? { servers: model.servers.map((s) => s.domains ? { address: s.address, domains: s.domains.split(",").map((x) => x.trim()).filter(Boolean) } : s.address), disable_cache: model.disable_cache, strategy: model.strategy }
-        : { servers: model.servers.map((s) => s.address), disable_cache: model.disable_cache, strategy: model.strategy };
-      const ops = [{ op: "replace", path: "/dns", value: doc }];
+      // help-batch2: (1) fallback resolver is saved as the LAST server;
+      // (2) unknown/hand-edited keys of the existing dns section are
+      // preserved — saving merges instead of replacing the whole section.
+      const fb = model.fallback.trim();
+      const servers = model.servers.filter((x) => x.address.trim());
+      if (fb) {
+        const existing = servers.findIndex((x) => x.address.trim() === fb);
+        if (existing >= 0) servers.push(servers.splice(existing, 1)[0]);
+        else servers.push({ address: fb });
+      }
+      let existingDns: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(raw.data?.json ?? "{}") as { dns?: Record<string, unknown> };
+        if (parsed.dns && typeof parsed.dns === "object") existingDns = parsed.dns;
+      } catch { /* fresh section */ }
+      const doc: Record<string, unknown> = {
+        ...existingDns,
+        servers: servers.some((x) => x.domains)
+          ? servers.map((x) => x.domains ? { address: x.address, domains: x.domains.split(",").map((v) => v.trim()).filter(Boolean) } : x.address)
+          : servers.map((x) => x.address),
+      };
+      // keep each core's native key names when they already exist
+      if ("disableCache" in existingDns) doc.disableCache = model.disable_cache;
+      else doc.disable_cache = model.disable_cache;
+      if ("queryStrategy" in existingDns) doc.queryStrategy = model.strategy;
+      else if ("query_strategy" in existingDns) doc.query_strategy = model.strategy;
+      else doc.strategy = model.strategy;
+      let hasDns = false;
+      try {
+        const parsed = JSON.parse(raw.data?.json ?? "{}") as { dns?: unknown };
+        hasDns = parsed.dns != null && typeof parsed.dns === "object";
+      } catch { /* fresh */ }
+      const ops = [{ op: hasDns ? "replace" : "add", path: "/dns", value: doc }];
       const preview = await api.post<{ valid: boolean; errors: string[] }>(`/zagros/studio/${effectiveCore}/preview`, { operations: ops });
       if (!preview.valid) throw new ApiError(422, preview.errors.join("; ") || "schema rejected the dns section");
       return api.post(`/zagros/studio/${effectiveCore}/apply`, { operations: ops });
@@ -148,7 +179,7 @@ export default function Dns() {
             </div>
 
             <div className="mt-5 grid gap-4 border-t border-border pt-4 sm:grid-cols-3">
-              <Field label={t("fallback resolver")} hint={t("used when all others time out")}>
+              <Field label={t("fallback resolver")} hint={t("batch2.fallbackHint")}>
                 <Input value={model.fallback} dir="ltr" placeholder="1.1.1.1"
                   onChange={(e) => { setModel({ ...model, fallback: e.target.value }); setDirty(true); }} />
               </Field>

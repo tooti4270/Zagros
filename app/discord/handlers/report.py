@@ -17,12 +17,16 @@ def send_webhooks(json_data, admin_webhook:str = None):
 
 
 def send_webhook(json_data, webhook):
-    result = requests.post(webhook, json=json_data)
-
+    # Bug hunt §4 H5: this post had NO timeout and sat outside any
+    # exception handling — a blackholed webhook stalled the calling API
+    # request for the OS TCP timeout, and ConnectionError/Timeout
+    # propagated to callers that swallowed them silently. Bound the wait
+    # and log delivery failures here.
     try:
+        result = requests.post(webhook, json=json_data, timeout=(3, 10))
         result.raise_for_status()
-    except requests.exceptions.HTTPError as err:
-        logger.error(err)
+    except requests.exceptions.RequestException as err:
+        logger.error("Discord webhook delivery failed: %s", err)
     else:
         logger.debug("Discord payload delivered successfully, code {}.".format(result.status_code))
 

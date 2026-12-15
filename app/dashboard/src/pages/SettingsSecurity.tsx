@@ -14,6 +14,8 @@ import { toast } from "../components/feedback";
 import { Badge, Button, Card, CardHeader, Field, Input, Skeleton, Switch } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { useT } from "../lib/i18n";
+import { ApiKeysCard, DomainSslCard, EnforcementCard, TotpCard } from "./SettingsSecurityExtra";
+import { AntiSpoofCard, AutoBanCard } from "./OverPanelCards";
 
 interface SecurityOverview {
   admin: { username: string };
@@ -131,6 +133,12 @@ export default function SettingsSecurity() {
 
   return (
     <div className="grid gap-4 lg:grid-cols-2">
+      <DomainSslCard />
+      <TotpCard />
+      <ApiKeysCard />
+      <EnforcementCard />
+      <div className="lg:col-span-2"><AutoBanCard /></div>
+      <AntiSpoofCard />
       <Card>
         <CardHeader
           title={<span className="inline-flex items-center gap-2"><KeyRound size={16} className="text-brand" />{t("settings.security.credentials")}</span>}

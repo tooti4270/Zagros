@@ -228,9 +228,20 @@ SUB_PROFILE_TITLE = config("SUB_PROFILE_TITLE", default="Subscription")
 DISCORD_WEBHOOK_URL = config("DISCORD_WEBHOOK_URL", default="")
 
 
-# Interval jobs, all values are in seconds
-JOB_CORE_HEALTH_CHECK_INTERVAL = config("JOB_CORE_HEALTH_CHECK_INTERVAL", cast=int, default=10)
-JOB_RECORD_NODE_USAGES_INTERVAL = config("JOB_RECORD_NODE_USAGES_INTERVAL", cast=int, default=30)
-JOB_RECORD_USER_USAGES_INTERVAL = config("JOB_RECORD_USER_USAGES_INTERVAL", cast=int, default=10)
-JOB_REVIEW_USERS_INTERVAL = config("JOB_REVIEW_USERS_INTERVAL", cast=int, default=10)
-JOB_SEND_NOTIFICATIONS_INTERVAL = config("JOB_SEND_NOTIFICATIONS_INTERVAL", cast=int, default=30)
+# Interval jobs, all values are in seconds.
+#
+# Perf (optimize/perf P1): the defaults below were 10/30/10/10/30 in the
+# Marzban-inherited configuration. On an idle panel those ticks dominated
+# CPU use — the user review loads every active/on-hold user and every admin
+# on each pass, and the health check pokes every core — while the only
+# user-visible effect of a longer interval is slower *detection* (a user
+# who crosses a limit or expiry is acted on up to one interval later).
+# 60 s keeps enforcement latency at or below a minute, which is well inside
+# operator expectations for quota/expiry enforcement, and cuts the hot-job
+# wakeups by 2–6x. Operators who need faster enforcement can still set any
+# of these back down in .env; nothing else reads these values.
+JOB_CORE_HEALTH_CHECK_INTERVAL = config("JOB_CORE_HEALTH_CHECK_INTERVAL", cast=int, default=60)
+JOB_RECORD_NODE_USAGES_INTERVAL = config("JOB_RECORD_NODE_USAGES_INTERVAL", cast=int, default=60)
+JOB_RECORD_USER_USAGES_INTERVAL = config("JOB_RECORD_USER_USAGES_INTERVAL", cast=int, default=60)
+JOB_REVIEW_USERS_INTERVAL = config("JOB_REVIEW_USERS_INTERVAL", cast=int, default=60)
+JOB_SEND_NOTIFICATIONS_INTERVAL = config("JOB_SEND_NOTIFICATIONS_INTERVAL", cast=int, default=60)

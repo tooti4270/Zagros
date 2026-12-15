@@ -1,16 +1,17 @@
 // Support — user-facing Bug Report & Feature Request submission.
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Bug, CheckCircle2, FileText, LifeBuoy, Lightbulb, Paperclip, Send, ShieldAlert, X,
 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "../components/feedback";
-import { Button, Card, Field, Input, Textarea, cn } from "../components/ui";
+import { Badge, Button, Card, Field, Input, Select, Textarea, cn } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { useT } from "../lib/i18n";
 
 export default function Support() {
   const t = useT();
+  const qc = useQueryClient();
 
   // Ticket Form State
   const [ticketType, setTicketType] = useState<"bug" | "feature">("bug");
@@ -37,6 +38,7 @@ export default function Support() {
       setSubject("");
       setMessage("");
       setAttachment(null);
+      void qc.invalidateQueries({ queryKey: ["zagros", "support", "tickets"] });
     },
     onError: (e) => {
       toast.error(e instanceof ApiError ? e.message : "Support service is temporarily unavailable.");
@@ -181,6 +183,96 @@ export default function Support() {
             <Send size={15} />{t("Submit Ticket")}</Button>
         </div>
       </Card>
+
+      <TicketList />
     </div>
+  );
+}
+
+// help-batch2: ticket list / status / reply inside the panel
+interface SupportTicket {
+  id: string; remote_id?: string | null; type: string; subject: string;
+  status: "open" | "answered" | "closed" | "send_failed";
+  created_at: string; updated_at: string;
+  messages: Array<{ from: string; text: string; at: string; sent?: boolean; error?: string }>;
+}
+
+function TicketList() {
+  const t = useT();
+  const qc = useQueryClient();
+  const [replyText, setReplyText] = useState<Record<string, string>>({});
+  const ticketsQ = useQuery({
+    queryKey: ["zagros", "support", "tickets"],
+    queryFn: () => api.get<{ tickets: SupportTicket[] }>("/zagros/support/tickets"),
+  });
+  const invalidate = () =>
+    void qc.invalidateQueries({ queryKey: ["zagros", "support", "tickets"] });
+  const reply = useMutation({
+    mutationFn: (id: string) =>
+      api.post(`/zagros/support/tickets/${id}/reply`, { message: replyText[id] ?? "" }),
+    onSuccess: (_data, id) => {
+      setReplyText((cur) => ({ ...cur, [id]: "" }));
+      toast.ok(t("batch2.reply")); invalidate();
+    },
+    onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
+  });
+  const setStatus = useMutation({
+    mutationFn: (body: { id: string; status: string }) =>
+      api.put(`/zagros/support/tickets/${body.id}/status`, { status: body.status }),
+    onSuccess: invalidate,
+    onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
+  });
+  const statusLabel = (status: SupportTicket["status"]) =>
+    status === "open" ? t("batch2.statusOpen")
+      : status === "answered" ? t("batch2.statusAnswered")
+        : status === "closed" ? t("batch2.statusClosed")
+          : t("batch2.statusFailed");
+  const tickets = ticketsQ.data?.tickets ?? [];
+  return (
+    <Card className="p-6 space-y-4">
+      <h2 className="text-sm font-semibold">{t("batch2.myTickets")}</h2>
+      {ticketsQ.isLoading ? <p className="text-xs text-content-3">…</p>
+        : tickets.length === 0
+          ? <p className="text-xs text-content-3">{t("batch2.noTickets")}</p>
+          : tickets.map((ticket) => (
+            <div key={ticket.id} className="rounded-xl border border-border p-3.5 space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <code className="font-mono text-[11px]" dir="ltr">{ticket.id}</code>
+                <span className="text-sm font-medium">{ticket.subject}</span>
+                <Badge tone={ticket.status === "closed" ? "muted"
+                  : ticket.status === "send_failed" ? "danger" : "info"}>
+                  {statusLabel(ticket.status)}
+                </Badge>
+                <span className="ms-auto">
+                  <Select value={ticket.status === "send_failed" ? "open" : ticket.status}
+                    aria-label={t("common.status")}
+                    onChange={(e) => setStatus.mutate({ id: ticket.id, status: e.target.value })}>
+                    <option value="open">{t("batch2.statusOpen")}</option>
+                    <option value="answered">{t("batch2.statusAnswered")}</option>
+                    <option value="closed">{t("batch2.statusClosed")}</option>
+                  </Select>
+                </span>
+              </div>
+              {ticket.messages.map((msg, i) => (
+                <div key={i} className="rounded-lg bg-surface-2 px-3 py-2 text-xs leading-5">
+                  <p className="whitespace-pre-wrap">{msg.text}</p>
+                  <p className="mt-1 text-[10px] text-content-3" dir="ltr">
+                    {msg.at}{msg.sent === false ? ` · ${t("batch2.statusFailed")}` : ""}
+                  </p>
+                </div>
+              ))}
+              <div className="flex gap-2">
+                <Input value={replyText[ticket.id] ?? ""}
+                  placeholder={t("batch2.replyPlaceholder")}
+                  onChange={(e) => setReplyText((cur) => ({ ...cur, [ticket.id]: e.target.value }))} />
+                <Button size="sm" loading={reply.isPending}
+                  disabled={!(replyText[ticket.id] ?? "").trim()}
+                  onClick={() => reply.mutate(ticket.id)}>
+                  {t("batch2.reply")}
+                </Button>
+              </div>
+            </div>
+          ))}
+    </Card>
   );
 }

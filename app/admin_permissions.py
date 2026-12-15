@@ -26,8 +26,8 @@ from __future__ import annotations
 
 SECTIONS = (
     "overview", "users", "templates", "subscriptions", "applications",
-    "nodes", "cores", "routing", "outbounds", "inbounds", "hosts", "dns",
-    "certificates", "monitoring", "statistics", "support", "settings",
+    "nodes", "cores", "routing", "outbounds", "inbounds", "hosts", "services",
+    "dns", "certificates", "monitoring", "statistics", "support", "settings",
     "advanced",
 )
 
@@ -38,6 +38,7 @@ _LEVELS = {"hidden": 0, "view": 1, "edit": 2}
 _PATH_SECTIONS = (
     ("/settings/portal", "subscriptions"),
     ("/subscription", "templates"),
+    ("/subscription-placeholders", "templates"),
     ("/applications", "applications"),
     ("/build-credentials", "applications"),
     ("/builder", "applications"),
@@ -66,10 +67,49 @@ _PATH_SECTIONS = (
     ("/migrate", "advanced"),
     ("/bandwidth", "advanced"),
     ("/utils", "users"),
+    # The singular /user/{username}/core-credentials* routes carry private
+    # keys and passwords — they are part of the Users section. This stem
+    # used to be missing, which classified those routes as unmapped and
+    # let ANY authenticated admin reach them (bug hunt §1 C1).
+    ("/user", "users"),
     ("/users", "users"),
     ("/cores", "cores"),
+    ("/fresh-install", "cores"),
     ("/nodes", "nodes"),
     ("/hosts", "hosts"),
+    # Rebecca Services (seam map §1.7, R-DP6): registered BEFORE the first
+    # services route ships — an unmapped /api/zagros path is
+    # authenticated-only in the guard's fail-open legacy mode and would
+    # repeat the §1 C1 class. Pinned by the route-coverage test.
+    ("/services", "services"),
+    # Rebecca full-comparison batch (cores87)
+    ("/activity", "monitoring"),
+    ("/notifications", "support"),
+    ("/entity-notes", "monitoring"),
+    ("/maintenance", "settings"),
+    ("/geo", "cores"),
+    ("/speeds", "monitoring"),
+    ("/errors", "monitoring"),
+    # Rebecca remaining-gaps batch (post cores87)
+    ("/rollback", "settings"),
+    ("/sponsor", "settings"),
+    ("/ui/seasonal-overlay", "settings"),
+    ("/haproxy", "inbounds"),
+    ("/external-apps", "applications"),
+    ("/outbound-helpers", "outbounds"),
+    ("/outbound-subscriptions", "outbounds"),
+    ("/access", "monitoring"),
+    ("/search", "users"),
+    ("/api-docs", "advanced"),
+    # Sales panel tab (spec §1.5): mapped so the guard never fails open;
+    # the handlers additionally require the sudo owner (never a rep).
+    ("/sales-panel", "settings"),
+    # Over-Panel gap programme — mapped before shipping (fail-closed).
+    ("/subscription-design", "subscriptions"),
+    ("/section-domains", "settings"),
+    ("/server-tools", "cores"),
+    ("/database", "settings"),
+    ("/gaming", "cores"),
 )
 
 

@@ -152,4 +152,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     # Connection and lease rows are security/audit history. Keep them on a
     # downgrade so a subsequent forward migration cannot resurrect authority.
-    pass
+    raise RuntimeError(
+        "downgrade unsupported: this revision is intentionally "
+        "non-destructive (see above) — refusing to report a "
+        "successful downgrade that changes nothing (§4 L8)")
+

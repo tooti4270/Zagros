@@ -82,9 +82,17 @@ def runtime(tmp_path, monkeypatch):
                         device_limit=1))
         s.commit()
     driver = Driver()
+    from app.persistence.cipher import derive_key
+
     rt = SimpleNamespace(session_factory=sf, users=Users(),
                          core_manager=Manager(driver),
-                         devices=InMemoryDeviceStore())
+                         devices=InMemoryDeviceStore(),
+                         # §1 M2: enrollment digests are keyed from the
+                         # runtime's validated secret — the double now
+                         # models the real runtime's derived key.
+                         device_digest_key=derive_key(
+                             "split-limits-test-secret-0123456789",
+                             info=b"zagros/subscription-device-digest/v1"))
     monkeypatch.setattr(ip_limits, "apply_firewall", lambda *a, **k: True)
     monkeypatch.setattr(ip_limits, "_push_node_bans", lambda *a, **k: _zero())
     from app.platform import device_limits

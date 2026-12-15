@@ -2,10 +2,11 @@ import { useQuery } from "@tanstack/react-query";
 import { Activity, ArrowDown, ArrowUp, BarChart3, Cpu, HardDrive, RefreshCcw, Users } from "lucide-react";
 import { useState } from "react";
 import { DataTable, type Column } from "../components/DataTable";
+import ServiceUsageAnalytics from "../components/ServiceUsageAnalytics";
 import { TrafficChart } from "../components/TrafficChart";
 import { TrafficRange, trafficRangeQuery, type TrafficRangeValue } from "../components/TrafficRange";
 import { Badge, Button, Card, CardHeader, EmptyState, Skeleton, Stat } from "../components/ui";
-import { api } from "../lib/api";
+import { api, getToken } from "../lib/api";
 import { formatBytes, formatNumber, useDigits } from "../lib/format";
 import { useT } from "../lib/i18n";
 import type { StatisticsOverview, TrafficByCore, TrafficByNode, TrafficHistory } from "../lib/types";
@@ -16,13 +17,28 @@ export default function Statistics() {
   const t = useT();
   const digits = useDigits();
   const [range, setRange] = useState(initialRange);
+  const customReady = range.period !== "custom" || Boolean(range.start && range.end);
+  // help-batch2: the range drives cards + tables too, not only the chart
   const overview = useQuery({
-    queryKey: ["zagros", "statistics", "overview"],
-    queryFn: () => api.get<StatisticsOverview>("/zagros/statistics/overview"),
+    queryKey: ["zagros", "statistics", "overview", range],
+    queryFn: () => api.get<StatisticsOverview>(
+      `/zagros/statistics/overview?${trafficRangeQuery(range)}`),
+    enabled: customReady,
     staleTime: 30000,
     refetchOnWindowFocus: false,
   });
-  const customReady = range.period !== "custom" || Boolean(range.start && range.end);
+  const exportCsv = async () => {
+    const res = await fetch(
+      `/api/zagros/statistics/export?${trafficRangeQuery(range)}`,
+      { headers: { Authorization: `Bearer ${getToken()}` } });
+    if (!res.ok) return;
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `zagros-statistics-${range.period}.csv`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
   const history = useQuery({
     queryKey: ["zagros", "statistics", "history", range],
     queryFn: () => api.get<TrafficHistory>(`/zagros/statistics/traffic-history?${trafficRangeQuery(range)}`),
@@ -50,6 +66,9 @@ export default function Statistics() {
         <Button variant="ghost" size="sm" onClick={() => { overview.refetch(); if (customReady) history.refetch(); }}>
           <RefreshCcw size={13} />{t("common.refresh")}
         </Button>
+        <Button variant="secondary" size="sm" onClick={() => void exportCsv()} disabled={!customReady}>
+          {t("batch2.exportCsv")}
+        </Button>
       </div>
 
       {overview.isError && <Card><EmptyState title={t("common.loadFailed")} hint={t("common.tryAgain")} /></Card>}
@@ -69,7 +88,7 @@ export default function Statistics() {
 
       <Card>
         <CardHeader title={t("statistics.trafficHistory")} subtitle={t("statistics.aggregateHint")}
-          actions={<TrafficRange value={range} onChange={setRange} />} />
+          actions={<span className="flex items-center gap-2"><span className="text-[11px] text-content-3">{t("batch2.rangeAppliesAll")}</span><TrafficRange value={range} onChange={setRange} /></span>} />
         {!customReady ? <EmptyState title={t("statistics.chooseRange")} />
           : history.isLoading ? <Skeleton className="h-64" />
           : history.isError ? <EmptyState title={t("common.loadFailed")} hint={t("common.tryAgain")} />
@@ -90,6 +109,8 @@ export default function Statistics() {
             empty={<EmptyState title={t("statistics.noCoreTraffic")} />} />
         </Card>
       </div>}
+
+      <ServiceUsageAnalytics />
     </div>
   );
 }

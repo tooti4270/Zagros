@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import select
@@ -98,10 +98,18 @@ def _as_dt(value: Any) -> datetime | None:
     if value in (None, "", 0):
         return None
     if isinstance(value, datetime):
-        return value.replace(tzinfo=None) if value.tzinfo else value
+        # §4 L4: an AWARE datetime is CONVERTED to UTC, not stripped —
+        # replace(tzinfo=None) kept the wall-clock numbers and shifted
+        # the instant by the source offset.
+        if value.tzinfo:
+            return value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
     text = str(value).strip()
     try:
-        return datetime.fromisoformat(text)
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo:
+            return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed
     except ValueError:
         pass
     try:
@@ -166,6 +174,7 @@ def import_users(snapshot: Any, session_factory, *, admin_id: int | None = None,
     report: dict[str, Any] = {
         "created": 0, "skipped_existing": 0, "proxies_created": 0,
         "proxies_restricted": 0, "proxies_unsupported": 0,
+        "created_without_proxies": 0,
         "unsupported_protocols": [], "conflicts": [],
         "warnings": [], "created_usernames": [],
     }
@@ -197,6 +206,11 @@ def import_users(snapshot: Any, session_factory, *, admin_id: int | None = None,
 
             if dry_run:
                 report["created"] += 1
+                if not usable:
+                    # §4 L4: proxy-less users get their own bucket —
+                    # the headline "created" used to overstate usable
+                    # imports when every proxy was unsupported.
+                    report["created_without_proxies"] += 1
                 report["proxies_created"] += len(usable)
                 report["proxies_restricted"] += sum(
                     1 for p in usable if _proxy_exclusions(p))
@@ -243,6 +257,8 @@ def import_users(snapshot: Any, session_factory, *, admin_id: int | None = None,
                 session.commit()
                 existing.add(username.lower())
                 report["created"] += 1
+                if not usable:
+                    report["created_without_proxies"] += 1  # §4 L4
                 report["created_usernames"].append(username)
             except IntegrityError:
                 session.rollback()
@@ -254,6 +270,11 @@ def import_users(snapshot: Any, session_factory, *, admin_id: int | None = None,
             f"{report['proxies_unsupported']} client(s) used protocols this panel "
             f"cannot store ({', '.join(report['unsupported_protocols'][:6])}); those "
             "users were imported without a proxy.")
+    if report["created_without_proxies"]:
+        report["warnings"].append(
+            f"{report['created_without_proxies']} user(s) were imported "
+            "without any usable proxy — they exist but cannot connect "
+            "until a supported proxy is added.")
     if report["skipped_existing"]:
         report["warnings"].append(
             f"{report['skipped_existing']} user(s) already existed and were left alone.")

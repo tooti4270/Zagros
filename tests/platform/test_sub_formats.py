@@ -226,3 +226,85 @@ def test_empty_set_renders_valid_documents():
     text, _ = to_sing_box([], [])
     doc = json.loads(text)
     assert doc["outbounds"][0]["outbounds"] == ["direct"]
+
+
+def test_hysteria2_obfs_survives_sing_box_and_clash_rendering():
+    """An obfs-enabled hysteria2 listener REQUIRES obfs on the client;
+    the hy2:// link carries it, so both rendered formats must too —
+    omitting it produced configs that could never handshake."""
+    import yaml
+
+    from app.platform.sub_formats import to_clash_meta, to_sing_box
+
+    link = ("hy2://pw@hy2.example.com:8443?sni=hy2.example.com"
+            "&obfs=salamander&obfs-password=obfspw#HY2-OBFS")
+    doc = json.loads(to_sing_box([link])[0])
+    hy2 = next(o for o in doc["outbounds"] if o.get("type") == "hysteria2")
+    assert hy2["obfs"] == {"type": "salamander", "password": "obfspw"}
+
+    clash = yaml.safe_load(to_clash_meta([link])[0])
+    proxy = clash["proxies"][0]
+    assert proxy["type"] == "hysteria2"
+    assert proxy["obfs"] == "salamander"
+    assert proxy["obfs-password"] == "obfspw"
+
+    # no obfs on the link -> no obfs fabricated in either format
+    plain = "hy2://pw@hy2.example.com:8443?sni=hy2.example.com#HY2"
+    doc = json.loads(to_sing_box([plain])[0])
+    hy2 = next(o for o in doc["outbounds"] if o.get("type") == "hysteria2")
+    assert "obfs" not in hy2
+    clash = yaml.safe_load(to_clash_meta([plain])[0])
+    assert "obfs" not in clash["proxies"][0]
+
+
+def test_shadowtls_ss_plugin_survives_sing_box_and_clash_rendering():
+    import base64
+    from urllib.parse import quote
+
+    from app.platform.sub_formats import to_clash_meta, to_sing_box
+
+    cred = base64.urlsafe_b64encode(
+        b"2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA==:"
+        b"AQIDBAUGBwgJCgsMDQ4PEA==").decode().rstrip("=")
+    plugin = quote(
+        "shadow-tls;host=www.microsoft.com;password=outer-secret;version=3",
+        safe="")
+    link = f"ss://{cred}@203.0.113.7:8448?plugin={plugin}#ShadowTLS%20v3"
+
+    text, notes = to_sing_box([link])
+    cfg = json.loads(text)
+    by_type = {o["type"]: o for o in cfg["outbounds"]}
+    assert by_type["shadowsocks"]["detour"] == by_type["shadowtls"]["tag"]
+    assert by_type["shadowtls"]["version"] == 3
+    assert by_type["shadowtls"]["password"] == "outer-secret"
+    assert by_type["shadowtls"]["tls"]["server_name"] == "www.microsoft.com"
+    # selector points at the SS head of the chain, not the detour
+    selector = next(o for o in cfg["outbounds"] if o["type"] == "selector")
+    assert by_type["shadowsocks"]["tag"] in selector["outbounds"]
+    assert by_type["shadowtls"]["tag"] not in selector["outbounds"]
+
+    yaml_text, _notes = to_clash_meta([link])
+    assert "plugin: shadow-tls" in yaml_text
+    assert "host: www.microsoft.com" in yaml_text
+    assert "password: outer-secret" in yaml_text
+    assert "version: 3" in yaml_text
+
+
+def test_snell_sing_box_form_and_clash_honest_skip():
+    from app.platform.sub_formats import to_clash_meta, to_sing_box
+
+    link = ("snell://server-psk@203.0.113.7:8449?version=5"
+            "&userkey=userkey-secret&obfs=http&obfs-host=www.bing.com"
+            "#Snell%20v5")
+    doc, notes = to_sing_box([link])
+    config = json.loads(doc)
+    outbound = next(o for o in config["outbounds"] if o["type"] == "snell")
+    assert outbound["version"] == 4  # client wire vs v5 server
+    assert outbound["psk"] == "server-psk"
+    assert outbound["userkey"] == "userkey-secret"
+    assert outbound["obfs_mode"] == "http"
+    assert outbound["obfs_host"] == "www.bing.com"
+
+    yaml_text, clash_notes = to_clash_meta([link])
+    assert "type: snell" not in yaml_text
+    assert any("userkey" in n and "sing-box" in n for n in clash_notes)

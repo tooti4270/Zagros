@@ -3,7 +3,7 @@
 // JSON; "raw document" and "patch operations" stay available as explicit
 // pro modes. Schema validation + diff preview + apply are shared by all.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, CheckCircle2, Eye, Plus, Rocket, TerminalSquare, Trash2 } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Eye, History, Plus, Rocket, TerminalSquare, Trash2, Undo2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { JsonTree } from "../components/JsonTree";
 import { toast } from "../components/feedback";
@@ -26,6 +26,10 @@ export default function Advanced() {
   const [ops, setOps] = useState<StudioPatchOp[]>([]);
   const [dirty, setDirty] = useState(false);
   const [preview, setPreview] = useState<PreviewOut | null>(null);
+  const [undoStack, setUndoStack] = useState<string[]>([]);
+  const [showHistory, setShowHistory] = useState(false);
+  const pushUndo = (text: string) =>
+    setUndoStack((stack) => [...stack.slice(-49), text]);
 
   const cores = useQuery({ queryKey: ["zagros", "cores"], queryFn: () => api.get<{ cores: CoreView[] }>("/zagros/cores") });
   const effectiveCore = coreId || cores.data?.cores[0]?.id || "";
@@ -35,7 +39,24 @@ export default function Advanced() {
     queryFn: () => api.get<{ json: string }>(`/zagros/studio/${effectiveCore}/raw`),
     enabled: !!effectiveCore && advancedMode,
   });
-  useEffect(() => { if (raw.data?.json) { setRawText(raw.data.json); setDirty(false); setPreview(null); } }, [raw.data, effectiveCore]);
+  useEffect(() => { if (raw.data?.json) { setRawText(raw.data.json); setDirty(false); setPreview(null); setUndoStack([]); } }, [raw.data, effectiveCore]);
+
+  const history = useQuery({
+    queryKey: ["zagros", "studio", "history", effectiveCore],
+    queryFn: () => api.get<{ history: Array<{ id: string; at: string; note: string }> }>(
+      `/zagros/studio/${effectiveCore}/history`),
+    enabled: !!effectiveCore && advancedMode && showHistory,
+  });
+  const restore = useMutation({
+    mutationFn: (entryId: string) =>
+      api.post(`/zagros/studio/${effectiveCore}/history/${entryId}/restore`, {}),
+    onSuccess: () => {
+      toast.ok(t("batch2.restore"));
+      qc.invalidateQueries({ queryKey: ["zagros", "studio", "raw", effectiveCore] });
+      qc.invalidateQueries({ queryKey: ["zagros", "studio", "history", effectiveCore] });
+    },
+    onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
+  });
 
   const opsFromRaw = (): StudioPatchOp[] | string => {
     try {
@@ -79,7 +100,9 @@ export default function Advanced() {
   }
 
   const run = (fn: (ops: StudioPatchOp[]) => void) => {
-    const operations = mode === "raw" ? opsFromRaw() : ops;
+    // help-batch2: visual tree edits the same document — validate/apply
+    // work directly from tree mode, no detour through raw.
+    const operations = mode === "ops" ? ops : opsFromRaw();
     if (typeof operations === "string") return toast.error(operations);
     if (!operations.length) return toast.error("no operations to send");
     fn(operations);
@@ -104,10 +127,45 @@ export default function Advanced() {
         </Select>
         <Button variant="secondary" size="sm" onClick={() => run((o) => doPreview.mutate(o))} loading={doPreview.isPending} disabled={!effectiveCore}>
           <Eye size={13} />{t("validate & diff")}</Button>
-        <Button size="sm" onClick={() => run((o) => doApply.mutate(o))} loading={doApply.isPending} disabled={!effectiveCore}>
+        <Button variant="ghost" size="sm" disabled={!undoStack.length}
+          onClick={() => {
+            const prev = undoStack[undoStack.length - 1];
+            setUndoStack(undoStack.slice(0, -1));
+            setRawText(prev); setDirty(true);
+          }}>
+          <Undo2 size={13} />{t("batch2.undo")}
+        </Button>
+        <Button variant="ghost" size="sm" onClick={() => setShowHistory(!showHistory)}>
+          <History size={13} />{t("batch2.history")}
+        </Button>
+        <Button size="sm" loading={doApply.isPending} disabled={!effectiveCore}
+          onClick={() => { if (window.confirm(t("batch2.applyConfirm"))) run((o) => doApply.mutate(o)); }}>
           <Rocket size={13} /> apply
         </Button>
       </div>
+
+      {showHistory && (
+        <Card className="p-3">
+          <p className="mb-2 text-xs font-semibold">{t("batch2.history")}</p>
+          {history.isLoading ? <p className="text-xs text-content-3">…</p>
+            : !(history.data?.history.length)
+              ? <p className="text-xs text-content-3">{t("batch2.noHistory")}</p>
+              : (
+                <div className="space-y-1.5">
+                  {history.data.history.map((entry) => (
+                    <div key={entry.id} className="flex items-center gap-2 rounded-lg border border-border px-2.5 py-1.5 text-xs">
+                      <span className="tabular-nums text-content-3" dir="ltr">{entry.at}</span>
+                      <span className="flex-1">{entry.note}</span>
+                      <Button size="sm" variant="secondary" loading={restore.isPending}
+                        onClick={() => restore.mutate(entry.id)}>
+                        {t("batch2.restore")}
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+        </Card>
+      )}
 
       <div className="grid gap-4 xl:grid-cols-2">
         <Card className="p-3">
@@ -124,13 +182,14 @@ export default function Advanced() {
               <div className="h-[66vh] overflow-auto">
                 <JsonTree
                   document={doc as never}
-                  onChange={(next) => { setRawText(JSON.stringify(next, null, 2)); setDirty(true); }}
+                  onChange={(next) => { pushUndo(rawText); setRawText(JSON.stringify(next, null, 2)); setDirty(true); }}
                 />
               </div>
             );
           })() : mode === "raw" ? (
             <Textarea
               value={rawText}
+              onFocus={() => pushUndo(rawText)}
               onChange={(e) => { setRawText(e.target.value); setDirty(true); }}
               spellCheck={false}
               dir="ltr"
@@ -146,6 +205,10 @@ export default function Advanced() {
                   </Select>
                   <Input value={op.path} dir="ltr" placeholder="/path/pointer"
                     onChange={(e) => setOps(ops.map((x, xi) => xi === i ? { ...x, path: e.target.value } : x))} />
+                  {(op.op === "move" || op.op === "copy") && (
+                    <Input value={op.from ?? ""} dir="ltr" placeholder={t("batch2.fromPath")}
+                      onChange={(e) => setOps(ops.map((x, xi) => xi === i ? { ...x, from: e.target.value } : x))} />
+                  )}
                   <Textarea rows={1} value={typeof op.value === "string" ? op.value : JSON.stringify(op.value ?? null)} dir="ltr" placeholder={t("value (JSON)")}
                     className="font-mono text-[11px]"
                     onChange={(e) => {

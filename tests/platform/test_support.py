@@ -9,7 +9,6 @@ from app.platform.admin_api import (
     _forward_ticket_to_bot,
     _support_target_urls,
     DEFAULT_SUPPORT_BOT_URL,
-    DEFAULT_SUPPORT_INTEGRATION_SECRET,
 )
 
 

@@ -146,9 +146,27 @@ def _openvpn_inbounds(settings: dict[str, Any]) -> list[CatalogInbound]:
             for l in listeners]
 
 
+def _wireguard_family_inbounds(settings: dict[str, Any]) -> list[CatalogInbound]:
+    """WireGuard-family listeners exactly as the driver names them —
+    including AmneziaWG members, whose protocol must not be flattened
+    back to plain wireguard in the catalog."""
+    from app.cores.drivers.wireguard.driver import WireGuardDriver
+
+    rows = settings.get("listeners") or []
+    listeners = ([WireGuardDriver._normalize_listener(r, settings, i)
+                  for i, r in enumerate(rows)]
+                 if rows else [WireGuardDriver._listener_from_flat(settings)])
+    return [CatalogInbound(tag=str(l["tag"]),
+                           protocol=str(l.get("protocol") or "wireguard"),
+                           port=int(l["port"]))
+            for l in listeners]
+
+
 def _service_inbounds(core_id: str, settings: dict[str, Any]) -> list[CatalogInbound]:
     if core_id == "openvpn":
         return _openvpn_inbounds(settings)
+    if core_id == "wireguard":
+        return _wireguard_family_inbounds(settings)
     out: list[CatalogInbound] = []
     for tag, protocol, port_key in _SERVICE_ENTRIES.get(core_id, ()):
         if core_id == "softether":
@@ -223,6 +241,11 @@ async def catalog(runtime) -> list[CatalogGroup]:
             core_id="xray", name="Xray (built-in)", enabled=True,
             inbounds=studio_xray,
         ))
+    # Per-core studio reads concurrently (speed pass); group order and
+    # per-core failure isolation unchanged.
+    import asyncio
+
+    pending = []
     for core_id in manager.list_cores():
         if not manager.is_enabled(core_id):
             continue
@@ -234,12 +257,18 @@ async def catalog(runtime) -> list[CatalogGroup]:
             driver = manager.get(core_id)
         except Exception:  # noqa: BLE001 — not loaded: skip honestly
             continue
-        settings = getattr(driver, "settings", {}) or {}
+        pending.append((core_id, driver))
+
+    async def _read(core_id: str):
         try:
-            inbounds = await _studio_inbounds(runtime, core_id)
+            return await _studio_inbounds(runtime, core_id)
         except Exception as exc:  # noqa: BLE001 — fall back to service entries
             logger.warning("studio read failed for core %s: %s", core_id, exc)
-            inbounds = []
+            return []
+
+    results = await asyncio.gather(*(_read(cid) for cid, _ in pending))
+    for (core_id, driver), inbounds in zip(pending, results):
+        settings = getattr(driver, "settings", {}) or {}
         if not inbounds:
             inbounds = _service_inbounds(core_id, settings)
         groups.append(CatalogGroup(

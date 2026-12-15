@@ -53,14 +53,34 @@ def device_id_from_headers(headers: Mapping[str, str]) -> str | None:
     return value
 
 
-def _digest(value: str) -> str:
+def _digest(value: str, key: bytes) -> str:
     # HMAC prevents low-entropy hardware serials from being reversed from a
-    # leaked database. The platform already requires this secret for tokens.
+    # leaked database. §1 M2: the key is DERIVED FROM the runtime's
+    # validated master secret — the old code read the decouple `config`
+    # value, whose ZAGROS_SECRET_KEY defaults to "" (a publicly known
+    # empty key), defeating the HMAC entirely.
+    return hmac.new(key, b"subscription-device\0" + value.encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def _legacy_digest(value: str) -> str:
+    """The pre-M2 digest (config-derived key), kept ONLY to recognize
+    rows enrolled before the fix so they can be upgraded in place."""
     import config
 
     secret = str(getattr(config, "ZAGROS_SECRET_KEY", "zagros-device-id"))
     return hmac.new(secret.encode(), b"subscription-device\0" + value.encode(),
                     hashlib.sha256).hexdigest()
+
+
+def _runtime_digest_key(runtime) -> bytes:
+    key = getattr(runtime, "device_digest_key", None)
+    if not key:
+        # Fail closed: enrolling against an unkeyed digest would store
+        # attacker-computable hashes.
+        raise DeviceEnrollmentError(
+            "device enrollment is unavailable: the panel secret is not configured")
+    return key
 
 
 def _hint(value: str) -> str:
@@ -95,10 +115,17 @@ def _enroll_sync(runtime, user_id: int, headers: Mapping[str, str],
             raise DeviceEnrollmentError(
                 "this subscription requires X-Device-ID or X-HWID")
 
-        digest = _digest(device_id)
+        digest = _digest(device_id, _runtime_digest_key(runtime))
+        legacy_digest = _legacy_digest(device_id)
         rows = occupying_devices(session, user_id)
         for position, row in enumerate(rows):
-            if hmac.compare_digest(row.device_hash, digest):
+            matched = hmac.compare_digest(row.device_hash, digest)
+            if not matched and hmac.compare_digest(row.device_hash, legacy_digest):
+                # §1 M2 migration: a pre-fix enrollment — recognize it
+                # and upgrade its stored hash to the runtime key.
+                row.device_hash = digest
+                matched = True
+            if matched:
                 # Lowering the limit immediately excludes devices beyond the
                 # oldest N instead of grandfathering every historical row.
                 if position >= limit:

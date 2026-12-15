@@ -8,6 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.utils.system import random_password
 from xray_api.types.account import (
+    HysteriaAccount,
+    MasqueAccount,
+    NaiveAccount,
     ShadowsocksAccount,
     ShadowsocksMethods,
     TrojanAccount,
@@ -29,6 +32,18 @@ class ProxyTypes(str, Enum):
     VLESS = "vless"
     Trojan = "trojan"
     Shadowsocks = "shadowsocks"
+    # NaiveProxy — served ONLY by the NAIVE-track xray build (Zagros'
+    # self-built patched core); a stock XTLS binary rejects the whole
+    # config over a naive inbound, which is why the install path guards it.
+    Naive = "naive"
+    # MASQUE CONNECT-IP (RFC 9484) — native in Xray-core >= v26.9.30
+    # (the NAIVE track's 26.11.9 base carries it; stock builds that old
+    # would reject the whole config, same trap as naive).
+    Masque = "masque"
+    # Hysteria 2 served by Xray-core itself (Rebecca's ``hysteria``
+    # protocol; distinct from the sing-box / apernet hysteria2 cores,
+    # same hy2:// wire). Clients authenticate with ``auth``.
+    Hysteria = "hysteria"
 
     @property
     def account_model(self):
@@ -40,6 +55,12 @@ class ProxyTypes(str, Enum):
             return TrojanAccount
         if self == self.Shadowsocks:
             return ShadowsocksAccount
+        if self == self.Naive:
+            return NaiveAccount
+        if self == self.Masque:
+            return MasqueAccount
+        if self == self.Hysteria:
+            return HysteriaAccount
 
     @property
     def settings_model(self):
@@ -51,6 +72,12 @@ class ProxyTypes(str, Enum):
             return TrojanSettings
         if self == self.Shadowsocks:
             return ShadowsocksSettings
+        if self == self.Naive:
+            return NaiveSettings
+        if self == self.Masque:
+            return MasqueSettings
+        if self == self.Hysteria:
+            return HysteriaSettings
 
 
 class ProxySettings(BaseModel, use_enum_values=True):
@@ -128,6 +155,46 @@ class ShadowsocksSettings(ProxySettings):
         self.password = random_password()
 
 
+class NaiveSettings(ProxySettings):
+    """NaiveProxy account settings: an HTTP Basic credential pair.
+
+    ``username`` is optional — when empty the core authenticates against
+    the account email (the pre-username behaviour every existing naive
+    account relies on). The email remains the accounting identity.
+    """
+    password: str = Field(default_factory=random_password)
+    username: Optional[str] = None
+
+    def revoke(self):
+        self.password = random_password()
+
+
+class MasqueSettings(ProxySettings):
+    """MASQUE account settings: the HTTP Basic password.
+
+    There is no username field — the core authenticates against the
+    account email ("<legacy_id>.<username>"), which is also the stats
+    identity. The JSON config form spells this ``pass``; the
+    include_db_users bridge translates.
+    """
+    password: str = Field(default_factory=random_password)
+
+    def revoke(self):
+        self.password = random_password()
+
+
+class HysteriaSettings(ProxySettings):
+    """Xray Hysteria 2 account settings: the ``auth`` password.
+
+    Stored as ``password`` like every other protocol; the
+    include_db_users bridge spells it ``auth`` in the JSON config.
+    """
+    password: str = Field(default_factory=random_password)
+
+    def revoke(self):
+        self.password = random_password()
+
+
 class ProxyHostSecurity(str, Enum):
     inbound_default = "inbound_default"
     none = "none"
@@ -188,6 +255,12 @@ class ProxyHost(BaseModel):
     noise_setting: Optional[str] = Field(None, nullable=True)
     random_user_agent: Union[bool, None] = None
     use_sni_as_host: Union[bool, None] = None
+    address_selection_mode: Optional[str] = "random"
+    address_selection_ttl: Optional[int] = None
+    sni_selection_mode: Optional[str] = "random"
+    sni_selection_ttl: Optional[int] = None
+    host_selection_mode: Optional[str] = "random"
+    host_selection_ttl: Optional[int] = None
     model_config = ConfigDict(from_attributes=True)
 
     @field_validator("remark", mode="after")
