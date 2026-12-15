@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from typing import Protocol, runtime_checkable
 
@@ -108,6 +109,14 @@ class LocalSoftEtherBackend:
         # TCP 5555/992/1194; cache the first working local management listener
         # so every later command stays on the same endpoint.
         self._active_server: str | None = None
+        # SoftEther's management listener has a DoS guard: ~5 vpncmd
+        # logins inside a second and it force-disconnects the rest
+        # ("exited during client login"). Studio apply is a sequence of
+        # single-command logins, so pace session starts (see _cmd).
+        self._login_lock = threading.Lock()
+        self._last_login_at = 0.0
+        self.login_interval = float(
+            settings.get("vpncmd_login_interval_seconds", 1.1))
         # The panel container is recreated on every image upgrade. SoftEther's
         # daemon configuration lives beside vpnserver, so /usr/local was both
         # a binary-loss and a configuration-loss boundary. New installs use
@@ -264,6 +273,21 @@ class LocalSoftEtherBackend:
             "interactive client exited",
         ))
 
+    def _pace_management_login(self) -> None:
+        """Space vpncmd session starts past the daemon's DoS window.
+
+        Live-proven: an unpaced studio apply (IPsecGet, ListenerCreate,
+        SstpGet, SstpEnable, ...) tripped the guard mid-sequence and the
+        whole inbound creation failed with a misleading login error.
+        """
+        if self.login_interval <= 0:
+            return
+        with self._login_lock:
+            wait = self._last_login_at + self.login_interval - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            self._last_login_at = time.monotonic()
+
     def _cmd(self, command: str, *, csv: bool = False,
              hub: bool = True, hub_name: str | None = None) -> str:
         """Run a hub-scoped or entire-server vpncmd command.
@@ -311,6 +335,7 @@ class LocalSoftEtherBackend:
         commands = ([f"Hub {selected_hub}"]
                     if switch_hub_after_server_auth else [])
         commands.append(command)
+        self._pace_management_login()
         last_error: CoreError | None = None
         candidates = self._server_candidates()
         for index, candidate in enumerate(candidates):
@@ -1475,25 +1500,46 @@ class LocalSoftEtherBackend:
         except CoreError:
             return False
 
+    # Bug hunt §3 H1: the single-account methods below used to interpolate
+    # username/note/password straight into vpncmd commands while the batch
+    # reconcile path validated rigorously — a quote or space broke out
+    # into extra vpncmd arguments/parameters. They now run the same
+    # validators as users_reconcile.
+    @staticmethod
+    def _validate_quoted_arg(value: str, *, label: str) -> str:
+        text = str(value or "")
+        if any(ch in text for ch in ('"', "\r", "\n")):
+            raise CoreError(f"SoftEther {label} is not safely encodable")
+        return text
+
     def user_create(self, username: str, note: str = "") -> None:
+        username = self._validate_user_name(username)
+        note = self._validate_quoted_arg(note, label="real name")
         self._cmd(f'UserCreate {username} /GROUP: /REALNAME:"{note}" /NOTE:panel')
 
     def user_delete(self, username: str) -> None:
+        username = self._validate_user_name(username)
         self._cmd(f"UserDelete {username}")
 
     def user_password_set(self, username: str, password: str) -> None:
-        self._cmd(f"UserPasswordSet {username} /PASSWORD:{password}")
+        username = self._validate_user_name(username)
+        password_arg = self._validate_secret_arg(password, label="user password")
+        self._cmd(f"UserPasswordSet {username} /PASSWORD:{password_arg}")
 
     def user_expires_set(self, username: str, expires: str | None) -> None:
+        username = self._validate_user_name(username)
         if expires is None:
             self._cmd(f"UserExpiresSet {username} /EXPIRES:none")
         else:
+            expires = self._validate_quoted_arg(expires, label="expiry")
             self._cmd(f'UserExpiresSet {username} /EXPIRES:"{expires}"')
 
     def suspend_user(self, username: str) -> None:
+        username = self._validate_user_name(username)
         self._cmd(f'UserExpiresSet {username} /EXPIRES:"{_SUSPENDED_EXPIRES}"')
 
     def user_get(self, username: str) -> UserStatistics:
+        username = self._validate_user_name(username)
         return parse_user_get(self._cmd(f"UserGet {username}"))
 
     def users_get(self, usernames: list[str]) -> dict[str, UserStatistics]:
@@ -1661,6 +1707,9 @@ class LocalSoftEtherBackend:
         return parse_session_get(self._cmd(f"SessionGet {session_name}"))
 
     def session_disconnect(self, session_name: str) -> None:
+        # §3 H1: session names are server-generated (SID-<user>-<n>) and
+        # user names are already restricted to the safe charset.
+        session_name = self._validate_user_name(session_name)
         self._cmd(f"SessionDisconnect {session_name}")
 
     def sstp_sessions_active(self) -> bool:

@@ -279,6 +279,7 @@ function DetailDialog({ publicId, onClose, onChanged }: {
             <div><p className="text-[11px] text-content-3">{t("apps.defaultLang")}</p>
               <p>{app.default_lang}</p></div>
           </div>
+          <EditSection app={app} onChanged={onChanged} onDeleted={onClose} />
           <IconSection app={app} disabled={!active} />
           <KeysSection publicId={publicId} />
           <AccessModeSection app={app} disabled={!active} />
@@ -288,6 +289,66 @@ function DetailDialog({ publicId, onClose, onChanged }: {
         </div>
       )}
     </Dialog>
+  );
+}
+
+// ------------------------------------------------------------- edit/delete --
+// help-batch2: name/API URL/language editable; delete is real (not only
+// revoke). Identity + keys never change on edit.
+function EditSection({ app, onChanged, onDeleted }: {
+  app: AppDetail; onChanged: () => void; onDeleted: () => void;
+}) {
+  const t = useT();
+  const qc = useQueryClient();
+  const [name, setName] = useState(app.name);
+  const [apiBaseUrl, setApiBaseUrl] = useState(app.api_base_url);
+  const [lang, setLang] = useState(app.default_lang);
+  useEffect(() => {
+    setName(app.name); setApiBaseUrl(app.api_base_url); setLang(app.default_lang);
+  }, [app.public_id, app.name, app.api_base_url, app.default_lang]);
+  const save = useMutation({
+    mutationFn: () => api.put(`/zagros/applications/${app.public_id}`, {
+      name: name.trim(), api_base_url: apiBaseUrl.trim(),
+      default_lang: lang.trim(),
+    }),
+    onSuccess: () => {
+      toast.ok(t("batch2.appSaved")); onChanged();
+      void qc.invalidateQueries({ queryKey: [...APP_QK, app.public_id] });
+    },
+    onError: (e) => toast.error(errMsg(e, t("common.error"))),
+  });
+  const remove = useMutation({
+    mutationFn: () => api.delete(`/zagros/applications/${app.public_id}`),
+    onSuccess: () => { toast.ok(t("batch2.appDeleted")); onChanged(); onDeleted(); },
+    onError: (e) => toast.error(errMsg(e, t("common.error"))),
+  });
+  return (
+    <section className="rounded-xl border border-border bg-surface-2 p-3">
+      <p className="mb-2 text-xs font-medium">{t("batch2.editApp")}</p>
+      <div className="grid gap-2 sm:grid-cols-3">
+        <Field label={t("apps.name")}>
+          <Input value={name} onChange={(e) => setName(e.target.value)} />
+        </Field>
+        <Field label={t("apps.apiBaseUrl")}>
+          <Input value={apiBaseUrl} dir="ltr"
+            onChange={(e) => setApiBaseUrl(e.target.value)} />
+        </Field>
+        <Field label={t("apps.defaultLang")}>
+          <Input value={lang} dir="ltr" onChange={(e) => setLang(e.target.value)} />
+        </Field>
+      </div>
+      <div className="mt-2 flex gap-2">
+        <Button type="button" size="sm" loading={save.isPending}
+          disabled={!name.trim() || !apiBaseUrl.trim()}
+          onClick={() => save.mutate()}>
+          {t("common.save")}
+        </Button>
+        <Button type="button" size="sm" variant="danger" loading={remove.isPending}
+          onClick={() => { if (window.confirm(t("batch2.deleteAppConfirm"))) remove.mutate(); }}>
+          <Trash2 size={13} />{t("batch2.deleteApp")}
+        </Button>
+      </div>
+    </section>
   );
 }
 
@@ -561,7 +622,7 @@ function TicketsSection({ publicId, disabled }: { publicId: string; disabled: bo
   return (
     <section className="rounded-xl border border-border bg-surface-2 p-3">
       <p className="text-xs font-medium">{t("apps.tickets")}</p>
-      <p className="mb-2 text-[11px] text-content-3">{t("apps.ticketsHint")}</p>
+      <p className="mb-2 text-[11px] text-content-3">{t("apps.ticketsHint")} {t("batch2.ticketAutoConnect")}</p>
       <div className="flex gap-2">
         <Input value={username} onChange={(e) => setUsername(e.target.value)}
           placeholder={t("apps.grantUsername")} disabled={disabled} />

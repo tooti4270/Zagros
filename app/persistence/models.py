@@ -25,6 +25,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -131,6 +132,13 @@ class UserModel(Base):
             "access_mode IS NULL OR access_mode IN ('subscription', 'application')",
             name="ck_users_access_mode",
         ),
+        # §4 L7: legacy usernames are case-insensitively unique
+        # (COLLATE NOCASE) while this column's plain unique index was
+        # case-sensitive on SQLite/PostgreSQL — "Admin" and "admin"
+        # could exist here while projecting onto ONE legacy user.
+        # The functional index makes both stores agree.
+        Index("ux_users_username_lower", text("lower(username)"),
+              unique=True),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -149,6 +157,19 @@ class UserModel(Base):
     upload_limit_mbps: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0")
     admin_id: Mapped[int | None] = mapped_column(ForeignKey("admins.id"), nullable=True)
+    # Rebecca Services (seam map §1.0): mirror of the LEGACY users columns —
+    # legacy is the truth (O-1); provisioning.sync_platform_user copies both
+    # across on every sync with exact-value semantics (a cleared legacy value
+    # clears the mirror). ``service_id`` is a plain integer (O-6): services
+    # live in this store, but the id is assigned by the legacy-side funnel.
+    service_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    service_limit_disabled_at: Mapped[datetime | None] = mapped_column(
+        UtcDateTime, nullable=True)
+    # Rebecca Clients (seam map §2.3, C-3): mirror of the LEGACY
+    # ``users.credential_key`` — an access-shape input (the key-subscription
+    # token resolves against it portal-side), mirrored with the same
+    # exact-value semantics as the service fields above.
+    credential_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=_utcnow)
     online_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
     # ``client_auth_mode`` remains the deployed portal compatibility value.
@@ -591,6 +612,13 @@ class NodeModel(Base):
     agent_type: Mapped[str] = mapped_column(String(32), default="legacy_xray")
     agent_identity: Mapped[str | None] = mapped_column(String(128), nullable=True)
     certificate_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # Bug hunt §1 H2: the operator-confirmed pin. Only the manual pair
+    # flow (where a human compared the fingerprint the installer printed)
+    # may set this; automatic reconnect refuses to register a node whose
+    # served certificate does not match it — the fingerprint a node
+    # asserts about itself on its unauthenticated info port is never
+    # trusted on its own.
+    expected_certificate_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # AES-GCM sealed signing key returned once during native registration.
     agent_credentials_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Sealed one-time registration token (destroyed the moment pairing
@@ -598,6 +626,11 @@ class NodeModel(Base):
     # without asking the operator to retype the token.
     registration_token_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     registration_token_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # Nova-style onboarding: the deadline of the panel-minted token above.
+    # Automatic pairing is authorised only while this is in the future;
+    # NULL (rows minted before the deadline existed) never auto-pairs.
+    registration_token_expires_at: Mapped[datetime | None] = mapped_column(
+        UtcDateTime, nullable=True)
     panel_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     add_as_new_host: Mapped[bool] = mapped_column(Boolean, default=False)
     agent_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -1075,3 +1108,119 @@ class BuildCredentialModel(Base):
         Boolean, nullable=False, default=False, server_default="0")
     revoked_at: Mapped[datetime | None] = mapped_column(
         UtcDateTime, nullable=True)
+
+
+# --------------------------------------------------------------------- #
+# Rebecca Services (seam map §1, §4) — platform store
+# --------------------------------------------------------------------- #
+
+class RHostModel(Base):
+    """A Rebecca host: a WRAPPER over exactly one Zagros presentation row.
+
+    Identity + the rhost's own disable flag only (seam map §4) — remark,
+    address, port, SNI … are read THROUGH from the wrapped row at render
+    time, never copied. ``inbound_tag`` is denormalized from the
+    presentation row at bind time by ``services.bind_rhost`` (the only
+    creator); there is no UPDATE path for the reference columns.
+    """
+
+    __tablename__ = "rhosts"
+    __table_args__ = (
+        CheckConstraint(
+            "(presentation_kind = 'legacy_host' AND legacy_host_id IS NOT NULL "
+            "AND core_host_id IS NULL AND core_id = 'xray') OR "
+            "(presentation_kind = 'core_host' AND core_host_id IS NOT NULL "
+            "AND legacy_host_id IS NULL AND core_id <> 'xray')",
+            name="ck_rhosts_presentation_ref",
+        ),
+        Index("ix_rhosts_core_tag", "core_id", "inbound_tag"),
+        Index("ix_rhosts_disabled", "is_disabled"),
+        Index("uq_rhosts_legacy_host", "legacy_host_id", unique=True,
+              sqlite_where=text("legacy_host_id IS NOT NULL"),
+              postgresql_where=text("legacy_host_id IS NOT NULL")),
+        Index("uq_rhosts_core_host", "core_host_id", unique=True,
+              sqlite_where=text("core_host_id IS NOT NULL"),
+              postgresql_where=text("core_host_id IS NOT NULL")),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    core_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    inbound_tag: Mapped[str] = mapped_column(String(256), nullable=False)
+    presentation_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    legacy_host_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    core_host_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    is_disabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        UtcDateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class ServiceModel(Base):
+    """Rebecca ``services`` 1:1 (Services spec §2.1). NO data_limit column —
+    caps exist only per assignee link (ServiceAdminModel)."""
+
+    __tablename__ = "services"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    description: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    # Legacy column (Rebecca keeps it; the write API rejects it with 400).
+    flow: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    used_traffic: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    lifetime_used_traffic: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0)
+    users_usage: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    usage_coefficient: Mapped[float] = mapped_column(
+        Float, nullable=False, default=1.0)
+    subscription_placeholder_settings: Mapped[str] = mapped_column(
+        Text, nullable=False, default="{}")
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        UtcDateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class ServiceAdminModel(Base):
+    """Rebecca ``service_admins`` link (Services spec §2.3).
+
+    ``admin_id`` is the LEGACY ``admins.id`` — a plain integer, never an FK
+    (O-6: the platform admins table is a different id space).
+    """
+
+    __tablename__ = "service_admins"
+
+    admin_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    service_id: Mapped[int] = mapped_column(
+        ForeignKey("services.id", ondelete="CASCADE"), primary_key=True)
+    used_traffic: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    lifetime_used_traffic: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0)
+    created_traffic: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    deleted_users_usage: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0)
+    data_limit: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    traffic_limit_mode: Mapped[str] = mapped_column(
+        String(15), nullable=False, default="used_traffic")
+    show_user_traffic: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True)
+    users_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    delete_user_usage_limit_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False)
+    delete_user_usage_limit: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True)
+    usage_coefficient: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        UtcDateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class ServiceHostModel(Base):
+    """Rebecca ``service_hosts`` (Services spec §2.2) over rhosts (§4)."""
+
+    __tablename__ = "service_hosts"
+
+    service_id: Mapped[int] = mapped_column(
+        ForeignKey("services.id", ondelete="CASCADE"), primary_key=True)
+    rhost_id: Mapped[int] = mapped_column(
+        ForeignKey("rhosts.id", ondelete="CASCADE"), primary_key=True)
+    sort: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=_utcnow)

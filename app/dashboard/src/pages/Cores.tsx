@@ -9,16 +9,43 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
+import { ServerToolsCard } from "./OverPanelCards";
 import { toast } from "../components/feedback";
 import { ConfirmDialog, Dialog, Drawer } from "../components/overlays";
 import { Badge, Button, Card, EmptyState, ErrorState, Field, Input, Select, Skeleton, StatusDot, Switch, Tabs, cn } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { useDigits, formatBytes, formatDuration, formatNumber } from "../lib/format";
 import { useT , useTDynamic } from "../lib/i18n";
+import { useUI } from "../stores/ui";
+import { sortCoresByImportance } from "../lib/coreOrder";
 import type {
-  CoreRegistryEntry, CoreRelease, CoreView, Node, NodeCatalogEntry,
-  NodeCores, NodeCoreStatus, NodeList,
+  CoreGuide, CoreRegistryEntry, CoreRelease, CoreView, Node,
+  NodeCatalogEntry, NodeCores, NodeCoreStatus, NodeList,
 } from "../lib/types";
+
+// Plain-language core guidance (fresh-install ruling): what the core is
+// for and who needs it, Persian first. The text comes from the backend
+// registry (app/platform/core_guide.py) so catalog, installed cards and
+// the install dialog all say the same thing.
+function GuideText({ guide, fallback }: { guide?: CoreGuide | null; fallback?: string | null }) {
+  const t = useT();
+  const locale = useUI((st) => st.locale);
+  const text = (locale === "fa" ? guide?.fa : guide?.en) ?? guide?.fa ?? guide?.en;
+  if (!text) {
+    return fallback
+      ? <p className="mt-0.5 text-[11.5px] leading-5 text-content-3">{fallback}</p>
+      : null;
+  }
+  return (
+    <div className="mt-1 space-y-1 text-[11.5px] leading-5 text-content-2">
+      <p>{text.purpose}</p>
+      <p className="text-content-3">
+        <span className="font-semibold text-content-2">{t("cores.guide.audience")} </span>
+        {text.audience}
+      </p>
+    </div>
+  );
+}
 
 // --------------------------------------------------------------------------- //
 // Cores — tab host.
@@ -75,6 +102,7 @@ export default function Cores() {
       {activeNode
         ? <NodeCoresPanel key={activeNode.id} node={activeNode} />
         : <MasterCores />}
+      {!activeNode && <ServerToolsCard />}
     </div>
   );
 }
@@ -88,6 +116,48 @@ export default function Cores() {
 // fact, and for a node's core as well as the master's. Up or down: the core is
 // fetched again at the chosen release and restarted, keeping its settings,
 // data and accounts.
+// AmneziaWG generation picker (the operator's requirement, Nova-style): the
+// operator chooses 1.0 or 3.1 at core install; change-version /
+// reinstall switches later with accounts/inbounds/keys preserved.
+function AwgVersionPicker({ value, onChange }: {
+  value: string; onChange: (v: string) => void;
+}) {
+  const t = useT();
+  const options = [
+    { id: "1.0", label: "AmneziaWG 1.0", help: t("cores.awg.v10") },
+    { id: "3.1", label: "AmneziaWG 3.1", help: t("cores.awg.v31") },
+  ];
+  return (
+    <Field label={t("cores.awg.versionTitle")}>
+      <div className="grid gap-2 sm:grid-cols-2" role="radiogroup"
+        aria-label={t("cores.awg.versionTitle")}>
+        {options.map((o) => (
+          <button key={o.id} type="button" role="radio"
+            aria-checked={value === o.id}
+            onClick={() => onChange(o.id)}
+            className={cn(
+              "rounded-xl border p-3 text-start transition-colors",
+              value === o.id
+                ? "border-brand bg-brand-soft/40"
+                : "border-border hover:bg-surface-3",
+            )}>
+            <span className="flex items-center gap-2 text-[13px] font-bold">
+              {o.label}
+              {value === o.id && <Badge tone="brand">✓</Badge>}
+            </span>
+            <span className="mt-1 block text-[11.5px] leading-5 text-content-2">
+              {o.help}
+            </span>
+          </button>
+        ))}
+      </div>
+      <p className="mt-2 text-[11px] leading-5 text-content-3">
+        {t("cores.awg.switchNote")}
+      </p>
+    </Field>
+  );
+}
+
 function VersionDialog({ coreId, current, queryKey, fetchVersions, onApply, onClose }: {
   coreId: string;
   current?: string | null;
@@ -155,7 +225,8 @@ function VersionDialog({ coreId, current, queryKey, fetchVersions, onApply, onCl
                 {r.prerelease && <Badge tone="warn">pre</Badge>}
                 {isCurrent && <Badge tone="brand">installed</Badge>}
                 <span className="ms-auto truncate text-[11px] text-content-3">
-                  {r.published_at ? String(r.published_at).slice(0, 10) : ""}
+                  {r.published_at ? String(r.published_at).slice(0, 10)
+                    : (r.name ?? "")}
                 </span>
               </button>
             );
@@ -163,6 +234,7 @@ function VersionDialog({ coreId, current, queryKey, fetchVersions, onApply, onCl
         </div>
       )}
 
+      {coreId !== "wireguard" && (
       <div className="mt-3 border-t border-border pt-3">
         <Field label={t("or pin a specific tag")}>
           <div className="flex items-center gap-2">
@@ -175,6 +247,12 @@ function VersionDialog({ coreId, current, queryKey, fetchVersions, onApply, onCl
         {error && <p role="alert" className="mt-2 text-[12px] text-danger">{error}</p>}
         <p className="mt-2 text-[11px] leading-5 text-content-3">{t("The core is downloaded again at that release and restarted. Settings, data and accounts are kept — this is the same path the installer uses.")}</p>
       </div>
+      )}
+      {coreId === "wireguard" && (
+        <p className="mt-3 text-[11px] leading-5 text-content-3">
+          {t("cores.awg.switchNote")}
+        </p>
+      )}
     </Dialog>
   );
 }
@@ -428,7 +506,9 @@ function NodeCoresPanel({ node }: { node: Node }) {
       {versionFor && (
         <VersionDialog
           coreId={versionFor}
-          current={installed.find((c) => c.core_id === versionFor)?.core_version}
+          current={versionFor === "wireguard"
+            ? `awg-${String(installed.find((c) => c.core_id === versionFor)?.settings?.awg_version ?? "1.0")}`
+            : installed.find((c) => c.core_id === versionFor)?.core_version}
           fetchVersions={() => api.get<{ releases: CoreRelease[]; repo?: string }>(
             `/zagros/nodes/${node.id}/cores/${encodeURIComponent(versionFor)}/versions?limit=30`)}
           queryKey={["zagros", "node-core-versions", node.id, versionFor]}
@@ -457,6 +537,7 @@ function NodeInstallDialog({ node, entry, onClose, onDone }: {
   const [mode, setMode] = useState<"simple" | "advanced">("simple");
   const [version, setVersion] = useState("");       // "" = latest
   const [customVersion, setCustomVersion] = useState("");
+  const [awgVersion, setAwgVersion] = useState("1.0");
   const [values, setValues] = useState<Record<string, string>>({});
   const [startNow, setStartNow] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -484,7 +565,9 @@ function NodeInstallDialog({ node, entry, onClose, onDone }: {
       }
     }
     const chosen = customVersion.trim() || version;
-    if (chosen) settings.release_version = chosen.replace(/^v/, "");
+    if (entry.id === "wireguard") {
+      if (mode === "simple") settings.awg_version = awgVersion;
+    } else if (chosen) settings.release_version = chosen.replace(/^v/, "");
     try {
       await api.post(
         `/zagros/nodes/${node.id}/cores/${encodeURIComponent(entry.id)}/lifecycle`,
@@ -525,6 +608,9 @@ function NodeInstallDialog({ node, entry, onClose, onDone }: {
               {t("cores.install.autoNote")} The node downloads and verifies the official release
               itself — nothing is transferred from the panel.
             </p>
+            {entry.id === "wireguard" ? (
+              <AwgVersionPicker value={awgVersion} onChange={setAwgVersion} />
+            ) : (<>
             <Field label={t("cores.install.version")}>
               {versions.isLoading ? <Skeleton className="h-9" /> : (
                 <>
@@ -545,6 +631,7 @@ function NodeInstallDialog({ node, entry, onClose, onDone }: {
               <Input value={customVersion} onChange={(e) => setCustomVersion(e.target.value)}
                 dir="ltr" placeholder={t("leave empty")} />
             </Field>
+            </>)}
           </>
         )}
 
@@ -694,15 +781,22 @@ function MasterCores() {
     onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
   });
 
+  const [reinstallAwgVersion, setReinstallAwgVersion] = useState("1.0");
   const reinstall = useMutation({
-    mutationFn: (id: string) => api.post(`/zagros/cores/${id}/reinstall`),
+    mutationFn: (id: string) => api.post(`/zagros/cores/${id}/reinstall`,
+      id === "wireguard" ? { version: reinstallAwgVersion } : {}),
     onSuccess: (_d, id) => { toast.ok(`${id}: reinstalled (settings kept)`); setReinstallFor(null); invalidate(); },
     onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
   });
 
   const installedIds = useMemo(() => new Set((cores.data?.cores ?? []).map((c) => c.id)), [cores.data]);
+  // importance order (operator decision, 2026-12-10) — same order as the Inbounds tabs
+  const installedCores = useMemo(
+    () => sortCoresByImportance(cores.data?.cores ?? []),
+    [cores.data],
+  );
   const catalog = useMemo(
-    () => (registry.data?.registry ?? []).filter((r) => !installedIds.has(r.id)),
+    () => sortCoresByImportance((registry.data?.registry ?? []).filter((r) => !installedIds.has(r.id))),
     [registry.data, installedIds],
   );
 
@@ -717,6 +811,10 @@ function MasterCores() {
           ]}
         />
       </div>
+
+      <p className="rounded-xl bg-surface-2 p-3 text-[12px] leading-6 text-content-2">
+        {t("cores.freshNote")}
+      </p>
 
       {cores.isError && (
         <Card><ErrorState message={(cores.error as Error).message} onRetry={() => invalidate()} /></Card>
@@ -735,7 +833,7 @@ function MasterCores() {
           </Card>
         ) : (
           <div className="grid gap-4 md:grid-cols-2">
-            {cores.data.cores.map((c) => (
+            {installedCores.map((c) => (
               <Card key={c.id} className={cn(!c.enabled && "opacity-70")}>
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex min-w-0 items-center gap-3">
@@ -758,6 +856,7 @@ function MasterCores() {
                       <p className="truncate text-[11px] text-content-3">
                         {(c.protocols ?? []).join(" · ") || "—"}
                       </p>
+                      <GuideText guide={c.guide} />
                     </div>
                   </div>
                   <Switch
@@ -807,7 +906,11 @@ function MasterCores() {
                   {!c.builtin && (
                     <>
                       <Button size="sm" variant="ghost" loading={false}
-                        onClick={() => setReinstallFor(c)}><RefreshCcw size={13} /> {t("cores.reinstall")}</Button>
+                        onClick={() => {
+                          setReinstallAwgVersion(
+                            String(c.settings?.awg_version ?? "1.0"));
+                          setReinstallFor(c);
+                        }}><RefreshCcw size={13} /> {t("cores.reinstall")}</Button>
                       <div className="ms-auto">
                         <Button size="sm" variant="danger" onClick={() => { setPurge(false); setUninstallFor(c); }}><Trash2 size={13} /></Button>
                       </div>
@@ -832,7 +935,7 @@ function MasterCores() {
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <h3 className="text-[15px] font-semibold">{r.name || r.id}</h3>
-                    <p className="mt-0.5 line-clamp-2 min-h-[2em] text-[11px] text-content-3">{r.description || "—"}</p>
+                    <GuideText guide={r.guide} fallback={r.description || "—"} />
                   </div>
                   <Badge tone="muted">{r.id}</Badge>
                 </div>
@@ -864,8 +967,14 @@ function MasterCores() {
         onClose={() => setReinstallFor(null)}
         onConfirm={() => reinstallFor && reinstall.mutate(reinstallFor.id)}
         title={`${t("cores.reinstall")} — ${reinstallFor?.id ?? ""}`}
-        body="The binary is fetched fresh; settings, data directory and the running state are preserved server-side (secrets never leave the panel)."
+        body={reinstallFor?.id === "wireguard"
+          ? t("cores.awg.switchNote")
+          : "The binary is fetched fresh; settings, data directory and the running state are preserved server-side (secrets never leave the panel)."}
         loading={reinstall.isPending}
+        extra={reinstallFor?.id === "wireguard" ? (
+          <AwgVersionPicker value={reinstallAwgVersion}
+            onChange={setReinstallAwgVersion} />
+        ) : undefined}
       />
         {settingsFor && (
           <CoreSettingsDialog coreId={settingsFor}
@@ -878,7 +987,9 @@ function MasterCores() {
       {versionFor && (
         <VersionDialog
           coreId={versionFor}
-          current={(cores.data?.cores ?? []).find((c) => c.id === versionFor)?.core_version}
+          current={versionFor === "wireguard"
+            ? `awg-${String((cores.data?.cores ?? []).find((c) => c.id === versionFor)?.settings?.awg_version ?? "1.0")}`
+            : (cores.data?.cores ?? []).find((c) => c.id === versionFor)?.core_version}
           fetchVersions={() => api.get<{ releases: CoreRelease[]; repo?: string }>(
             `/zagros/cores/${encodeURIComponent(versionFor)}/versions?limit=30`)}
           queryKey={["zagros", "core-versions", versionFor]}
@@ -938,6 +1049,7 @@ function InstallDialog({ entry, onClose, onDone }: { entry: CoreRegistryEntry; o
   const [mode, setMode] = useState<"simple" | "advanced">("simple");
   const [version, setVersion] = useState(""); // "" = latest
   const [customVersion, setCustomVersion] = useState("");
+  const [awgVersion, setAwgVersion] = useState("1.0");
   const [values, setValues] = useState<Record<string, string>>({});
   const legacyInsecure = entry.security_class === "legacy_insecure";
   const [legacyRiskAck, setLegacyRiskAck] = useState(false);
@@ -977,7 +1089,10 @@ function InstallDialog({ entry, onClose, onDone }: { entry: CoreRegistryEntry; o
       settings.internet_exposure_ack = internetExposureAck;
     }
     const chosen = customVersion.trim() || version;
-    if (chosen) settings.release_version = chosen.replace(/^v/, "");
+    if (entry.id === "wireguard") {
+      // the operator's picker: generation choice, not a release tag
+      if (mode === "simple") settings.awg_version = awgVersion;
+    } else if (chosen) settings.release_version = chosen.replace(/^v/, "");
     try {
       const installed = await api.post<{ enabled?: boolean }>(`/zagros/cores/${entry.id}/install`, { settings, enabled: !legacyInsecure });
       toast.ok(`${entry.id} installed${installed.enabled === false ? " (disabled)" : ""}`);
@@ -994,7 +1109,6 @@ function InstallDialog({ entry, onClose, onDone }: { entry: CoreRegistryEntry; o
   const fields = Object.entries(props);
   return (
     <Dialog open onClose={onClose} title={`install — ${entry.name || entry.id}`}
-      subtitle={entry.description ?? undefined}
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>{t("common.cancel")}</Button>
@@ -1013,6 +1127,10 @@ function InstallDialog({ entry, onClose, onDone }: { entry: CoreRegistryEntry; o
       />
 
       <div className="mt-4 space-y-3.5">
+        <GuideText guide={entry.guide} />
+        <p className="rounded-xl bg-brand-soft/40 p-3 text-[12px] leading-5 text-content-2">
+          {t("cores.guide.afterInstall")}
+        </p>
         {legacyInsecure && (
           <div className="space-y-3 rounded-xl border border-danger/40 bg-danger-soft p-3 text-xs text-danger">
             <p className="font-semibold">{t("Legacy / Insecure")}</p>
@@ -1033,6 +1151,9 @@ function InstallDialog({ entry, onClose, onDone }: { entry: CoreRegistryEntry; o
             <p className="rounded-xl bg-surface-2 p-3 text-[12px] leading-5 text-content-2">
               {t("cores.install.autoNote")}
             </p>
+            {entry.id === "wireguard" ? (
+              <AwgVersionPicker value={awgVersion} onChange={setAwgVersion} />
+            ) : (<>
             <Field label={t("cores.install.version")}>
               {versions.isLoading ? (
                 <Skeleton className="h-9" />
@@ -1055,6 +1176,7 @@ function InstallDialog({ entry, onClose, onDone }: { entry: CoreRegistryEntry; o
             <Field label={t("custom tag (optional)")} hint="e.g. 1.8.23 — overrides the picker">
               <Input value={customVersion} onChange={(e) => setCustomVersion(e.target.value)} dir="ltr" placeholder={t("leave empty")} />
             </Field>
+            </>)}
           </>
         )}
 

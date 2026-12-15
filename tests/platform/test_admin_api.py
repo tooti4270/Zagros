@@ -957,9 +957,12 @@ class TestOutboundsAlpha7:
         assert calls["repo"] == "XTLS/Xray-core"
         assert r.json()["releases"][0]["tag"] == "v1.2.3"
 
-        # wireguard is OS-package managed → honest 404, not a fake list
+        # wireguard: AmneziaWG generation picker (1.0/3.1 pinned
+        # self-built tooling), not an upstream feed
         r = stack["client"].get("/api/zagros/cores/wireguard/versions")
-        assert r.status_code == 404
+        assert r.status_code == 200, r.text
+        assert [x["tag"] for x in r.json()["releases"]] == [
+            "awg-1.0", "awg-3.1"]
         r = stack["client"].get("/api/zagros/cores/ghost/versions")
         assert r.status_code == 404
 
@@ -1042,6 +1045,69 @@ class TestCertificates:
 
         assert client.delete("/api/zagros/certificates/lab-cert").json()["ok"] is True
         assert client.delete("/api/zagros/certificates/lab-cert").status_code == 404
+
+    def test_delete_blocked_while_inbound_uses_cert(self, stack):
+        """Safety batch: cert referenced by an inbound (certificate_ref)
+        or panel network settings cannot be deleted; usage is listed."""
+        client, rt = stack["client"], stack["rt"]
+        r = client.post("/api/zagros/certificates/self-signed", json={
+            "name": "inuse-cert", "common_name": "inuse.example.com"})
+        assert r.status_code == 200, r.text
+        cert_id = r.json()["certificate"]["id"]
+        fake = stack["plain"]
+        client.post(f"/api/zagros/cores/{fake}/install", json={})
+        try:
+            asyncio.run(rt.studio_store.save_document(fake, {"inbounds": [
+                {"tag": "tls-in", "certificate_ref": "inuse-cert"}]}))
+            listed = client.get("/api/zagros/certificates").json()
+            row = next(c for c in listed["certificates"]
+                       if c["name"] == "inuse-cert")
+            assert row["in_use"] is True
+            assert any(u["type"] == "inbound" and u["tag"] == "tls-in"
+                       for u in row["usages"])
+            r = client.delete("/api/zagros/certificates/inuse-cert")
+            assert r.status_code == 409, r.text
+            detail = r.json()["detail"]
+            assert detail["code"] == "certificate_in_use"
+            assert detail["usages"][0]["tag"] == "tls-in"
+            # panel network settings reference also blocks
+            asyncio.run(rt.studio_store.save_document(fake, {"inbounds": []}))
+            asyncio.run(rt.kv.set_value(
+                "admin.panel.network.v1",
+                {"tls_certificate_id": cert_id}))
+            r = client.delete("/api/zagros/certificates/inuse-cert")
+            assert r.status_code == 409, r.text
+            assert any(u["type"] == "panel"
+                       for u in r.json()["detail"]["usages"])
+        finally:
+            asyncio.run(rt.kv.set_value("admin.panel.network.v1", None))
+            asyncio.run(rt.studio_store.save_document(fake, {"inbounds": []}))
+        assert client.delete(
+            "/api/zagros/certificates/inuse-cert").json()["ok"] is True
+
+    def test_template_delete_requires_confirmation(self, stack):
+        """Safety batch: subscription template delete needs ?confirm=true."""
+        client = stack["client"]
+        starter = client.get(
+            "/api/zagros/subscription/templates/starter").text
+        r = client.post(
+            "/api/zagros/subscription/templates",
+            data={"activate": "false"},
+            files={"file": ("safety-test.html", starter, "text/html")})
+        assert r.status_code == 200, r.text
+        r = client.delete(
+            "/api/zagros/subscription/templates/safety-test.html")
+        assert r.status_code == 400, r.text
+        assert r.json()["detail"]["code"] == \
+            "template_delete_confirmation_required"
+        names = [t["name"] for t in client.get(
+            "/api/zagros/subscription/templates").json()["templates"]]
+        assert "safety-test.html" in names  # still there
+        r = client.delete(
+            "/api/zagros/subscription/templates/safety-test.html"
+            "?confirm=true")
+        assert r.status_code == 200, r.text
+        assert r.json()["deleted"] == "safety-test.html"
 
     def test_import_rejects_mismatched_pair(self, stack, tmp_path):
         client = stack["client"]

@@ -1692,3 +1692,29 @@ def test_listener_pruning_is_recorded_once() -> None:
     driver.settings["feature_ovpn"] = True
     asyncio.run(driver.start())
     assert 1194 not in driver.settings["factory_listeners_pruned"]
+
+
+def test_vpncmd_logins_are_paced_past_the_dos_window(monkeypatch) -> None:
+    """Live-proven: unpaced single-command logins tripped SoftEther's
+    management DoS guard mid studio-apply ('exited during client login')."""
+    import time
+
+    import app.cores.routing.softether_client as channel
+    from app.cores.drivers.softether.backend import LocalSoftEtherBackend
+
+    backend = LocalSoftEtherBackend({
+        "server": "localhost", "hub": "DEFAULT",
+        "vpncmd_login_interval_seconds": 0.25,
+    })
+    monkeypatch.setattr(backend, "vpncmd_binary", lambda: "/vpncmd")
+    starts = []
+
+    def run(argv, **_kwargs):
+        starts.append(time.monotonic())
+        return "The command completed successfully.\n"
+
+    monkeypatch.setattr(channel, "run_vpncmd_pty", run)
+    for _ in range(3):
+        backend._cmd("ServerInfoGet", hub=False)
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    assert all(gap >= 0.24 for gap in gaps), gaps

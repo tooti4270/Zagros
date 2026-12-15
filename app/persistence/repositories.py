@@ -201,11 +201,15 @@ class SQLQuotaStore:
 
     async def reset(self, user_id: int) -> None:
         def _sync() -> None:
+            # §2 L6: ONE atomic UPDATE. The old read-modify-write
+            # loaded the row, zeroed it and committed — a recorder
+            # add() landing between the load and the commit was
+            # silently overwritten back to zero.
             with self._sf() as s:
-                row = s.get(UserUsageModel, user_id)
-                if row is not None:
-                    row.uplink_bytes = 0
-                    row.downlink_bytes = 0
+                s.execute(
+                    update(UserUsageModel)
+                    .where(UserUsageModel.user_id == user_id)
+                    .values(uplink_bytes=0, downlink_bytes=0))
                 s.commit()
         await asyncio.to_thread(_sync)
 
@@ -577,15 +581,27 @@ _PORTAL_SETTINGS_KEY = "portal.settings"
 class SQLPortalSettingsStore:
     def __init__(self, session_factory) -> None:
         self._sf = session_factory
+        self._cache: tuple[float, PortalSettings] | None = None
 
     async def get_portal_settings(self) -> PortalSettings:
+        # Read on every subscription/clients render; written rarely.
+        # 5 s cache, invalidated synchronously on save below.
+        import time
+
+        if self._cache is not None and \
+                time.monotonic() - self._cache[0] < 5:
+            return self._cache[1].model_copy(deep=True)
+
         def _sync() -> PortalSettings:
             with self._sf() as s:
                 row = s.get(SettingModel, _PORTAL_SETTINGS_KEY)
                 if row is None:
                     return PortalSettings()
                 return PortalSettings.model_validate(row.value_json or {})
-        return await asyncio.to_thread(_sync)
+
+        settings = await asyncio.to_thread(_sync)
+        self._cache = (time.monotonic(), settings)
+        return settings.model_copy(deep=True)
 
     async def save_portal_settings(self, settings: PortalSettings) -> PortalSettings:
         # normalize at the persistence edge too so ANY writer (HTTP router,
@@ -609,7 +625,9 @@ class SQLPortalSettingsStore:
             except Exception:  # noqa: BLE001 - cache hygiene never fails a save
                 pass
             return settings
-        return await asyncio.to_thread(_sync)
+        saved = await asyncio.to_thread(_sync)
+        self._cache = None
+        return saved
 
 
 # --------------------------------------------------------------------- #
@@ -683,6 +701,18 @@ class UserRepository:
     def __init__(self, session_factory, cipher: SecretsCipher | None = None) -> None:
         self._sf = session_factory
         self._cipher = cipher
+        # Perf (optimize/perf P4): account_owners() cache. The usage
+        # recorder asks for the full {(core, account): user} map on every
+        # tick; ownership rows change only through this repository's own
+        # mutators (delete_user / upsert_core_account / delete_account —
+        # revoked_at is never written anywhere), each of which bumps the
+        # generation after committing, so a stale map is never served.
+        self._owners_cache: dict[tuple[str, str], int] | None = None
+        self._owners_generation = 0
+
+    def _invalidate_owners(self) -> None:
+        self._owners_generation += 1
+        self._owners_cache = None
 
     # ---------------- users ---------------- #
     def upsert_user(self, *, username: str, status: str = "active",
@@ -904,6 +934,7 @@ class UserRepository:
                       .where(UserCoreAccountModel.user_id == user_id))
             s.execute(delete(UserModel).where(UserModel.id == user_id))
             s.commit()
+        self._invalidate_owners()
 
     # ---------------- core accounts ---------------- #
     def upsert_core_account(self, *, user_id: int, core_id: str, account_id: str,
@@ -933,7 +964,30 @@ class UserRepository:
             if enc is not None:
                 row.credentials_enc = enc
             s.commit()
+            self._invalidate_owners()
             return row.id
+
+    def revoke_accounts_of(self, user_id: int) -> int:
+        """Revoke EVERY live account row of a user (seam map §2.5 step 4):
+        ``revoked_at`` is the deletion event for the engine — node payload
+        builders read through ``accounts_of``/``accounts_of_core``, which
+        already filter revoked rows out, so the user vanishes from the
+        next sync with no node-side change. Returns the rows revoked."""
+        from datetime import datetime, timezone
+
+        with self._sf() as s:
+            result = s.execute(
+                update(UserCoreAccountModel)
+                .where(UserCoreAccountModel.user_id == user_id,
+                       UserCoreAccountModel.revoked_at.is_(None))
+                .values(revoked_at=datetime.now(timezone.utc),
+                        enabled=False)
+            )
+            s.commit()
+            count = int(result.rowcount or 0)
+        if count:
+            self._invalidate_owners()
+        return count
 
     def set_account_enabled(self, *, user_id: int, core_id: str,
                             account_id: str, enabled: bool) -> None:
@@ -1003,16 +1057,32 @@ class UserRepository:
                        UserCoreAccountModel.account_id == account_id)
             )
             s.commit()
+        self._invalidate_owners()
 
     def account_owners(self) -> dict[tuple[str, str], int]:
-        """The {(core_id, account_id): user_id} attribution map for quota folds."""
+        """The {(core_id, account_id): user_id} attribution map for quota folds.
+
+        Cached on the repository instance (P4): the map is rebuilt only
+        after a mutator on this repository changes ownership rows. A copy
+        is returned so callers may freely merge/mutate it.
+        """
+        if self._owners_cache is not None:
+            return dict(self._owners_cache)
+        generation = self._owners_generation
         with self._sf() as s:
             rows = s.execute(
                 select(UserCoreAccountModel.core_id, UserCoreAccountModel.account_id,
                        UserCoreAccountModel.user_id)
                 .where(UserCoreAccountModel.revoked_at.is_(None))
             ).all()
-            return {(core_id, account_id): user_id for core_id, account_id, user_id in rows}
+            owners = {(core_id, account_id): user_id
+                      for core_id, account_id, user_id in rows}
+        # Publish only if no mutator committed while the SELECT ran —
+        # otherwise the next caller rebuilds instead of serving a map
+        # that predates the mutation.
+        if generation == self._owners_generation:
+            self._owners_cache = owners
+        return dict(owners)
 
 
 class SQLSettingsKV:
@@ -1085,10 +1155,18 @@ class SQLCoreHostStore:
     #: every OTHER extras key round-trips through HostEntry.extras verbatim
     #: (marzban-era attributes we do not interpret stay preserved).
     _KNOWN_EXTRAS = ("mux_enable", "fragment_setting", "noise_setting",
-                     "random_user_agent", "use_sni_as_host")
+                     "random_user_agent", "use_sni_as_host",
+                     "address_selection_mode", "address_selection_ttl",
+                     "sni_selection_mode", "sni_selection_ttl",
+                     "host_selection_mode", "host_selection_ttl")
 
     def __init__(self, session_factory) -> None:
         self._sf = session_factory
+        # list_grouped runs once per core per user on every clients
+        # list / subscription render; entries only change via
+        # replace_tags (which invalidates). 10 s TTL bounds staleness
+        # from any out-of-band DB edit.
+        self._grouped_cache: dict[str, tuple[float, dict]] = {}
 
     # ---- mapping helpers -------------------------------------------- #
     @staticmethod
@@ -1115,6 +1193,12 @@ class SQLCoreHostStore:
             noise_setting=known.get("noise_setting"),
             random_user_agent=bool(known.get("random_user_agent", False)),
             use_sni_as_host=bool(known.get("use_sni_as_host", False)),
+            address_selection_mode=known.get("address_selection_mode") or "random",
+            address_selection_ttl=known.get("address_selection_ttl"),
+            sni_selection_mode=known.get("sni_selection_mode") or "random",
+            sni_selection_ttl=known.get("sni_selection_ttl"),
+            host_selection_mode=known.get("host_selection_mode") or "random",
+            host_selection_ttl=known.get("host_selection_ttl"),
             extras=extras,
         )
 
@@ -1140,6 +1224,13 @@ class SQLCoreHostStore:
     # ---- port ------------------------------------------------------- #
     async def list_grouped(self, core_id: str) -> dict[str, list["HostEntry"]]:
         """``{inbound_tag: [entries in priority order]}`` for one core."""
+        import copy
+        import time
+
+        cached = self._grouped_cache.get(core_id)
+        if cached is not None and time.monotonic() - cached[0] < 10:
+            return copy.deepcopy(cached[1])
+
         def _sync():
             with self._sf() as s:
                 rows = (s.query(CoreHostModel)
@@ -1151,7 +1242,10 @@ class SQLCoreHostStore:
                 for row in rows:
                     grouped.setdefault(row.inbound_tag, []).append(self._to_entry(row))
                 return grouped
-        return await asyncio.to_thread(_sync)
+
+        grouped = await asyncio.to_thread(_sync)
+        self._grouped_cache[core_id] = (time.monotonic(), grouped)
+        return copy.deepcopy(grouped)
 
     async def replace_tags(self, core_id: str,
                            tags: dict[str, list["HostEntry"]]) -> None:
@@ -1162,14 +1256,47 @@ class SQLCoreHostStore:
         def _sync() -> None:
             with self._sf() as s:
                 for tag, entries in tags.items():
-                    (s.query(CoreHostModel)
-                     .filter(CoreHostModel.core_id == core_id,
-                             CoreHostModel.inbound_tag == tag)
-                     .delete(synchronize_session=False))
+                    existing = (s.query(CoreHostModel)
+                                .filter(CoreHostModel.core_id == core_id,
+                                        CoreHostModel.inbound_tag == tag)
+                                .order_by(CoreHostModel.sort,
+                                          CoreHostModel.id)
+                                .all())
+                    # Identity-preserving replace: a row that still
+                    # exists (same remark/address/port) keeps its id,
+                    # so rhost wraps + service memberships pointing at
+                    # it survive a hosts PUT instead of dangling.
+                    pool: dict[tuple, list] = {}
+                    for row in existing:
+                        pool.setdefault(
+                            (row.remark or "", row.address or "",
+                             row.port), []).append(row)
+                    kept: set[int] = set()
                     for sort, entry in enumerate(entries):
-                        s.add(self._to_row(core_id, tag, sort, entry))
+                        key = (entry.remark or "", entry.address or "",
+                               entry.port)
+                        match = None
+                        for row in pool.get(key, []):
+                            if row.id not in kept:
+                                match = row
+                                break
+                        fresh = self._to_row(core_id, tag, sort, entry)
+                        if match is None:
+                            s.add(fresh)
+                        else:
+                            kept.add(match.id)
+                            for field in ("sort", "remark", "address",
+                                          "port", "sni", "host_header",
+                                          "path", "security", "alpn",
+                                          "fingerprint", "extras"):
+                                setattr(match, field,
+                                        getattr(fresh, field))
+                    for row in existing:
+                        if row.id not in kept:
+                            s.delete(row)
                 s.commit()
-        return await asyncio.to_thread(_sync)
+        await asyncio.to_thread(_sync)
+        self._grouped_cache.pop(core_id, None)
 
 
 class InMemoryCoreHostStore:

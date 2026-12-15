@@ -13,6 +13,13 @@ Restore supports four sources:
     A Go panel with a completely different shape: clients live inside the
     ``inbounds.settings`` JSON (or in a ``clients`` table on newer builds),
     traffic in ``client_traffics``, and panel logins in ``users``.
+``rebecca``
+    A ``.rbbackup`` archive (tar.gz/zip: ``manifest.json`` + a SQLite file,
+    a MySQL dump, or a legacy JSON dump). The schema is Marzban-derived but
+    richer — services with host memberships and per-admin links, next
+    plans, on-hold state, admin roles/limits — and the listener
+    definitions live in the ``xray_config`` table's JSON document, so the
+    inbounds can be materialized like 3x-ui's.
 
 Everything is normalised into :class:`~app.persistence.legacy_reader.LegacySnapshot`
 so one honest code path — ``build_migration_plan`` + ``LegacyImportService`` —
@@ -34,8 +41,8 @@ from app.platform.restore_errors import (  # noqa: F401  (re-exported)
     RestoreSourceError,
 )
 
-SOURCES: tuple[str, ...] = ("zagros", "marzban", "pasarguard", "3x-ui")
-FOREIGN_SOURCES: tuple[str, ...] = ("marzban", "pasarguard", "3x-ui")
+SOURCES: tuple[str, ...] = ("zagros", "marzban", "pasarguard", "3x-ui", "rebecca")
+FOREIGN_SOURCES: tuple[str, ...] = ("marzban", "pasarguard", "3x-ui", "rebecca")
 
 # Zagros usernames: 3–32 chars of [a-z0-9_]
 _USERNAME_OK = re.compile(r"[^a-z0-9_]+")
@@ -70,6 +77,19 @@ def identify_database(db_path: Path) -> dict[str, Any]:
         return {"source": None, "confidence": 0.0, "evidence": [f"unreadable: {exc}"]}
     has_3xui = len(_3XUI_TABLES & tables)
     has_marzban = len(_MARZBAN_TABLES & tables)
+    # Rebecca markers no other supported panel has: schema v2 renamed
+    # proxies→user_credentials and jwt→auth_secrets; older Rebecca still
+    # carries services+service_hosts next to the Marzban tables (a Zagros
+    # merged file has those too, but its users table is platform-shaped
+    # and it has rhosts — Rebecca never does).
+    rebecca_markers = {"auth_secrets", "user_credentials"} & tables
+    if rebecca_markers:
+        return {"source": "rebecca", "confidence": 1.0,
+                "evidence": sorted(rebecca_markers)}
+    if ({"services", "service_hosts", "proxies", "hosts"} <= tables
+            and "rhosts" not in tables):
+        return {"source": "rebecca", "confidence": 0.9,
+                "evidence": ["services", "service_hosts"]}
     if has_3xui and "client_traffics" in tables:
         return {"source": "3x-ui", "confidence": 1.0 if has_3xui == 2 else 0.7,
                 "evidence": sorted(_3XUI_TABLES & tables)}
@@ -109,6 +129,7 @@ def pick_database(root: Path, source: str) -> Path:
             f"no SQLite database found in the archive (looked under {root})")
     preferred = {"3x-ui": ("x-ui.db",), "marzban": ("db.sqlite3", "marzban.db"),
                  "pasarguard": ("db.sqlite3", "pasarguard.db"),
+                 "rebecca": ("database.sqlite3",),
                  "zagros": ("zagros.db", "database.sqlite3",
                             "zagros.sqlite3")}.get(source, ())
     for name in preferred:
@@ -533,28 +554,59 @@ def read_3x_ui(db_path: Path) -> tuple[LegacySnapshot, dict[str, Any]]:
             importable_tags.setdefault(spec["protocol"], []).append(spec["tag"])
 
         taken: set[str] = set()
-        for index, client in enumerate(clients, start=1):
-            email = (client.get("email") or "").strip()
-            if not email:
-                notes["skipped"].append(f"client #{index}: no email — SKIPPED")
+        # §4 L5: group client rows by email BEFORE mapping to users.
+        # Older 3x-ui layouts repeat one customer once per inbound;
+        # one user per row split a single paying customer into several
+        # partial accounts (split quota, split expiry, split traffic).
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        first_index: dict[str, int] = {}
+        for position, row in enumerate(clients, start=1):
+            row_email = (row.get("email") or "").strip()
+            if not row_email:
+                notes["skipped"].append(
+                    f"client #{position}: no email — SKIPPED")
                 continue
+            grouped.setdefault(row_email, []).append(row)
+            first_index.setdefault(row_email, position)
+        for email, rows in grouped.items():
+            index = first_index[email]
+            client = dict(rows[0])
+            merged_links: list[dict[str, Any]] = []
+            for row in rows:
+                row_links = row.get("_links") or []
+                if not row_links and row.get("_protocol"):
+                    # settings-era rows ARE their own link (see the
+                    # single-row fallback in the proxy loop below)
+                    row_links = [row]
+                merged_links.extend(row_links)
+            if merged_links:
+                client["_links"] = merged_links
             username, note = sanitize_username(email, taken)
             if note:
                 notes["renamed_users"].append({"username": username, "note": note})
             traffic_row = traffic.get(email) or {}
             used = int(traffic_row.get("up") or 0) + int(traffic_row.get("down") or 0)
             # newer builds keep the cap on the client row, in gigabytes
-            total_gb = client.get("total_gb") or client.get("totalGB") or 0
-            total = int(traffic_row.get("total") or 0) or int(
-                float(total_gb or 0) * 1024 ** 3)
-            expiry_ms = int(traffic_row.get("expiry_time")
-                            or client.get("expiry_time")
-                            or client.get("expiryTime") or 0)
-            enabled = bool(traffic_row.get("enable", client.get("enable", True)))
-            limit_ip = (client.get("limit_ip") if client.get("limit_ip") is not None
-                        else client.get("limitIp") or 0)
+            total = int(traffic_row.get("total") or 0) or max(
+                (int(float(r.get("total_gb") or r.get("totalGB") or 0)
+                     * 1024 ** 3) for r in rows), default=0)
+            expiry_ms = int(traffic_row.get("expiry_time") or 0) or max(
+                (int(r.get("expiry_time") or r.get("expiryTime") or 0)
+                 for r in rows), default=0)
+            enabled = any(
+                bool(traffic_row.get("enable", r.get("enable", True)))
+                for r in rows)
+            limit_ip = 0
+            for r in rows:
+                candidate = (r.get("limit_ip")
+                             if r.get("limit_ip") is not None
+                             else r.get("limitIp") or 0)
+                try:
+                    limit_ip = max(limit_ip, int(candidate))
+                except (TypeError, ValueError):
+                    pass
             ips = _summarize_client_ips(limits_ip.get(email))
-            ip_limit = int(limit_ip) if str(limit_ip).isdigit() and int(limit_ip) > 0 else None
+            ip_limit = limit_ip if limit_ip > 0 else None
 
             user_id = index
             snapshot.users.append({
@@ -583,7 +635,8 @@ def read_3x_ui(db_path: Path) -> tuple[LegacySnapshot, dict[str, Any]]:
                 links = [client]
             seen: set[str] = set()
             for link in links:
-                protocol = (link.get("protocol") or client.get("_protocol") or "").lower()
+                protocol = (link.get("protocol") or link.get("_protocol")
+                            or client.get("_protocol") or "").lower()
                 if not protocol or protocol in seen:
                     continue
                 seen.add(protocol)
@@ -778,9 +831,470 @@ def read_marzban_like(db_path: Path) -> tuple[LegacySnapshot, dict[str, Any]]:
     return snapshot, notes
 
 
+# --------------------------------------------------------------------------- #
+# Rebecca (.rbbackup payload database)
+# --------------------------------------------------------------------------- #
+# Tables whose rows this importer deliberately does NOT carry over. They are
+# counted and named in the preview's unmapped report — a migration that
+# silently drops the operator's telegram settings or label groups is how
+# trust dies; naming them lets the operator re-create what matters.
+_REBECCA_UNMAPPED_TABLES: dict[str, str] = {
+    "telegram_settings": "telegram bot settings (re-enter in Settings)",
+    "notification_rules": "notification rules",
+    "notification_recipients": "notification recipients",
+    "panel_settings": "panel settings",
+    "subscription_settings": "subscription page settings/templates",
+    "subscription_domains": "per-admin subscription domains",
+    "haproxy_configs": "HAProxy SNI routing",
+    "haproxy_targets": "HAProxy SNI routing",
+    "haproxy_templates": "HAProxy SNI routing",
+    "entity_groups": "label groups",
+    "entity_group_members": "label group memberships",
+    "entity_tags": "label tags",
+    "entity_notes": "entity notes",
+    "user_templates": "user templates",
+    "admin_api_keys": "admin API keys (re-issue after import)",
+    "admin_sessions": "admin sessions (everyone signs in again)",
+    "recent_actions": "action history / rollback log",
+    "default_certificates": "default TLS certificate pair",
+    "tls": "default TLS certificate pair",
+    "warp_accounts": "WARP accounts",
+    "nordvpn_settings": "NordVPN settings",
+    "outbound_subscriptions": "outbound subscriptions",
+    "webhook_events": "webhook history",
+    "access_insights": "access insights",
+}
+
+# Host columns with no Zagros counterpart (rotation pools, FinalMask, …).
+_REBECCA_HOST_UNMAPPED = (
+    "address_options", "sni_options", "host_options", "finalmask",
+    "client_settings", "dns_primary", "dns_secondary", "host_encryption",
+    "pinned_peer_cert_sha256", "verify_peer_cert_by_name",
+)
+
+
+def _truthy(value: Any) -> bool:
+    return value in (1, True, "1", "true", "True")
+
+
+def read_rebecca(db_path: Path) -> tuple[LegacySnapshot, dict[str, Any]]:
+    """Map a Rebecca database (the ``.rbbackup`` payload) onto a snapshot.
+
+    Tolerant of both schema generations: pre-v2 (``proxies`` /
+    ``admins_services`` / ``jwt`` / ``users.subadress``) and v2
+    (``user_credentials`` / ``service_admins`` / ``auth_secrets`` /
+    ``users.subscription_token``). Everything with a Zagros counterpart is
+    carried; everything else lands in ``notes["unmapped"]`` by name+count.
+    """
+    from app.persistence.migration import is_verifiable_hash
+
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+    snapshot = LegacySnapshot()
+    notes: dict[str, Any] = {"generated_admin_passwords": {}, "skipped": [],
+                             "unsupported": [], "unmapped": []}
+    unmapped = notes["unmapped"]
+    try:
+        tables = {row[0] for row in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if "users" not in tables or "admins" not in tables:
+            raise RestoreSourceError(
+                "this database has no users/admins table — it is not a "
+                "Rebecca backup payload")
+        notes["tables"] = sorted(tables)
+
+        def rows_of(*names: str) -> list[dict[str, Any]]:
+            for name in names:
+                if name in tables:
+                    return _rows(con, name)
+            return []
+
+        # ---- admins -------------------------------------------------- #
+        admin_names: dict[Any, str] = {}
+        for row in _rows(con, "admins"):
+            username = str(row.get("username") or "").strip()
+            if not username:
+                continue
+            admin_names[row.get("id")] = username
+            role = str(row.get("role") or "standard").strip().lower()
+            entry: dict[str, Any] = {
+                "id": row.get("id"),
+                "username": username,
+                "hashed_password": row.get("hashed_password") or "",
+                # Rebecca roles: standard/reseller are scoped, sudo and
+                # full_access are global — Zagros has exactly that split.
+                "is_sudo": role in ("sudo", "full_access")
+                           or _truthy(row.get("is_sudo")),
+                "role": role,
+                "telegram_id": row.get("telegram_id"),
+                "created_at": row.get("created_at"),
+                "users_usage": int(row.get("users_usage") or 0),
+                "use_service_limits": _truthy(
+                    row.get("use_service_traffic_limits")),
+                "max_users": row.get("users_limit"),
+                "expire": row.get("expire"),
+                "status": str(row.get("status") or "active"),
+            }
+            # Rebecca's single data_limit is governed by traffic_limit_mode:
+            # 'used_traffic' caps consumption, 'created_traffic' caps the
+            # sum of issued quotas — Zagros has a separate cap for each.
+            if row.get("data_limit"):
+                mode = str(row.get("traffic_limit_mode") or "used_traffic")
+                if mode == "created_traffic":
+                    entry["traffic_alloc_limit"] = int(row["data_limit"])
+                else:
+                    entry["traffic_consume_limit"] = int(row["data_limit"])
+            if row.get("permissions") not in (None, "", "{}"):
+                unmapped.append(
+                    f"admin '{username}': Rebecca permission matrix is not "
+                    "carried (different shape) — role/limits were; review "
+                    "the admin's sections after import")
+            for counter in ("lifetime_usage", "created_traffic",
+                            "deleted_users_usage"):
+                if row.get(counter):
+                    unmapped.append(
+                        f"admin '{username}': {counter}="
+                        f"{row[counter]} counter is not carried "
+                        "(per-service link counters are)")
+                    break
+            if not is_verifiable_hash(entry["hashed_password"]):
+                password = _generated_password()
+                entry["generated_password"] = password
+                notes["generated_admin_passwords"][username] = password
+            snapshot.admins.append(entry)
+
+        # ---- services + links ---------------------------------------- #
+        service_names: dict[Any, str] = {}
+        for row in rows_of("services"):
+            name = str(row.get("name") or "").strip()
+            if not name:
+                continue
+            service_names[row.get("id")] = name
+            placeholder = row.get("subscription_placeholder_settings")
+            snapshot.services.append({
+                "id": row.get("id"), "name": name,
+                "description": row.get("description"),
+                "flow": row.get("flow"),
+                "used_traffic": int(row.get("used_traffic") or 0),
+                "lifetime_used_traffic":
+                    int(row.get("lifetime_used_traffic") or 0),
+                "users_usage": int(row.get("users_usage") or 0),
+                "usage_coefficient":
+                    float(row.get("usage_coefficient") or 1.0),
+                "subscription_placeholder_settings":
+                    placeholder if isinstance(placeholder, str)
+                    else json.dumps(placeholder or {}),
+            })
+        host_rows = rows_of("hosts")
+        host_ids = {row.get("id") for row in host_rows}
+        for row in rows_of("service_hosts"):
+            if row.get("service_id") in service_names \
+                    and row.get("host_id") in host_ids:
+                snapshot.service_hosts.append({
+                    "service_id": row.get("service_id"),
+                    "host_id": row.get("host_id"),
+                    "sort": int(row.get("sort") or 0),
+                })
+        for row in rows_of("service_admins", "admins_services"):
+            if row.get("service_id") not in service_names \
+                    or row.get("admin_id") not in admin_names:
+                continue
+            snapshot.service_admins.append({
+                "admin_id": row.get("admin_id"),
+                "admin_username": admin_names[row.get("admin_id")],
+                "service_id": row.get("service_id"),
+                "used_traffic": int(row.get("used_traffic") or 0),
+                "lifetime_used_traffic":
+                    int(row.get("lifetime_used_traffic") or 0),
+                "created_traffic": int(row.get("created_traffic") or 0),
+                "deleted_users_usage":
+                    int(row.get("deleted_users_usage") or 0),
+                "data_limit": row.get("data_limit"),
+                "traffic_limit_mode":
+                    row.get("traffic_limit_mode") or "used_traffic",
+                "show_user_traffic": _truthy(row.get("show_user_traffic", 1)),
+                "users_limit": row.get("users_limit"),
+                "delete_user_usage_limit_enabled": _truthy(
+                    row.get("delete_user_usage_limit_enabled")),
+                "delete_user_usage_limit":
+                    row.get("delete_user_usage_limit"),
+                "usage_coefficient": row.get("usage_coefficient"),
+            })
+
+        # ---- users + proxies ------------------------------------------ #
+        user_flow: dict[Any, str] = {}
+        custom_subs = 0
+        speed_rounded = 0
+        for row in _rows(con, "users"):
+            username = str(row.get("username") or "").strip()
+            if not username:
+                notes["skipped"].append(
+                    f"user id={row.get('id')}: no username — SKIPPED")
+                continue
+            if row.get("flow"):
+                user_flow[row.get("id")] = str(row["flow"])
+            if row.get("subscription_token") or row.get("subadress"):
+                custom_subs += 1
+            # Rebecca caps speed in kbps (one number, both directions);
+            # Zagros stores whole Mbps per direction.
+            kbps = int(row.get("speed_limit_kbps") or 0)
+            mbps = (kbps + 500) // 1000 if kbps else 0
+            if kbps and mbps * 1000 != kbps:
+                speed_rounded += 1
+            # Zagros validates credential_key on every user response; a
+            # malformed source key would 500 the whole user list.
+            credential_key = row.get("credential_key")
+            if credential_key and not re.fullmatch(
+                    r"[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
+                    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+                    str(credential_key)):
+                unmapped.append(
+                    f"user '{username}': credential_key is not a 32-char "
+                    "hex/UUID key — dropped (proxy credentials were kept)")
+                credential_key = None
+            snapshot.users.append({
+                "id": row.get("id"),
+                "username": username,
+                "status": str(row.get("status") or "active").lower(),
+                "note": _fit_note(row.get("note")),
+                "data_limit": row.get("data_limit"),
+                "download_limit_mbps": mbps,
+                "upload_limit_mbps": mbps,
+                "expire": row.get("expire"),
+                "created_at": row.get("created_at"),
+                "used_traffic": int(row.get("used_traffic") or 0),
+                "data_limit_reset_strategy":
+                    row.get("data_limit_reset_strategy") or "no_reset",
+                # Rebecca ip_limit 0 = unlimited; Zagros NULL = unlimited.
+                "ip_limit": int(row["ip_limit"]) if row.get("ip_limit") else None,
+                "device_limit": None,
+                # carried for the extras applier (source id space):
+                "service_id": row.get("service_id"),
+                "admin_id": row.get("admin_id"),
+                "admin_username": admin_names.get(row.get("admin_id")),
+                "credential_key": credential_key,
+                "on_hold_expire_duration": row.get("on_hold_expire_duration"),
+                "on_hold_timeout": row.get("on_hold_timeout"),
+                "auto_delete_in_days": row.get("auto_delete_in_days"),
+                "telegram_id": row.get("telegram_id"),
+                "contact_number": row.get("contact_number"),
+                "sub_revoked_at": row.get("sub_revoked_at"),
+            })
+        if custom_subs:
+            unmapped.append(
+                f"{custom_subs} user(s) had a custom subscription address "
+                "(subadress) — Zagros serves the signed token link instead; "
+                "those users need their new link")
+        if speed_rounded:
+            unmapped.append(
+                f"{speed_rounded} user(s) had a kbps speed cap rounded to "
+                "whole Mbps (Zagros granularity)")
+
+        for row in rows_of("user_credentials", "proxies"):
+            protocol = str(row.get("type") or "").strip().lower()
+            if protocol == "ss":
+                protocol = "shadowsocks"
+            settings = _json_field(row.get("settings"), {}) or {}
+            if not isinstance(settings, dict):
+                settings = {}
+            flow = user_flow.get(row.get("user_id"))
+            if protocol == "vless" and flow and not settings.get("flow"):
+                settings = {**settings, "flow": flow}
+            snapshot.proxies.append({
+                "id": row.get("id"), "user_id": row.get("user_id"),
+                "type": protocol, "settings": settings,
+            })
+        snapshot.excluded_inbounds = [
+            {"proxy_id": row.get("proxy_id"),
+             "inbound_tag": row.get("inbound_tag")}
+            for row in rows_of("exclude_inbounds_association")
+            if row.get("inbound_tag")
+        ]
+        # The legacy writer reads exclusions off the proxy dict itself
+        # (3x-ui shape); the platform mapper reads the snapshot list.
+        # Feed both or the restriction silently vanishes on one side.
+        excl_by_proxy: dict[Any, list[str]] = {}
+        for row in snapshot.excluded_inbounds:
+            excl_by_proxy.setdefault(row["proxy_id"], []).append(
+                row["inbound_tag"])
+        for proxy in snapshot.proxies:
+            tags = excl_by_proxy.get(proxy.get("id"))
+            if tags:
+                proxy["excluded_inbounds"] = tags
+        trigger_map = {"either": "either", "data": "data",
+                       "traffic": "data", "data_limit": "data",
+                       "expire": "expire", "time": "expire",
+                       "both": "both"}
+        for row in rows_of("next_plans"):
+            trigger = str(row.get("trigger_on") or "either").strip().lower()
+            if trigger not in trigger_map:
+                unmapped.append(
+                    f"next plan trigger_on '{trigger}' is not a Zagros "
+                    "trigger — imported as 'either'")
+            snapshot.next_plans.append({
+                "user_id": row.get("user_id"),
+                "position": int(row.get("position") or 0),
+                "data_limit": int(row.get("data_limit") or 0),
+                "expire": row.get("expire"),
+                "add_remaining_traffic":
+                    _truthy(row.get("add_remaining_traffic")),
+                "fire_on_either": _truthy(row.get("fire_on_either")),
+                "increase_data_limit":
+                    _truthy(row.get("increase_data_limit")),
+                "start_on_first_connect":
+                    _truthy(row.get("start_on_first_connect")),
+                "trigger_on": trigger_map.get(trigger, "either"),
+            })
+
+        # ---- hosts ----------------------------------------------------- #
+        host_extra_counts: dict[str, int] = {}
+        for row in host_rows:
+            for column in _REBECCA_HOST_UNMAPPED:
+                if row.get(column) not in (None, "", "[]", "{}", 0):
+                    host_extra_counts[column] = \
+                        host_extra_counts.get(column, 0) + 1
+            snapshot.hosts.append({
+                "id": row.get("id"),
+                "remark": row.get("remark") or "",
+                "address": row.get("address") or "{SERVER_IP}",
+                "port": row.get("port"),
+                "sni": row.get("sni"),
+                "host": row.get("host"),
+                "path": row.get("path"),
+                "security": row.get("security") or "inbound_default",
+                "alpn": row.get("alpn"),
+                "fingerprint": row.get("fingerprint"),
+                "inbound_tag": row.get("inbound_tag"),
+                "allowinsecure": _truthy(row.get("allowinsecure")),
+                "is_disabled": _truthy(row.get("is_disabled")),
+                "mux_enable": _truthy(row.get("mux_enable")),
+                "fragment_setting": row.get("fragment_setting"),
+                "noise_setting": row.get("noise_setting"),
+                "random_user_agent": _truthy(row.get("random_user_agent")),
+                "use_sni_as_host": _truthy(row.get("use_sni_as_host")),
+                "sort": int(row.get("sort") or 0),
+            })
+        for column, count in sorted(host_extra_counts.items()):
+            unmapped.append(
+                f"host field '{column}' on {count} host(s) has no Zagros "
+                "counterpart — not carried")
+
+        # ---- inbounds (xray_config document) --------------------------- #
+        inbound_tags: dict[str, dict[str, Any]] = {}
+        for row in rows_of("inbounds"):
+            tag = str(row.get("tag") or "").strip()
+            if tag:
+                inbound_tags[tag] = row
+                coeff = row.get("usage_coefficient")
+                if coeff not in (None, 1, 1.0):
+                    unmapped.append(
+                        f"inbound '{tag}': usage coefficient {coeff} is "
+                        "not carried (Zagros coefficients live on "
+                        "services/nodes)")
+        xray_doc: dict[str, Any] = {}
+        for row in rows_of("xray_config"):
+            parsed = _json_field(row.get("data"), {}) or {}
+            if isinstance(parsed, dict) and parsed.get("inbounds"):
+                xray_doc = parsed
+                break
+        seen_tags: set[str] = set()
+        for inbound in xray_doc.get("inbounds") or []:
+            if not isinstance(inbound, dict):
+                continue
+            tag = str(inbound.get("tag") or "").strip()
+            protocol = str(inbound.get("protocol") or "").strip().lower()
+            if not tag or tag in seen_tags:
+                continue
+            seen_tags.add(tag)
+            # Adapt the xray inbound object to the row shape the 3x-ui
+            # wizard-spec builder already understands.
+            pseudo = {
+                "id": tag, "tag": tag, "remark": tag, "enable": True,
+                "protocol": protocol, "port": inbound.get("port"),
+                "settings": json.dumps(inbound.get("settings") or {}),
+                "stream_settings":
+                    json.dumps(inbound.get("streamSettings") or {}),
+            }
+            spec = _xui_inbound_spec(pseudo)
+            if spec is None:
+                unmapped.append(
+                    f"inbound '{tag}' ({protocol or 'unknown'}"
+                    f":{inbound.get('port')}): cannot be created on the "
+                    "xray core here — create the equivalent inbound by "
+                    "hand; its hosts/users were still imported")
+                continue
+            extra_notes = list(spec.get("notes") or [])
+            settings = inbound.get("settings") or {}
+            if settings.get("fallbacks"):
+                extra_notes.append(
+                    "fallbacks are not carried by the wizard — re-add in "
+                    "Advanced Mode")
+            if inbound.get("sniffing"):
+                extra_notes.append("sniffing settings are not carried")
+            listen = str(inbound.get("listen") or "").strip()
+            if listen and listen not in ("0.0.0.0", "::"):
+                extra_notes.append(
+                    f"listen address {listen} is not carried — the "
+                    "inbound binds all interfaces")
+            spec["notes"] = extra_notes
+            snapshot.inbounds.append(spec)
+            for note in extra_notes:
+                notes["unsupported"].append(f"{tag}: {note}")
+        for tag in sorted(set(inbound_tags) - seen_tags):
+            unmapped.append(
+                f"inbound '{tag}' exists as a tag but has no listener "
+                "definition in xray_config — hosts pointing at it were "
+                "imported, the listener was not created")
+
+        # ---- nodes ------------------------------------------------------ #
+        for row in rows_of("nodes"):
+            snapshot.nodes.append({
+                "name": row.get("name") or "",
+                "address": row.get("address") or "",
+                "api_port": row.get("api_port") or row.get("port"),
+                "usage_coefficient":
+                    float(row.get("usage_coefficient") or 1.0),
+                "uplink": int(row.get("uplink") or 0),
+                "downlink": int(row.get("downlink") or 0),
+            })
+        if snapshot.nodes:
+            unmapped.append(
+                f"{len(snapshot.nodes)} node(s) imported as records only — "
+                "node certificates/credentials are never carried; re-pair "
+                "each node before it serves traffic")
+
+        # ---- subscription signing secret ------------------------------- #
+        for table in ("auth_secrets", "jwt"):
+            if table not in tables:
+                continue
+            cols = {d[0] for d in con.execute(
+                f"SELECT * FROM {table} LIMIT 0").description}
+            column = ("subscription_secret_key"
+                      if "subscription_secret_key" in cols else "secret_key")
+            if column in cols:
+                row = con.execute(
+                    f"SELECT {column} FROM {table} LIMIT 1").fetchone()
+                if row and row[0]:
+                    notes["source_jwt_secret"] = str(row[0])
+            break
+
+        # ---- everything else, named ------------------------------------ #
+        for table, label in sorted(_REBECCA_UNMAPPED_TABLES.items()):
+            if table not in tables:
+                continue
+            count = con.execute(
+                f"SELECT count(*) FROM {table}").fetchone()[0]  # noqa: S608
+            if count:
+                unmapped.append(f"{label}: {count} row(s) not imported")
+    finally:
+        con.close()
+    return snapshot, notes
+
+
 def read_snapshot(source: str, db_path: Path) -> tuple[LegacySnapshot, dict[str, Any]]:
     if source == "3x-ui":
         return read_3x_ui(db_path)
+    if source == "rebecca":
+        return read_rebecca(db_path)
     if source in ("marzban", "pasarguard"):
         return read_marzban_like(db_path)
     if source == "zagros":

@@ -1,5 +1,6 @@
 import copy
 import io
+import logging
 import math
 import os
 import random
@@ -14,6 +15,8 @@ from telebot import types
 from telebot.apihelper import ApiTelegramException
 from telebot.util import extract_arguments, user_link
 
+logger = logging.getLogger(__name__)
+
 from app import xray
 from app.db import GetDB, crud
 from app.models.proxy import ProxyTypes
@@ -26,7 +29,8 @@ from app.models.user import (
 )
 from app.models.user_template import UserTemplateResponse
 from app.telegram import bot
-from app.telegram.utils.custom_filters import cb_query_equals, cb_query_startswith
+from app.telegram.utils.custom_filters import (
+    cb_query_equals, cb_query_startswith, register_next_step_admin_only)
 from app.telegram.utils.keyboard import BotKeyboard
 from app.telegram.utils.shared import (
     get_number_at_end,
@@ -245,7 +249,7 @@ def add_data_command(call: types.CallbackQuery):
         reply_markup=BotKeyboard.inline_cancel_action())
     schedule_delete_message(call.message.chat.id, call.message.id)
     schedule_delete_message(call.message.chat.id, msg.id)
-    return bot.register_next_step_handler(call.message, add_data_step)
+    return register_next_step_admin_only(call.message, add_data_step)
 
 
 def add_data_step(message):
@@ -256,7 +260,7 @@ def add_data_step(message):
     except ValueError:
         wait_msg = bot.send_message(message.chat.id, '❌ Data limit must be a number and not zero.')
         schedule_delete_message(message.chat.id, wait_msg.message_id)
-        return bot.register_next_step_handler(wait_msg, add_data_step)
+        return register_next_step_admin_only(wait_msg, add_data_step)
     schedule_delete_message(message.chat.id, message.message_id)
     msg = bot.send_message(
         message.chat.id,
@@ -277,7 +281,7 @@ def add_time_command(call: types.CallbackQuery):
         reply_markup=BotKeyboard.inline_cancel_action())
     schedule_delete_message(call.message.chat.id, call.message.id)
     schedule_delete_message(call.message.chat.id, msg.id)
-    return bot.register_next_step_handler(call.message, add_time_step)
+    return register_next_step_admin_only(call.message, add_time_step)
 
 
 def add_time_step(message):
@@ -288,7 +292,7 @@ def add_time_step(message):
     except ValueError:
         wait_msg = bot.send_message(message.chat.id, '❌ Days must be as a number and not zero.')
         schedule_delete_message(message.chat.id, wait_msg.message_id)
-        return bot.register_next_step_handler(wait_msg, add_time_step)
+        return register_next_step_admin_only(wait_msg, add_time_step)
     schedule_delete_message(message.chat.id, message.message_id)
     msg = bot.send_message(
         message.chat.id,
@@ -399,7 +403,7 @@ def edit_user_command(call: types.CallbackQuery):
         )
         mem_store.set(f"{call.message.chat.id}:edit_msg_text", call.message.text)
         bot.clear_step_handler_by_chat_id(call.message.chat.id)
-        bot.register_next_step_handler(
+        register_next_step_admin_only(
             call.message, edit_user_data_limit_step, username)
         schedule_delete_message(call.message.chat.id, msg.message_id)
     elif action == "expire":
@@ -421,7 +425,7 @@ or date as (YYYY-MM-DD)
             reply_markup=BotKeyboard.inline_cancel_action(f'user:{username}'))
         mem_store.set(f"{call.message.chat.id}:edit_msg_text", call.message.text)
         bot.clear_step_handler_by_chat_id(call.message.chat.id)
-        bot.register_next_step_handler(
+        register_next_step_admin_only(
             call.message, edit_user_expire_step, username=username)
         schedule_delete_message(call.message.chat.id, msg.message_id)
     elif action == 'expire_on_hold_timeout':
@@ -437,7 +441,7 @@ or date as (YYYY-MM-DD)
             parse_mode="markdown",
             reply_markup=BotKeyboard.inline_cancel_action(f'user:{username}'))
         bot.clear_step_handler_by_chat_id(call.message.chat.id)
-        bot.register_next_step_handler(call.message, edit_user_expire_on_hold_timeout_step, username=username)
+        register_next_step_admin_only(call.message, edit_user_expire_on_hold_timeout_step, username=username)
         schedule_delete_message(call.message.chat.id, msg.message_id)
 
 
@@ -462,11 +466,11 @@ def edit_user_expire_on_hold_timeout_step(message: types.Message, username: str)
         if expire_on_hold_timeout and expire_on_hold_timeout < today:
             wait_msg = bot.send_message(message.chat.id, '❌ Expire date must be greater than today.')
             schedule_delete_message(message.chat.id, wait_msg.message_id)
-            return bot.register_next_step_handler(wait_msg, edit_user_expire_on_hold_timeout_step, username=username)
+            return register_next_step_admin_only(wait_msg, edit_user_expire_on_hold_timeout_step, username=username)
     except ValueError:
         wait_msg = bot.send_message(message.chat.id, '❌ Date is not in any of valid formats.')
         schedule_delete_message(message.chat.id, wait_msg.message_id)
-        return bot.register_next_step_handler(wait_msg, edit_user_expire_on_hold_timeout_step, username=username)
+        return register_next_step_admin_only(wait_msg, edit_user_expire_on_hold_timeout_step, username=username)
 
     mem_store.set(f'{message.chat.id}:expire_on_hold_timeout', expire_on_hold_timeout)
     expire_date = mem_store.get(f"{message.chat.id}:expire_date")
@@ -490,12 +494,12 @@ def edit_user_data_limit_step(message: types.Message, username: str):
         if float(message.text) < 0:
             wait_msg = bot.send_message(message.chat.id, '❌ Data limit must be greater or equal to 0.')
             schedule_delete_message(message.chat.id, wait_msg.message_id)
-            return bot.register_next_step_handler(wait_msg, edit_user_data_limit_step, username=username)
+            return register_next_step_admin_only(wait_msg, edit_user_data_limit_step, username=username)
         data_limit = float(message.text) * 1024 * 1024 * 1024
     except ValueError:
         wait_msg = bot.send_message(message.chat.id, '❌ Data limit must be a number.')
         schedule_delete_message(message.chat.id, wait_msg.message_id)
-        return bot.register_next_step_handler(wait_msg, edit_user_data_limit_step, username=username)
+        return register_next_step_admin_only(wait_msg, edit_user_data_limit_step, username=username)
     mem_store.set(f'{message.chat.id}:data_limit', data_limit)
     schedule_delete_message(message.chat.id, message.message_id)
     text = mem_store.get(f"{message.chat.id}:edit_msg_text")
@@ -538,11 +542,11 @@ def edit_user_expire_step(message: types.Message, username: str):
         if expire_date and isinstance(expire_date, datetime) and expire_date < today:
             wait_msg = bot.send_message(message.chat.id, '❌ Expire date must be greater than today.')
             schedule_delete_message(message.chat.id, wait_msg.message_id)
-            return bot.register_next_step_handler(wait_msg, edit_user_expire_step, username=username)
+            return register_next_step_admin_only(wait_msg, edit_user_expire_step, username=username)
     except ValueError:
         wait_msg = bot.send_message(message.chat.id, '❌ Date is not in any of valid formats.')
         schedule_delete_message(message.chat.id, wait_msg.message_id)
-        return bot.register_next_step_handler(wait_msg, edit_user_expire_step, username=username)
+        return register_next_step_admin_only(wait_msg, edit_user_expire_step, username=username)
 
     mem_store.set(f'{message.chat.id}:expire_date', expire_date)
     schedule_delete_message(message.chat.id, message.message_id)
@@ -600,7 +604,7 @@ def edit_note_command(call: types.CallbackQuery):
         reply_markup=BotKeyboard.inline_cancel_action(f'user:{username}'))
     mem_store.set(f'{call.message.chat.id}:username', username)
     schedule_delete_message(call.message.chat.id, msg.id)
-    bot.register_next_step_handler(msg, edit_note_step)
+    register_next_step_admin_only(msg, edit_note_step)
 
 
 def edit_note_step(message: types.Message):
@@ -609,7 +613,7 @@ def edit_note_step(message: types.Message):
         wait_msg = bot.send_message(message.chat.id, '❌ Note can not be more than 500 characters.')
         schedule_delete_message(message.chat.id, wait_msg.id)
         schedule_delete_message(message.chat.id, message.id)
-        return bot.register_next_step_handler(wait_msg, edit_note_step)
+        return register_next_step_admin_only(wait_msg, edit_note_step)
     with GetDB() as db:
         username = mem_store.get(f'{message.chat.id}:username')
         if not username:
@@ -940,7 +944,7 @@ def add_user_from_template(call: types.CallbackQuery):
         reply_markup=BotKeyboard.random_username(template_id=template.id)
     )
     schedule_delete_message(call.message.chat.id, template_msg.message_id, msg.id)
-    bot.register_next_step_handler(template_msg, add_user_from_template_username_step)
+    register_next_step_admin_only(template_msg, add_user_from_template_username_step)
 
 
 @bot.callback_query_handler(cb_query_startswith('random'), is_admin=True)
@@ -959,14 +963,14 @@ def random_username(call: types.CallbackQuery):
                                'how many do you want?',
                                reply_markup=BotKeyboard.inline_cancel_action())
         schedule_delete_message(call.message.chat.id, msg.id)
-        return bot.register_next_step_handler(msg, add_user_bulk_number_step, username=username)
+        return register_next_step_admin_only(msg, add_user_bulk_number_step, username=username)
 
     if not template_id:
         msg = bot.send_message(call.message.chat.id,
                                '⬆️ Enter Data Limit (GB):\n⚠️ Send 0 for unlimited.',
                                reply_markup=BotKeyboard.inline_cancel_action())
         schedule_delete_message(call.message.chat.id, msg.id)
-        return bot.register_next_step_handler(call.message, add_user_data_limit_step, username=username)
+        return register_next_step_admin_only(call.message, add_user_data_limit_step, username=username)
 
     with GetDB() as db:
         template = crud.get_user_template(db, template_id)
@@ -995,7 +999,7 @@ def random_username(call: types.CallbackQuery):
                                'how many do you want?',
                                reply_markup=BotKeyboard.inline_cancel_action())
         schedule_delete_message(call.message.chat.id, msg.id)
-        return bot.register_next_step_handler(msg, add_user_bulk_number_step, username=username)
+        return register_next_step_admin_only(msg, add_user_bulk_number_step, username=username)
     else:
         if expire_date:
             msg = bot.send_message(
@@ -1026,7 +1030,7 @@ def add_user_from_template_username_step(message: types.Message):
     if not message.text:
         wait_msg = bot.send_message(message.chat.id, '❌ Username can not be empty.')
         schedule_delete_message(message.chat.id, wait_msg.message_id, message.message_id)
-        return bot.register_next_step_handler(wait_msg, add_user_from_template_username_step)
+        return register_next_step_admin_only(wait_msg, add_user_from_template_username_step)
 
     with GetDB() as db:
         username = message.text
@@ -1043,7 +1047,7 @@ def add_user_from_template_username_step(message: types.Message):
                 message.chat.id,
                 '❌ Username only can be 3 to 32 characters and contain a-z, A-Z, 0-9, and underscores in between.')
             schedule_delete_message(message.chat.id, wait_msg.message_id, message.message_id)
-            return bot.register_next_step_handler(wait_msg, add_user_from_template_username_step)
+            return register_next_step_admin_only(wait_msg, add_user_from_template_username_step)
 
         if len(username) < 3:
             wait_msg = bot.send_message(
@@ -1052,7 +1056,7 @@ def add_user_from_template_username_step(message: types.Message):
                     username}</code>",
                 parse_mode="HTML")
             schedule_delete_message(message.chat.id, wait_msg.message_id, message.message_id)
-            return bot.register_next_step_handler(wait_msg, add_user_from_template_username_step)
+            return register_next_step_admin_only(wait_msg, add_user_from_template_username_step)
         elif len(username) > 32:
             wait_msg = bot.send_message(
                 message.chat.id,
@@ -1060,12 +1064,12 @@ def add_user_from_template_username_step(message: types.Message):
                     username}</code>",
                 parse_mode="HTML")
             schedule_delete_message(message.chat.id, wait_msg.message_id, message.message_id)
-            return bot.register_next_step_handler(wait_msg, add_user_from_template_username_step)
+            return register_next_step_admin_only(wait_msg, add_user_from_template_username_step)
 
         if crud.get_user(db, username):
             wait_msg = bot.send_message(message.chat.id, '❌ Username already exists.')
             schedule_delete_message(message.chat.id, wait_msg.message_id, message.message_id)
-            return bot.register_next_step_handler(wait_msg, add_user_from_template_username_step)
+            return register_next_step_admin_only(wait_msg, add_user_from_template_username_step)
         template = UserTemplateResponse.model_validate(template)
     mem_store.set(f"{message.chat.id}:username", username)
     mem_store.set(f"{message.chat.id}:data_limit", template.data_limit)
@@ -1086,7 +1090,7 @@ def add_user_from_template_username_step(message: types.Message):
                                'how many do you want?',
                                reply_markup=BotKeyboard.inline_cancel_action())
         schedule_delete_message(message.chat.id, msg.id)
-        return bot.register_next_step_handler(msg, add_user_bulk_number_step, username=username)
+        return register_next_step_admin_only(msg, add_user_bulk_number_step, username=username)
     else:
         if expire_date:
             msg = bot.send_message(
@@ -1130,7 +1134,7 @@ def add_user_command(call: types.CallbackQuery):
         'between.',
         reply_markup=BotKeyboard.random_username())
     schedule_delete_message(call.message.chat.id, username_msg.id)
-    bot.register_next_step_handler(username_msg, add_user_username_step)
+    register_next_step_admin_only(username_msg, add_user_username_step)
 
 
 def add_user_username_step(message: types.Message):
@@ -1139,20 +1143,20 @@ def add_user_username_step(message: types.Message):
         wait_msg = bot.send_message(message.chat.id, '❌ Username can not be empty.')
         schedule_delete_message(message.chat.id, wait_msg.id)
         schedule_delete_message(message.chat.id, message.id)
-        return bot.register_next_step_handler(wait_msg, add_user_username_step)
+        return register_next_step_admin_only(wait_msg, add_user_username_step)
     if not re.match(r"^(?=\w{3,32}\b)[a-zA-Z0-9-_@.]+(?:_[a-zA-Z0-9-_@.]+)*$", username):
         wait_msg = bot.send_message(
             message.chat.id,
             '❌ Username only can be 3 to 32 characters and contain a-z, A-Z, 0-9, and underscores in between.')
         schedule_delete_message(message.chat.id, wait_msg.id)
         schedule_delete_message(message.chat.id, message.id)
-        return bot.register_next_step_handler(wait_msg, add_user_username_step)
+        return register_next_step_admin_only(wait_msg, add_user_username_step)
     with GetDB() as db:
         if crud.get_user(db, username):
             wait_msg = bot.send_message(message.chat.id, '❌ Username already exists.')
             schedule_delete_message(message.chat.id, wait_msg.id)
             schedule_delete_message(message.chat.id, message.id)
-            return bot.register_next_step_handler(wait_msg, add_user_username_step)
+            return register_next_step_admin_only(wait_msg, add_user_username_step)
     schedule_delete_message(message.chat.id, message.id)
     cleanup_messages(message.chat.id)
     if mem_store.get(f"{message.chat.id}:is_bulk", False):
@@ -1160,12 +1164,12 @@ def add_user_username_step(message: types.Message):
                                'how many do you want?',
                                reply_markup=BotKeyboard.inline_cancel_action())
         schedule_delete_message(message.chat.id, msg.id)
-        return bot.register_next_step_handler(msg, add_user_bulk_number_step, username=username)
+        return register_next_step_admin_only(msg, add_user_bulk_number_step, username=username)
     msg = bot.send_message(message.chat.id,
                            '⬆️ Enter Data Limit (GB):\n⚠️ Send 0 for unlimited.',
                            reply_markup=BotKeyboard.inline_cancel_action())
     schedule_delete_message(message.chat.id, msg.id)
-    bot.register_next_step_handler(msg, add_user_data_limit_step, username=username)
+    register_next_step_admin_only(msg, add_user_data_limit_step, username=username)
 
 
 def add_user_bulk_number_step(message: types.Message, username: str):
@@ -1174,13 +1178,13 @@ def add_user_bulk_number_step(message: types.Message, username: str):
             wait_msg = bot.send_message(message.chat.id, '❌ Bulk number must be greater or equal to 1.')
             schedule_delete_message(message.chat.id, wait_msg.id)
             schedule_delete_message(message.chat.id, message.id)
-            return bot.register_next_step_handler(wait_msg, add_user_bulk_number_step, username=username)
+            return register_next_step_admin_only(wait_msg, add_user_bulk_number_step, username=username)
         mem_store.set(f'{message.chat.id}:number', int(message.text))
     except ValueError:
         wait_msg = bot.send_message(message.chat.id, '❌ bulk must be a number.')
         schedule_delete_message(message.chat.id, wait_msg.id)
         schedule_delete_message(message.chat.id, message.id)
-        return bot.register_next_step_handler(wait_msg, add_user_bulk_number_step, username=username)
+        return register_next_step_admin_only(wait_msg, add_user_bulk_number_step, username=username)
 
     schedule_delete_message(message.chat.id, message.id)
     cleanup_messages(message.chat.id)
@@ -1214,7 +1218,7 @@ def add_user_bulk_number_step(message: types.Message, username: str):
                            '⬆️ Enter Data Limit (GB):\n⚠️ Send 0 for unlimited.',
                            reply_markup=BotKeyboard.inline_cancel_action())
     schedule_delete_message(message.chat.id, msg.id)
-    bot.register_next_step_handler(msg, add_user_data_limit_step, username=username)
+    register_next_step_admin_only(msg, add_user_data_limit_step, username=username)
 
 
 def add_user_data_limit_step(message: types.Message, username: str):
@@ -1223,13 +1227,13 @@ def add_user_data_limit_step(message: types.Message, username: str):
             wait_msg = bot.send_message(message.chat.id, '❌ Data limit must be greater or equal to 0.')
             schedule_delete_message(message.chat.id, wait_msg.id)
             schedule_delete_message(message.chat.id, message.id)
-            return bot.register_next_step_handler(wait_msg, add_user_data_limit_step, username=username)
+            return register_next_step_admin_only(wait_msg, add_user_data_limit_step, username=username)
         data_limit = float(message.text) * 1024 * 1024 * 1024
     except ValueError:
         wait_msg = bot.send_message(message.chat.id, '❌ Data limit must be a number.')
         schedule_delete_message(message.chat.id, wait_msg.id)
         schedule_delete_message(message.chat.id, message.id)
-        return bot.register_next_step_handler(wait_msg, add_user_data_limit_step, username=username)
+        return register_next_step_admin_only(wait_msg, add_user_data_limit_step, username=username)
 
     schedule_delete_message(message.chat.id, message.id)
     cleanup_messages(message.chat.id)
@@ -1283,7 +1287,7 @@ def add_user_status_step(call: types.CallbackQuery):
         expiry_message,
         reply_markup=BotKeyboard.inline_cancel_action())
     schedule_delete_message(call.message.chat.id, msg.id)
-    bot.register_next_step_handler(msg, add_user_expire_step, username=username,
+    register_next_step_admin_only(msg, add_user_expire_step, username=username,
                                    data_limit=data_limit, user_status=user_status)
 
 
@@ -1323,7 +1327,7 @@ def add_user_expire_step(message: types.Message, username: str, data_limit: int,
         wait_msg = bot.send_message(message.chat.id, f'❌ {error_message}')
         schedule_delete_message(message.chat.id, wait_msg.id)
         schedule_delete_message(message.chat.id, message.id)
-        return bot.register_next_step_handler(
+        return register_next_step_admin_only(
             wait_msg, add_user_expire_step, username=username, data_limit=data_limit, user_status=user_status)
 
     mem_store.set(f'{message.chat.id}:username', username)
@@ -1341,7 +1345,7 @@ def add_user_expire_step(message: types.Message, username: str, data_limit: int,
             reply_markup=BotKeyboard.inline_cancel_action()
         )
         schedule_delete_message(message.chat.id, msg.id)
-        return bot.register_next_step_handler(msg, add_on_hold_timeout)
+        return register_next_step_admin_only(msg, add_on_hold_timeout)
 
     bot.send_message(
         message.chat.id, 'Select Protocols:\nUsername: {}\nData Limit: {}\nStatus: {}\nExpiry Date: {}'.format(
@@ -1382,7 +1386,7 @@ def add_on_hold_timeout(message: types.Message):
         wait_msg = bot.send_message(message.chat.id, f'❌ {error_message}')
         schedule_delete_message(message.chat.id, wait_msg.id)
         schedule_delete_message(message.chat.id, message.id)
-        return bot.register_next_step_handler(wait_msg, add_on_hold_timeout)
+        return register_next_step_admin_only(wait_msg, add_on_hold_timeout)
 
     mem_store.set(f'{message.chat.id}:onhold_timeout', onhold_timeout)
 
@@ -2081,7 +2085,12 @@ def confirm_user_command(call: types.CallbackQuery):
                         user = crud.update_user(db, user, UserModify(inbounds=new_inbounds, proxies=proxies))
                         if user.status == UserStatus.active:
                             xray.operations.update_user(user)
-                    except:
+                    except Exception as exc:  # §4 L6: was a bare except: — a systematic
+                        # failure (core down, schema error) silently "processed"
+                        # hundreds of users with no trace of the cause
+                        logger.exception(
+                            "bulk inbound edit failed for user %s: %s",
+                            getattr(user, "username", "?"), exc)
                         db.rollback()
                         unsuccessful += 1
 

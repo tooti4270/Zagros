@@ -22,6 +22,7 @@ import os
 import logging
 import re
 import secrets
+import shlex
 from datetime import datetime, timezone
 from collections.abc import AsyncIterator
 from typing import Any, ClassVar
@@ -45,9 +46,29 @@ from app.cores.types import (
 
 logger = logging.getLogger("zagros.cores.drivers.openvpn")
 
+# §3 M3: server.conf is a root-interpreted config file, so fields that
+# select algorithms are allowlisted rather than interpolated as raw text.
+_DATA_CIPHERS = frozenset({
+    "AES-128-GCM", "AES-192-GCM", "AES-256-GCM",
+    "AES-128-CBC", "AES-192-CBC", "AES-256-CBC",
+    "CHACHA20-POLY1305",
+})
+_AUTH_DIGESTS = frozenset({
+    "", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512",
+    "SHA3-256", "SHA3-384", "SHA3-512",
+})
+_HOSTNAME_RE = re.compile(
+    r"(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z"
+)
+
 _DISCONNECT_HOOK = """#!/bin/sh
 # zagros openvpn accounting hook -- authoritative per-session final counters.
-printf '%s\\n' "{{\\"cn\\":\\"$common_name\\",\\"bytes_received\\":$bytes_received,\\"bytes_sent\\":$bytes_sent,\\"duration\\":$time_duration,\\"ts\\":$(date +%s)}}" >> "{log_path}"
+# §3 M4: the common name is base64-encoded before it enters JSON. A CN is
+# operator/user-controlled text and may contain quotes or backslashes;
+# interpolating it raw corrupted the record and silently lost final usage.
+cn_b64=$(printf '%s' "$common_name" | base64 | tr -d '\\n')
+printf '%s\\n' "{{\\"cn_b64\\":\\"$cn_b64\\",\\"bytes_received\\":$bytes_received,\\"bytes_sent\\":$bytes_sent,\\"duration\\":$time_duration,\\"ts\\":$(date +%s)}}" >> {log_path}
 """
 
 _NETWORK_HOOK = """#!/bin/sh
@@ -195,6 +216,11 @@ class OpenVPNDriver(BaseCoreDriver):
         self._accounts: dict[str, UserAccount] = {}
         self._device_meta: dict[str, dict[str, Any]] = {}
         self._usage = SessionUsageTracker()
+        # §3 H3: per-account baselines restored from durable storage,
+        # distributed over the account's live sessions on first sight
+        # (the durable snapshot is account-keyed; live tracking is
+        # per-session).
+        self._restored_seeds: dict[str, tuple[int, int]] = {}
         self._pki: dict[str, str] | None = None
         self._ca_fp: tuple[str, str] | None = None  # (pem, fingerprint) memo
 
@@ -237,6 +263,11 @@ class OpenVPNDriver(BaseCoreDriver):
         for key in cls._LISTENER_KEYS:
             if row.get(key) is not None:
                 out[key] = row[key]
+        # management_port is per-listener only. It must not be copied
+        # from the core-wide base in _listener_from_flat: doing so would
+        # make every listener appear to claim the same explicit port.
+        if row.get("management_port") is not None:
+            out["management_port"] = row["management_port"]
         out["port"] = int(out["port"])
         out["dns_servers"] = list(out.get("dns_servers") or [])
         tag = str(row.get("tag") or "").strip()
@@ -258,19 +289,168 @@ class OpenVPNDriver(BaseCoreDriver):
         ) for listener in self._listeners()]
 
     def _listener_mgmt_ports(self) -> dict[str, int]:
+        return self._mgmt_ports_for_listeners(self._listeners())
+
+    def _mgmt_ports_for_listeners(
+            self, listeners: list[dict[str, Any]]) -> dict[str, int]:
         """Deterministic management ports: an explicit per-listener
-        'management_port' wins; otherwise base + 1-based ordinal. Never
-        collides with another listener's mgmt port."""
-        base = int(self.settings.get("management_port") or 17505)
+        'management_port' wins; otherwise base + 1-based ordinal.
+
+        §3 M2: allocation now actually enforces the old docstring's
+        promise. Duplicate management ports and management ports that
+        shadow any listener's data port are hard errors naming both
+        listeners, rather than a later bind failure or commands being
+        sent to the wrong listener."""
+        try:
+            base = int(self.settings.get("management_port") or 17505)
+        except (TypeError, ValueError) as exc:
+            raise CoreError(
+                "openvpn management base port "
+                f"{self.settings.get('management_port')!r} is not an integer."
+            ) from exc
+        if not 1 <= base <= 65535:
+            raise CoreError(f"openvpn management base port out of range ({base}).")
+
+        data_ports: dict[int, str] = {}
+        for listener in listeners:
+            try:
+                data_port = int(listener["port"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            data_ports.setdefault(data_port, str(listener.get("tag") or "?"))
+
         out: dict[str, int] = {}
-        used: set[int] = set()
-        for idx, listener in enumerate(self._listeners()):
+        owners: dict[int, str] = {}
+        for idx, listener in enumerate(listeners):
+            tag = str(listener.get("tag") or "?")
             explicit = listener.get("management_port")
-            port = (int(explicit) if explicit is not None and str(explicit) != ""
-                    else base + idx + 1)
-            out[listener["tag"]] = port
-            used.add(port)
+            if explicit is not None and str(explicit) != "":
+                try:
+                    port = int(explicit)
+                except (TypeError, ValueError) as exc:
+                    raise CoreError(
+                        f"openvpn listener '{tag}': invalid management port "
+                        f"{explicit!r}."
+                    ) from exc
+            else:
+                port = base + idx + 1
+            if not 1 <= port <= 65535:
+                raise CoreError(
+                    f"openvpn listener '{tag}': management port out of range "
+                    f"({port})."
+                )
+            if port in owners:
+                raise CoreError(
+                    f"openvpn inbounds '{owners[port]}' and '{tag}' share "
+                    f"management port {port} — each listener needs its OWN "
+                    "management port."
+                )
+            if port in data_ports:
+                raise CoreError(
+                    f"openvpn inbound '{tag}': management port {port} is "
+                    f"reserved by inbound '{data_ports[port]}' as its data "
+                    "port — management and data ports must be distinct."
+                )
+            owners[port] = tag
+            out[tag] = port
         return out
+
+    @staticmethod
+    def _reject_control_chars(value: Any, *, tag: str, field: str) -> str:
+        text = str(value)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+            raise CoreError(
+                f"openvpn listener '{tag}': {field} contains control "
+                "characters and cannot be rendered into server.conf."
+            )
+        return text
+
+    @classmethod
+    def _validate_render_fields(cls, listener: dict[str, Any]) -> None:
+        """Validate every operator-controlled field server.conf renders.
+
+        §3 M3: ciphers and auth digests are allowlisted, DNS entries
+        must parse as IP addresses, and listen/subnet/netmask values
+        are parsed rather than interpolated as raw config text."""
+        tag = str(listener.get("tag") or "?")
+        try:
+            port = int(listener["port"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CoreError(f"openvpn listener '{tag}': invalid port.") from exc
+        if not 1 <= port <= 65535:
+            raise CoreError(f"openvpn listener '{tag}': port out of range ({port}).")
+        if str(listener.get("proto") or "").lower() not in ("udp", "tcp"):
+            raise CoreError(
+                f"openvpn listener '{tag}': serves udp or tcp, not "
+                f"'{listener.get('proto')}'."
+            )
+        if str(listener.get("topology") or "subnet") not in (
+                "subnet", "net30", "p2p"):
+            raise CoreError(
+                f"openvpn listener '{tag}': unknown topology "
+                f"'{listener.get('topology')}'."
+            )
+        if str(listener.get("compression") or "") not in ("", "lz4-v2", "lzo"):
+            raise CoreError(
+                f"openvpn listener '{tag}': unknown compression "
+                f"'{listener.get('compression')}'."
+            )
+
+        listen = cls._reject_control_chars(
+            listener.get("listen") or "0.0.0.0", tag=tag, field="listen").strip()
+        if not listen or any(ch.isspace() for ch in listen):
+            raise CoreError(f"openvpn listener '{tag}': invalid listen address.")
+        try:
+            ipaddress.ip_address(listen)
+        except ValueError:
+            if not _HOSTNAME_RE.fullmatch(listen):
+                raise CoreError(
+                    f"openvpn listener '{tag}': listen '{listen}' is not an "
+                    "IP address or hostname."
+                ) from None
+
+        subnet_raw = cls._reject_control_chars(
+            listener.get("subnet") or "", tag=tag, field="subnet").strip()
+        netmask_raw = cls._reject_control_chars(
+            listener.get("netmask") or "", tag=tag, field="netmask").strip()
+        try:
+            subnet = ipaddress.ip_address(subnet_raw)
+            network = ipaddress.ip_network(
+                f"{subnet_raw}/{netmask_raw}", strict=False)
+        except ValueError as exc:
+            raise CoreError(
+                f"openvpn listener '{tag}': invalid subnet/netmask "
+                f"'{subnet_raw}/{netmask_raw}'."
+            ) from exc
+        if subnet.version != 4 or network.version != 4:
+            raise CoreError(
+                f"openvpn listener '{tag}': subnet and netmask must be IPv4."
+            )
+
+        for field, label in (("cipher", "cipher"),
+                             ("cipher_fallback", "fallback cipher")):
+            raw = cls._reject_control_chars(
+                listener.get(field) or "", tag=tag, field=label).strip()
+            if raw and raw.upper() not in _DATA_CIPHERS:
+                raise CoreError(
+                    f"openvpn listener '{tag}': unsupported {label} '{raw}'."
+                )
+        auth = cls._reject_control_chars(
+            listener.get("auth_digest") or "", tag=tag, field="auth digest").strip()
+        if auth.upper() not in _AUTH_DIGESTS:
+            raise CoreError(
+                f"openvpn listener '{tag}': unsupported auth digest '{auth}'."
+            )
+
+        for dns in listener.get("dns_servers") or []:
+            raw = cls._reject_control_chars(dns, tag=tag, field="DNS server").strip()
+            try:
+                ipaddress.ip_address(raw)
+            except ValueError as exc:
+                raise CoreError(
+                    f"openvpn listener '{tag}': DNS server '{raw}' is not "
+                    "an IP address."
+                ) from exc
 
     def _granted_listeners(self, account: UserAccount) -> list[dict[str, Any]]:
         """Grant-aware view (same convention as sing-box): inbound_tags
@@ -312,10 +492,12 @@ class OpenVPNDriver(BaseCoreDriver):
                     f"share tunnel subnet {subnet} — two daemons announcing "
                     f"the same network kills client routing."
                 )
+            self._validate_render_fields(listener)
             seen_tags.add(tag)
             seen_endpoints[endpoint] = tag
             if subnet:
                 seen_subnets[subnet] = tag
+        self._mgmt_ports_for_listeners(listeners)
 
     # ------------------------------------------------------------------ #
     # Config Studio bridge (single-listener engine; apply re-renders
@@ -380,6 +562,14 @@ class OpenVPNDriver(BaseCoreDriver):
                 except (TypeError, ValueError):
                     raise CoreError(
                         f"openvpn inbound '{tag or '?'}': invalid port {ib.get('port')!r}."
+                    ) from None
+            if ib.get("management_port") is not None:
+                try:
+                    entry["management_port"] = int(ib["management_port"])
+                except (TypeError, ValueError):
+                    raise CoreError(
+                        f"openvpn inbound '{tag or '?'}': invalid management "
+                        f"port {ib.get('management_port')!r}."
                     ) from None
             if ib.get("listen"):
                 entry["listen"] = str(ib["listen"])
@@ -661,14 +851,36 @@ class OpenVPNDriver(BaseCoreDriver):
         """Render ONE listener's server.conf (one openvpn process each).
         PKI paths are absolute: the shared CA/certs live in work_dir while
         each process runs with its own per-listener cwd."""
+        self._validate_render_fields(listener)
+        tag = str(listener.get("tag") or "?")
+        try:
+            mgmt_port = int(mgmt_port)
+        except (TypeError, ValueError) as exc:
+            raise CoreError(
+                f"openvpn listener '{tag}': invalid management port {mgmt_port!r}."
+            ) from exc
+        if not 1 <= mgmt_port <= 65535:
+            raise CoreError(
+                f"openvpn listener '{tag}': management port out of range "
+                f"({mgmt_port})."
+            )
         s = self.settings
-        work_dir = str(s.get("work_dir") or ".")
+        work_dir = self._reject_control_chars(
+            str(s.get("work_dir") or "."), tag=tag, field="work_dir")
+        hook_path = self._reject_control_chars(
+            hook_path, tag=tag, field="client-disconnect hook path")
+        log_path = self._reject_control_chars(
+            log_path, tag=tag, field="disconnect log path")
         pushes = []
         if listener["redirect_gateway"]:
             pushes.append('push "redirect-gateway def1 bypass-dhcp"')
-        pushes += [f'push "dhcp-option DNS {dns}"' for dns in listener["dns_servers"]]
-        cipher = str(listener.get("cipher") or "AES-256-GCM")
-        fallback = str(listener.get("cipher_fallback") or "AES-128-GCM")
+        pushes += [
+            f'push "dhcp-option DNS {str(dns).strip()}"'
+            for dns in listener["dns_servers"]
+        ]
+        cipher = str(listener.get("cipher") or "AES-256-GCM").strip().upper()
+        fallback = str(
+            listener.get("cipher_fallback") or "AES-128-GCM").strip().upper()
         import os
         lines = [
             f"local {listener.get('listen') or '0.0.0.0'}",
@@ -683,8 +895,24 @@ class OpenVPNDriver(BaseCoreDriver):
             f"key {os.path.join(work_dir, 'server.key')}",
             "dh none",
             f"tls-crypt {os.path.join(work_dir, 'ta.key')}",
-            f"data-ciphers {cipher}:{fallback}",
+            # Speed tuning (13 Dec): CHACHA first (fast on ARM phones),
+            # MTU 1280/mssfix match the app TUN cap and avoid fragmenting
+            # on lossy paths, big socket buffers + fast-io (Linux UDP).
+            "data-ciphers " + ":".join(dict.fromkeys(
+                ["CHACHA20-POLY1305", cipher, fallback])),
             f"data-ciphers-fallback {fallback}",
+            "tun-mtu 1280",
+            "mssfix 1240",
+            "sndbuf 1048576",
+            "rcvbuf 1048576",
+            *(["fast-io"] if listener["proto"] == "udp" else []),
+            'push "tun-mtu 1280"',
+            'push "mssfix 1240"',
+            "txqueuelen 1000",
+            'push "txqueuelen 1000"',
+            # No hourly renegotiation stall on lossy links.
+            "reneg-sec 0",
+            'push "reneg-sec 0"',
             "tls-version-min 1.2",
             f"management 127.0.0.1 {int(mgmt_port)}",
         ]
@@ -692,9 +920,10 @@ class OpenVPNDriver(BaseCoreDriver):
             network_hook = os.path.join(os.path.dirname(str(log_path)), "network-hook.sh")
             lines += ["script-security 2", f"up {network_hook}",
                       f"down {network_hook}", "down-pre"]
-        if str(listener.get("auth_digest") or ""):
-            lines.append(f"auth {listener['auth_digest']}")
-        compression = str(listener.get("compression") or "")
+        auth_digest = str(listener.get("auth_digest") or "").strip().upper()
+        if auth_digest:
+            lines.append(f"auth {auth_digest}")
+        compression = str(listener.get("compression") or "").strip()
         if compression:
             lines += ["allow-compression yes", f"compress {compression}",
                       f'push "compress {compression}"']
@@ -718,7 +947,7 @@ class OpenVPNDriver(BaseCoreDriver):
             *pushes,
             "keepalive 10 60",
             "persist-key", "persist-tun",
-            "verb 3",
+            "verb 1",
         ]
         extra = str(listener.get("extra_directives") or "").strip()
         if extra:
@@ -800,7 +1029,7 @@ want_pass="${creds#*:}"
         return f"127.0.0.1 {self.settings['management_port']}"
 
     def _render_hook(self, log_path: str) -> str:
-        return _DISCONNECT_HOOK.format(log_path=log_path)
+        return _DISCONNECT_HOOK.format(log_path=shlex.quote(str(log_path)))
 
     @staticmethod
     def _render_network_hook(listener: dict[str, Any]) -> str:
@@ -1053,18 +1282,33 @@ want_pass="${creds#*:}"
         out: dict[str, tuple[int, int]] = {
             account_id: (0, 0) for account_id in (wanted or set(self._accounts))
         }
+        # §3 H3: the durable snapshot stays account-keyed — it is the SUM
+        # of the account's live per-session baselines plus any restored
+        # seed not yet distributed, so the account total survives a panel
+        # restart exactly.
         for key, totals in self._usage.session_snapshot().items():
-            if not isinstance(key, tuple) or len(key) != 2 or key[1] != "*":
+            if not isinstance(key, tuple) or not key:
                 continue
             account_id = str(key[0])
             if wanted is None or account_id in wanted:
-                out[account_id] = totals
+                up, down = out.get(account_id, (0, 0))
+                out[account_id] = (up + totals[0], down + totals[1])
+        for account_id, totals in self._restored_seeds.items():
+            if wanted is None or account_id in wanted:
+                up, down = out.get(account_id, (0, 0))
+                out[account_id] = (up + totals[0], down + totals[1])
         return out
 
     def restore_usage_baselines(self, baselines: dict) -> None:
-        self._usage.restore_sessions({
-            (str(account_id), "*"): (int(totals[0]), int(totals[1]))
+        # §3 H3: keep restored baselines as per-account seeds; they are
+        # distributed over the account's live sessions (proportional to
+        # current counters) on the first poll after restore, and a
+        # disconnect final for an unrestored session closes against the
+        # seed directly. The single-session case stays exact.
+        self._restored_seeds.update({
+            str(account_id): (int(totals[0]), int(totals[1]))
             for account_id, totals in (baselines or {}).items()
+            if int(totals[0]) or int(totals[1])
         })
 
     # ------------------------------------------------------------------ #
@@ -1078,30 +1322,44 @@ want_pass="${creds#*:}"
         def _wanted(cn: str) -> bool:
             return account_ids is None or cn in account_ids
 
-        # 1) authoritative finals first (ordering matters: close sessions)
+        # Bug hunt §3 H3: interim deltas are tracked PER SESSION
+        # (session_key = cn + connect time + real address). The old code
+        # collapsed every session of a user into one (cn, "*") tracker
+        # key: two devices interleaved their cumulative counters into a
+        # single baseline (each poll looked like a counter reset and
+        # re-emitted full counters), and a disconnect final closed the
+        # shared key, destroying the still-live session's baseline.
+        #
+        # Status is read FIRST now: finals are matched to the orphaned
+        # per-session baseline (tracked, no longer live) that fits them.
+        # If status cannot be read, nothing is emitted and the
+        # disconnect log is NOT drained — the next tick retries with
+        # full information instead of corrupting accounts.
+        try:
+            clients = await asyncio.to_thread(self._backend.status_clients)
+        except CoreError:
+            return records
+        live_keys = {client.session_key for client in clients}
+
+        # 1) authoritative finals: close ONLY the disconnecting session.
         finals = await asyncio.to_thread(self._backend.read_disconnect_log)
         for final in finals:
             if not _wanted(final.common_name):
                 continue
-            up, down = self._usage.close(
-                (final.common_name, "*"), final.bytes_received, final.bytes_sent
-            )
+            up, down = self._close_final(final, live_keys)
             records.append(UsageRecord(
                 core_id=self.metadata.id, account_id=final.common_name,
                 uplink_bytes=up, downlink_bytes=down,
             ))
 
-        # 2) interim deltas of still-connected sessions
-        try:
-            clients = await asyncio.to_thread(self._backend.status_clients)
-        except CoreError:
-            clients = []
-        sessions = await self._session_keys(clients)
+        # 2) distribute restored seeds over live sessions, then poll
+        # interim deltas per real session key.
+        self._distribute_seeds(clients)
         for client in clients:
             if not _wanted(client.common_name):
                 continue
             up, down = self._usage.poll(
-                sessions[client.session_key], client.bytes_received, client.bytes_sent
+                client.session_key, client.bytes_received, client.bytes_sent
             )
             records.append(UsageRecord(
                 core_id=self.metadata.id, account_id=client.common_name,
@@ -1109,14 +1367,80 @@ want_pass="${creds#*:}"
             ))
         return records
 
-    async def _session_keys(self, clients: list[Any]) -> dict[tuple[str, str, str], tuple[str, str]]:
-        """Map precise session keys ((cn, since, ip)) to the tracker key.
+    def _close_final(self, final: Any, live_keys: set) -> tuple[int, int]:
+        """Final delta for one disconnect, against ITS OWN baseline.
 
-        ``SessionUsageTracker`` is keyed per (cn, "*") so a disconnect final
-        closes the session regardless of which precise key the interim used;
-        the newest poll wins the tracker quote. Documented in docs §13.3.
+        The hook record carries no session id, so the disconnecting
+        session is identified as the account's tracked session that is
+        no longer live; when several are orphaned, the baseline that
+        fits under the final (componentwise) with the largest total
+        wins. With no orphan, a pending restored seed is the baseline;
+        with neither, the session was never polled and the final is
+        emitted in full.
         """
-        return {client.session_key: (client.common_name, "*") for client in clients}
+        from app.cores.stats import DeltaTracker
+
+        cn = final.common_name
+        snapshot = self._usage.session_snapshot()
+        orphans = [
+            key for key in snapshot
+            if isinstance(key, tuple) and key and key[0] == cn
+            and key not in live_keys
+        ]
+        if orphans:
+            fitting = [
+                key for key in orphans
+                if snapshot[key][0] <= final.bytes_received
+                and snapshot[key][1] <= final.bytes_sent
+            ]
+            pool = fitting or orphans
+            chosen = max(pool, key=lambda k: snapshot[k][0] + snapshot[k][1])
+            return self._usage.close(chosen, final.bytes_received, final.bytes_sent)
+        seed = self._restored_seeds.pop(cn, None)
+        if seed is not None:
+            return (
+                DeltaTracker._delta(final.bytes_received, seed[0]),
+                DeltaTracker._delta(final.bytes_sent, seed[1]),
+            )
+        return self._usage.close(
+            (cn, "*"), final.bytes_received, final.bytes_sent
+        )
+
+    def _distribute_seeds(self, clients: list[Any]) -> None:
+        """Hand restored per-account baselines to the live sessions.
+
+        Split proportionally to the sessions' current counters (per
+        component), so the per-session baselines sum to the restored
+        account total and no session's baseline exceeds its own
+        counter — the account total stays exact across the restart.
+        A single live session receives the whole seed (exact).
+        """
+        by_account: dict[str, list[Any]] = {}
+        for client in clients:
+            if client.common_name in self._restored_seeds:
+                by_account.setdefault(client.common_name, []).append(client)
+        tracked = self._usage.session_snapshot()
+        for account_id, rows in by_account.items():
+            fresh = [c for c in rows if c.session_key not in tracked]
+            if not fresh:
+                continue
+            seed_up, seed_down = self._restored_seeds.pop(account_id)
+            total_up = sum(c.bytes_received for c in fresh)
+            total_down = sum(c.bytes_sent for c in fresh)
+            assigned: dict[object, tuple[int, int]] = {}
+            used_up = used_down = 0
+            for idx, client in enumerate(fresh):
+                if idx == len(fresh) - 1:
+                    part = (seed_up - used_up, seed_down - used_down)
+                else:
+                    part = (
+                        seed_up * client.bytes_received // total_up if total_up else 0,
+                        seed_down * client.bytes_sent // total_down if total_down else 0,
+                    )
+                used_up += part[0]
+                used_down += part[1]
+                assigned[client.session_key] = part
+            self._usage.restore_sessions(assigned)
 
     async def get_online_devices(
         self, account_ids: list[str] | None = None
@@ -1160,6 +1484,7 @@ want_pass="${creds#*:}"
                               context: "DeliveryContext | None" = None) -> str:
         self._ensure_supported(account.protocol)
         self._ensure_credentials(account)
+        self._validate_render_fields(listener)
         if self._pki is None:
             raise CoreError("PKI not initialized yet — start the core first.")
         s = self.settings
@@ -1190,9 +1515,14 @@ want_pass="${creds#*:}"
             "setenv CLIENT_CERT 0",
             "auth-user-pass",
             "auth-nocache",
-            f"data-ciphers {listener.get('cipher') or 'AES-256-GCM'}:"
-            f"{listener.get('cipher_fallback') or 'AES-128-GCM'}",
-            f"data-ciphers-fallback {listener.get('cipher_fallback') or 'AES-128-GCM'}",
+            "data-ciphers CHACHA20-POLY1305:"
+            f"{str(listener.get('cipher') or 'AES-256-GCM').strip().upper()}:"
+            f"{str(listener.get('cipher_fallback') or 'AES-128-GCM').strip().upper()}",
+            "tun-mtu 1280",
+            "mssfix 1240",
+            "sndbuf 524288",
+            "rcvbuf 524288",
+            f"data-ciphers-fallback {str(listener.get('cipher_fallback') or 'AES-128-GCM').strip().upper()}",
             *([f"compress {listener['compression']}"]
               if str(listener.get("compression") or "") else []),
             "verb 3",
@@ -1291,6 +1621,7 @@ want_pass="${creds#*:}"
                 title=f"{listener['tag']} · OpenVPN",
                 engine="openvpn",
                 inbound_tag=listener["tag"],
+                transport=str(listener["proto"]).lower(),
                 artifacts=[
                     DeliveryArtifact(
                         kind=ArtifactKind.FILE,

@@ -366,12 +366,15 @@ class SoftEtherDriver(BaseCoreDriver):
                 port=int(self.settings.get("sstp_port") or 443),
                 label="SoftEther SSTP",
             ))
-        if self.settings.get("feature_softether"):
-            claims.append(ListenerClaim(
-                core_id="softether", protocol="softether", transport="tcp",
-                port=int(self.settings.get("native_port") or 5555),
-                label="SoftEther native VPN",
-            ))
+        # The native listener exists whenever the daemon runs (it is also
+        # the vpncmd management channel) — claim it unconditionally, or
+        # creating the native inbound through the wizard is refused as
+        # "foreign-bound" by the panel's own daemon.
+        claims.append(ListenerClaim(
+            core_id="softether", protocol="softether", transport="tcp",
+            port=int(self.settings.get("native_port") or 5555),
+            label="SoftEther native VPN",
+        ))
         if self.settings.get("feature_l2tp") or self.settings.get("feature_etherip"):
             for port in (500, 4500):
                 claims.append(ListenerClaim(
@@ -1272,8 +1275,11 @@ class SoftEtherDriver(BaseCoreDriver):
         pass
 
     async def status(self) -> CoreStatus:
-        reachable = await asyncio.to_thread(self._backend.reachable)
-        version = await self.version()
+        # reachable + version are independent vpncmd subprocesses
+        # (~0.7 s each); run them concurrently. Sessions stay gated on
+        # reachable so a down hub cannot stall status on session_list.
+        reachable, version = await asyncio.gather(
+            asyncio.to_thread(self._backend.reachable), self.version())
         sessions = []
         if reachable:
             try:
