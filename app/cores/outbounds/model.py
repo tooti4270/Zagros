@@ -34,6 +34,7 @@ class OutboundKind(str, Enum):
     # egress runtime exists for them yet (capability: not applicable).
     ANYTLS = "anytls"
     NAIVE = "naive"
+    SNELL = "snell"
     OPENVPN = "openvpn"
     SSH = "ssh"
     # Canonical independent Linux client providers.  L2TP/SSTP profiles may

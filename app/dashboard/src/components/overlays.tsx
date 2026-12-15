@@ -228,16 +228,16 @@ export function Drawer({ open, onClose, title, children, footer }: {
   );
 }
 
-export function ConfirmDialog({ open, onClose, onConfirm, title, body, confirmLabel, danger, loading, extra }: {
+export function ConfirmDialog({ open, onClose, onConfirm, title, body, confirmLabel, danger, loading, extra, confirmDisabled }: {
   open: boolean; onClose: () => void; onConfirm: () => void; title: ReactNode; body?: ReactNode;
-  confirmLabel?: string; danger?: boolean; loading?: boolean; extra?: ReactNode;
+  confirmLabel?: string; danger?: boolean; loading?: boolean; extra?: ReactNode; confirmDisabled?: boolean;
 }) {
   return (
     <Dialog open={open} onClose={onClose} title={title}
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
-          <Button variant={danger ? "danger" : "primary"} onClick={onConfirm} loading={loading}>
+          <Button variant={danger ? "danger" : "primary"} onClick={onConfirm} loading={loading} disabled={confirmDisabled}>
             {confirmLabel ?? "Confirm"}
           </Button>
         </>

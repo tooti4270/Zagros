@@ -318,3 +318,106 @@ def test_build_links_empty_for_app_login_mode_and_unknown_user() -> None:
 
     service2 = PortalService(_MissingProvider(), InMemorySettingsStore(PortalSettings()))
     assert asyncio.run(service2.build_links(999)) is None
+
+
+# --------------------------------------------------------------------- #
+# app delivery (FILE/FIELDS sections for the companion-app envelope)
+# --------------------------------------------------------------------- #
+
+class _FakeDriverAppDelivery:
+    """WG .conf FILE + OpenConnect FIELDS + OpenVPN .ovpn FILE, plus a
+    LINK section that must NOT be duplicated into app delivery."""
+
+    class _Meta:
+        id = "mixedbox"
+        name = "MixedBox"
+    metadata = _Meta()
+
+    async def describe_delivery(self, account, context=None) -> DeliveryProfile:
+        return DeliveryProfile(
+            core_id="mixedbox",
+            sections=[
+                DeliverySection(
+                    protocol="wireguard", title="wg-1 · WireGuard",
+                    engine="wireguard", inbound_tag="wg-1",
+                    artifacts=[DeliveryArtifact(
+                        kind=ArtifactKind.FILE, label="WireGuard configuration",
+                        content="[Interface]\nPrivateKey = k\n[Peer]\n"
+                                "Endpoint = h.example.com:51820\n",
+                        filename="alice-wg-1.conf")]),
+                DeliverySection(
+                    protocol="openconnect", title="OpenConnect",
+                    engine="openconnect", inbound_tag="oc-1",
+                    artifacts=[DeliveryArtifact(
+                        kind=ArtifactKind.FIELDS,
+                        label="OpenConnect credentials",
+                        fields=[
+                            DeliveryField(key="server", label="Server",
+                                          value="h.example.com:4443"),
+                            DeliveryField(key="username", label="Username",
+                                          value="alice"),
+                            DeliveryField(key="password", label="Password",
+                                          value=_SECRET, secret=True)])]),
+                DeliverySection(
+                    protocol="ovpn", title="ovpn-1 · OpenVPN",
+                    engine="openvpn", inbound_tag="ovpn-1",
+                    artifacts=[
+                        DeliveryArtifact(
+                            kind=ArtifactKind.FILE, label="OpenVPN profile",
+                            content="client\nremote h.example.com 1194\n",
+                            filename="alice-ovpn-1.ovpn"),
+                        DeliveryArtifact(
+                            kind=ArtifactKind.FIELDS, label="Authentication",
+                            fields=[DeliveryField(
+                                key="password", label="Password",
+                                value=_SECRET, secret=True)])]),
+                DeliverySection(
+                    protocol="vless", title="VLESS", engine="sing-box",
+                    inbound_tag="vless-1",
+                    artifacts=[DeliveryArtifact(
+                        kind=ArtifactKind.LINK, label="Main link",
+                        content=f"vless://{_SECRET}@h.example.com:443#x")]),
+            ],
+        )
+
+
+def test_build_app_delivery_returns_file_and_fields_sections() -> None:
+    service, _ = _service(_user(), drivers=[_FakeDriverAppDelivery()])
+    built = asyncio.run(service.build_app_delivery(7))
+    assert built is not None
+    sections, notes = built
+    assert notes == []
+    # LINK protocols are not duplicated; only FILE/FIELDS app protocols.
+    assert [s["protocol"] for s in sections] == [
+        "wireguard", "openconnect", "ovpn"]
+    wg = sections[0]
+    assert wg["core_id"] == "mixedbox" and wg["inbound_tag"] == "wg-1"
+    assert wg["artifacts"][0]["kind"] == "file"
+    assert "[Interface]" in wg["artifacts"][0]["content"]
+    assert wg["artifacts"][0]["filename"] == "alice-wg-1.conf"
+    oc_fields = {f["key"]: f for f in sections[1]["artifacts"][0]["fields"]}
+    assert oc_fields["server"]["value"] == "h.example.com:4443"
+    assert oc_fields["password"]["secret"] is True
+    assert sections[2]["artifacts"][0]["filename"].endswith(".ovpn")
+
+
+def test_build_app_delivery_placeholder_and_unknown_and_broken() -> None:
+    # Expired/limited/disabled placeholder: no real material, any channel.
+    service, _ = _service(_user(status="expired"),
+                          drivers=[_FakeDriverAppDelivery()])
+    assert asyncio.run(service.build_app_delivery(7)) == ([], [])
+    # Application-login quarantine guards the subscription link, not the
+    # app delivery channel itself.
+    service2, _ = _service(
+        _user(client_auth_mode=ClientAuthMode.APPLICATION_LOGIN),
+        drivers=[_FakeDriverAppDelivery()])
+    sections, _notes = asyncio.run(service2.build_app_delivery(7))
+    assert len(sections) == 3
+    # Unknown user / broken core honesty.
+    service3, _ = _service(None, drivers=[_FakeDriverAppDelivery()])
+    assert asyncio.run(service3.build_app_delivery(999)) is None
+    service4, _ = _service(
+        _user(), drivers=[_FakeDriverAppDelivery(), _FakeDriverBroken()])
+    sections, notes = asyncio.run(service4.build_app_delivery(7))
+    assert len(sections) == 3
+    assert any("temporarily unavailable" in n for n in notes)

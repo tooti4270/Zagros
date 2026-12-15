@@ -17,6 +17,34 @@ from config import (
 )
 
 
+def _xdrive_opts_kebab(settings: dict) -> dict:
+    """xdriveSettings (camelCase) → mihomo xdrive-opts (kebab-case)."""
+    from app.xray.vlessenc import validate_xdrive_settings
+
+    clean = validate_xdrive_settings(settings)
+    rename = {
+        "remoteFolder": "remote-folder",
+        "segmentBytes": "segment-bytes",
+        "flushIntervalMs": "flush-interval-ms",
+        "pollIntervalMs": "poll-interval-ms",
+        "maxPollIntervalMs": "max-poll-interval-ms",
+        "eagerWindowMs": "eager-window-ms",
+        "sessionTtlSeconds": "session-ttl-seconds",
+        "holeTimeoutMs": "hole-timeout-ms",
+    }
+    out = {}
+    for key, value in clean.items():
+        if key == "s3":
+            value = {
+                ("path-style" if k == "pathStyle" else k): v
+                for k, v in value.items()
+            }
+        elif key == "xmux":
+            key = "reuse-settings"
+        out[rename.get(key, key)] = value
+    return out
+
+
 class ClashConfiguration(object):
     def __init__(self):
         self.data = {
@@ -258,12 +286,18 @@ class ClashConfiguration(object):
         if inbound['network'] in ("kcp", "splithttp", "xhttp"):
             return
 
+        # clash has no naive proxy type — delivered as the raw
+        # naive+https link in the link-list format instead.
+        if inbound['protocol'] in ("naive", "masque"):
+            return
+
         proxy_remark = self._remark_validation(remark)
 
         node = self.make_node(
             name=remark,
             remark=proxy_remark,
-            type=inbound['protocol'],
+            type=('hysteria2' if inbound['protocol'] == 'hysteria'
+                  else inbound['protocol']),
             server=address,
             port=inbound['port'],
             network=inbound['network'],
@@ -290,6 +324,10 @@ class ClashConfiguration(object):
         elif inbound['protocol'] == 'shadowsocks':
             node['password'] = settings['password']
             node['cipher'] = settings['method']
+
+        elif inbound['protocol'] == 'hysteria':
+            node['password'] = settings['password']
+            node.pop('network', None)
 
         else:
             return
@@ -349,12 +387,18 @@ class ClashMetaConfiguration(ClashConfiguration):
         if inbound['network'] in ("kcp", "splithttp", "xhttp") or (inbound['network'] == "quic" and inbound["header_type"] != "none"):
             return
 
+        # clash-meta has no naive proxy type either — the raw
+        # naive+https link in the link-list format carries it.
+        if inbound['protocol'] in ("naive", "masque"):
+            return
+
         proxy_remark = self._remark_validation(remark)
 
         node = self.make_node(
             name=remark,
             remark=proxy_remark,
-            type=inbound['protocol'],
+            type=('hysteria2' if inbound['protocol'] == 'hysteria'
+                  else inbound['protocol']),
             server=address,
             port=inbound['port'],
             network=inbound['network'],
@@ -381,7 +425,22 @@ class ClashMetaConfiguration(ClashConfiguration):
         elif inbound['protocol'] == 'vless':
             node['uuid'] = settings['id']
 
-            if inbound['network'] in ('tcp', 'raw', 'kcp') and inbound['header_type'] != 'http' and inbound['tls'] != 'none':
+            if inbound.get('vless_encryption'):
+                # mihomo VLESS Encryption field (same string as Xray)
+                node['encryption'] = inbound['vless_encryption']
+            if inbound['network'] == 'xdrive':
+                # mihomo-fork XDRIVE: network + xdrive-opts (kebab-case
+                # mirror of xdriveSettings) + mandatory mux.cool; flow
+                # and reality-opts are refused upstream.
+                node.pop('flow', None)
+                node.pop('reality-opts', None)
+                node['network'] = 'xdrive'
+                node['xdrive-opts'] = _xdrive_opts_kebab(
+                    inbound.get('xdrive') or {})
+                node['mux.cool'] = {'enabled': True}
+            elif inbound['network'] in ('tcp', 'raw', 'kcp') and inbound['header_type'] != 'http' and (
+                    inbound['tls'] != 'none'
+                    or inbound.get('vless_encryption')):
                 node['flow'] = settings.get('flow', '')
 
         elif inbound['protocol'] == 'trojan':
@@ -390,6 +449,10 @@ class ClashMetaConfiguration(ClashConfiguration):
         elif inbound['protocol'] == 'shadowsocks':
             node['password'] = settings['password']
             node['cipher'] = settings['method']
+
+        elif inbound['protocol'] == 'hysteria':
+            node['password'] = settings['password']
+            node.pop('network', None)
 
         else:
             return

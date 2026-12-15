@@ -185,13 +185,40 @@ def live_connections(runtime, *, page: int = 1,
         nodes = dict(session.execute(
             select(NodeModel.id, NodeModel.name).where(NodeModel.id.in_(node_ids))
         ).all()) if node_ids else {}
+        # help-batch2: device column from enrolled subscription devices.
+        # Exact (user, last_ip) match wins; a user with exactly ONE
+        # enrolled device shows it as enrolled (never guessed from IP).
+        device_by_ip: dict[tuple[int, str], str] = {}
+        devices_by_user: dict[int, list[str]] = {}
+        if user_ids:
+            for dev in session.execute(
+                select(SubscriptionDeviceModel).where(
+                    SubscriptionDeviceModel.user_id.in_(user_ids),
+                    SubscriptionDeviceModel.revoked_at.is_(None),
+                ).order_by(desc(SubscriptionDeviceModel.last_seen))
+            ).scalars():
+                label = (dev.name or dev.platform or dev.device_hint or "")
+                if not label:
+                    continue
+                devices_by_user.setdefault(int(dev.user_id), []).append(label)
+                if dev.last_ip:
+                    device_by_ip.setdefault(
+                        (int(dev.user_id), str(dev.last_ip)), label)
     now = datetime.now(timezone.utc)
     result = []
     for row in selected:
         started = _aware(row["started_at"], now)
         node_id = row.get("node_id")
+        uid = int(row["user_id"])
+        device = device_by_ip.get((uid, str(row.get("ip") or "")))
+        device_source = "ip_match" if device else None
+        if not device and len(devices_by_user.get(uid, [])) == 1:
+            device = devices_by_user[uid][0]
+            device_source = "enrolled"
         result.append({
             **row,
+            "device": device,
+            "device_source": device_source,
             "username": users.get(int(row["user_id"])),
             "node_name": "Master" if node_id is None else nodes.get(int(node_id)),
             "started_at": started.isoformat(),

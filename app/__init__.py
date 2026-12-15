@@ -32,7 +32,11 @@ def _ensure_scheduler():
         from apscheduler.schedulers.background import BackgroundScheduler
 
         globals()["scheduler"] = BackgroundScheduler(
-            {"apscheduler.job_defaults.max_instances": 20}, timezone="UTC"
+            # §2 M1: APScheduler's own default (1) — at 20, a slow job
+            # (e.g. webhook delivery) ran many instances concurrently
+            # and double-sent from shared queues. Jobs that may overlap
+            # must opt in explicitly.
+            {"apscheduler.job_defaults.max_instances": 1}, timezone="UTC"
         )
     return globals()["scheduler"]
 
@@ -82,9 +86,22 @@ def _build_app_inner():
 
     scheduler = _ensure_scheduler()  # single process-wide instance
 
+    from app.utils.http_gzip import PanelGZipMiddleware
+    from app.utils.security_headers import (
+        apply_security_headers, sanitize_cors_origins)
+
+    # "*" + allow_credentials would reflect any origin with credentials
+    # allowed — never honour a wildcard entry, whatever the .env says.
+    cors_origins, cors_wildcard_dropped = sanitize_cors_origins(ALLOWED_ORIGINS)
+    if cors_wildcard_dropped:
+        logging.getLogger("uvicorn.error").warning(
+            "ALLOWED_ORIGINS contains '*': ignored — list trusted origins "
+            "explicitly (wildcard CORS with credentials is unsafe)")
+
+    app.add_middleware(PanelGZipMiddleware)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=ALLOWED_ORIGINS,
+        allow_origins=cors_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -99,12 +116,42 @@ def _build_app_inner():
         if ZAGROS_REDIRECT_HTTP_TO_HTTPS and request.url.scheme != "https":
             from fastapi.responses import RedirectResponse
 
-            return RedirectResponse(str(request.url.replace(scheme="https")),
-                                    status_code=308)
+            redirect = RedirectResponse(
+                str(request.url.replace(scheme="https")), status_code=308)
+            apply_security_headers(
+                redirect.headers, request.url.scheme, request.url.path,
+                hsts_include_subdomains=ZAGROS_HSTS)
+            return redirect
         response = await call_next(request)
-        if ZAGROS_HSTS and request.url.scheme == "https":
-            response.headers["Strict-Transport-Security"] = (
-                "max-age=31536000; includeSubDomains")
+        if response.status_code >= 500:
+            # Feed the operator alert bot (Settings → alert bot): one
+            # in-memory note per 5xx, drained by its 60 s check tick.
+            # Path is reduced inside note_panel_error; never any body,
+            # header or query data.
+            try:
+                from app.platform.alert_bot import note_panel_error
+
+                note_panel_error(response.status_code, request.url.path)
+            except Exception:  # noqa: BLE001 - alerting must never break a request
+                pass
+            # Rebecca Errors page: persist the 5xx for the Activity page.
+            try:
+                runtime = getattr(request.app.state, "zagros", None)
+                if runtime is not None:
+                    from app.platform.activity_api import record_request_error
+
+                    await record_request_error(
+                        runtime, method=request.method,
+                        path=request.url.path,
+                        status=response.status_code)
+            except Exception:  # noqa: BLE001
+                pass
+        # Baseline security headers on EVERY response (dashboard, API,
+        # subscription, errors). HSTS rides every HTTPS response;
+        # ZAGROS_HSTS=true additionally pins subdomains.
+        apply_security_headers(
+            response.headers, request.url.scheme, request.url.path,
+            hsts_include_subdomains=ZAGROS_HSTS)
         return response
 
     # Preseed BEFORE importing the legacy sub-packages (dashboard, jobs,
@@ -135,6 +182,13 @@ def _build_app_inner():
         from app.applicationapi.router import router as application_api_router
         from app.platform import admin_api as _zagros_admin_api  # noqa: F401
         # (registers the unified-dashboard admin endpoints on the same router)
+        from app.platform import services_api as _zagros_services_api  # noqa: F401
+        from app.platform import users_api as _zagros_users_api  # noqa: F401
+        from app.platform import activity_api as _zagros_activity_api  # noqa: F401
+        from app.platform import rebecca_gaps as _zagros_rebecca_gaps  # noqa: F401
+        from app.platform import sales_panel as _zagros_sales_panel  # noqa: F401
+        # (registers the owner-only «پنل فروش» tab backend + pairing)
+        # (registers the Rebecca Services endpoints on the same router)
         from app.builder import admin_endpoints as _builder_admin  # noqa: F401
         # (registers the white-label build endpoints on zagros_admin_router)
         from app.builder.worker_router import builder_worker_router
@@ -193,6 +247,15 @@ def _build_app_inner():
             comes up with no cores attached at all.
             """
             await runtime.boot_cores()
+            # Sales panel (spec §1.5): restart the separate sales service
+            # if the owner enabled it on this server; disabled = no-op.
+            try:
+                from app.platform import sales_panel as _sales
+
+                _sales.ensure_running()
+            except Exception as _exc:  # noqa: BLE001 - never block boot
+                logging.getLogger("uvicorn.error").warning(
+                    "sales panel auto-start failed: %s", _exc)
             # Converge the optional dedicated subscription listener from
             # SQL desired state. It shares this ASGI app with lifespan off,
             # so schedulers/cores are never started twice.
@@ -212,6 +275,18 @@ def _build_app_inner():
             except Exception as _exc:  # noqa: BLE001 - never block boot
                 logging.getLogger("uvicorn.error").warning(
                     "usage baseline restore failed: %s", _exc)
+            # Only now — cores hydrated/started and tracker baselines
+            # restored — may destructive core ops flush usage tails.
+            # Enabling earlier (or in hostctl's separate process, which
+            # never reaches here) would flush whole cumulative counters
+            # from surviving daemons against unrestored trackers.
+            try:
+                from app.platform.usage_recorder import set_flush_gate_enabled
+
+                set_flush_gate_enabled(True)
+            except Exception as _exc:  # noqa: BLE001 - never block boot
+                logging.getLogger("uvicorn.error").warning(
+                    "usage flush gate enable failed: %s", _exc)
             # Re-prove every node's pairing: the credentials live in the
             # database and survive a restart, but nothing else would
             # notice them again until an operator clicked something.
@@ -287,7 +362,18 @@ def _build_app_inner():
                 # Host-network processes/interfaces outlive ordinary Python
                 # object state. A graceful container replacement must tear
                 # them down so the next image cannot inherit stale wg-quick
-                # Address/NAT or listener processes.
+                # Address/NAT or listener processes. The final flush above
+                # already billed every tail, so disable the gate first —
+                # stop_all must not re-flush core by core during teardown.
+                try:
+                    from app.platform.usage_recorder import (
+                        set_flush_gate_enabled,
+                    )
+
+                    set_flush_gate_enabled(False)
+                except Exception as _exc:  # noqa: BLE001 — continue teardown
+                    logging.getLogger("uvicorn.error").warning(
+                        "usage flush gate disable failed: %s", _exc)
                 await runtime.core_manager.stop_all()
     except Exception as exc:  # noqa: BLE001 - import-level failure
         logging.getLogger("uvicorn.error").critical(

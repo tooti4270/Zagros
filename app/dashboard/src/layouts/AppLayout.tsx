@@ -3,13 +3,15 @@
 import { clsx } from "clsx";
 import {
   Award, BarChart3, Boxes, ChevronLeft, Cpu, Globe,
-  HardDrive, LayoutDashboard, LayoutTemplate, LifeBuoy, LogOut, Menu, Monitor, Moon, Network,
-  Radio, Route, Search, ServerCog, Settings, ShieldCheck, Sun, TerminalSquare,
-  Users, Waypoints,
+  HardDrive, Layers, LayoutDashboard, LayoutTemplate, LifeBuoy, LogOut, Menu, Monitor, Moon, Network,
+  Radio, Route, Search, Tags, ListFilter, ServerCog, Settings, ShieldCheck, Sun, TerminalSquare,
+  Users, Waypoints, Bell, History, Wrench, BookOpen, ShoppingCart, Gamepad2,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { CommandPalette, useCommands } from "../components/CommandPalette";
+import FirstRunTour from "../components/FirstRunTour";
+import { SeasonalOverlay, SponsorBanner } from "../components/SponsorSeasonal";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { Toaster, toast } from "../components/feedback";
 import { auth, getToken } from "../lib/api";
@@ -24,8 +26,12 @@ const NAV = [
     { to: "/subscriptions", icon: Radio, key: "nav.subscriptions" },
     { to: "/nodes", icon: HardDrive, key: "nav.nodes" },
   ]},
+  { section: "nav.section.usersGroups", sub: "nav.userManagement", items: [
+    { to: "/users", icon: Users, key: "nav.usersList" },
+    { to: "/groups", icon: Tags, key: "nav.groups" },
+    { to: "/bulk-actions", icon: ListFilter, key: "nav.bulkActions" },
+  ]},
   { section: "nav.section.management", items: [
-    { to: "/users", icon: Users, key: "nav.users" },
     { to: "/applications", icon: Boxes, key: "nav.applications" },
     { to: "/admins", icon: ShieldCheck, key: "nav.admins" },
     { to: "/templates", icon: LayoutTemplate, key: "nav.templates" },
@@ -36,15 +42,21 @@ const NAV = [
     { to: "/outbounds", icon: Network, key: "nav.outbounds" },
     { to: "/routing", icon: Route, key: "nav.routing" },
     { to: "/hosts", icon: ServerCog, key: "nav.hosts" },
+    { to: "/services", icon: Layers, key: "nav.services" },
     { to: "/certificates", icon: ShieldCheck, key: "nav.certificates" },
     { to: "/dns", icon: Globe, key: "nav.dns" },
   ]},
   { section: null, items: [
     { to: "/monitoring", icon: Monitor, key: "nav.monitoring" },
     { to: "/statistics", icon: BarChart3, key: "nav.statistics" },
+    { to: "/activity", icon: History, key: "nav.activity" },
+    { to: "/operator-tools", icon: Wrench, key: "nav.operatorTools" },
   ]},
   { section: "nav.section.system", items: [
+    { to: "/sales-panel", icon: ShoppingCart, key: "nav.salesPanel" },
+    { to: "/gaming", icon: Gamepad2, key: "nav.gaming" },
     { to: "/support", icon: LifeBuoy, key: "nav.support" },
+    { to: "/help", icon: BookOpen, key: "nav.help" },
     { to: "/settings", icon: Settings, key: "nav.settings" },
     { to: "/advanced", icon: TerminalSquare, key: "nav.advanced" },
   ]},
@@ -53,12 +65,27 @@ const NAV = [
 // f-panel-5: route path -> permission section (mirrors the backend map)
 const NAV_SECTION: Record<string, string> = {
   "/": "overview", "/subscriptions": "subscriptions", "/nodes": "nodes",
-  "/users": "users", "/applications": "applications", "/admins": "admins",
+  "/users": "users", "/groups": "users", "/bulk-actions": "users", "/applications": "applications", "/admins": "admins",
   "/templates": "templates", "/cores": "cores", "/inbounds": "inbounds",
   "/outbounds": "outbounds", "/routing": "routing", "/hosts": "hosts",
+  "/services": "services",
   "/certificates": "certificates", "/dns": "dns", "/monitoring": "monitoring",
-  "/statistics": "statistics", "/support": "support", "/settings": "settings",
-  "/advanced": "advanced",
+  "/statistics": "statistics", "/activity": "monitoring", "/operator-tools": "monitoring", "/support": "support", "/settings": "settings",
+  "/advanced": "advanced", "/help": "overview", "/sales-panel": "settings", "/gaming": "cores",
+};
+
+// Route -> help-center section for the «راهنمای این بخش» deep link.
+const HELP_SECTION: Record<string, string> = {
+  "/": "dashboard", "/subscriptions": "subscriptions", "/nodes": "nodes",
+  "/users": "clients", "/groups": "groups", "/bulk-actions": "bulk",
+  "/applications": "applications", "/admins": "admins",
+  "/templates": "templates", "/cores": "cores", "/inbounds": "inbounds",
+  "/outbounds": "outbounds", "/routing": "routing", "/hosts": "hosts",
+  "/services": "services", "/certificates": "certificates", "/dns": "dns",
+  "/monitoring": "monitoring", "/statistics": "statistics",
+  "/activity": "monitoring", "/operator-tools": "monitoring",
+  "/support": "support", "/settings": "settings", "/advanced": "advanced", "/gaming": "gaming",
+  "/help": "start",
 };
 
 export default function AppLayout() {
@@ -76,7 +103,7 @@ export default function AppLayout() {
     .map((group) => ({
       ...group,
       items: group.items.filter((it) => {
-        if (it.to === "/admins") return perms.isSudo;
+        if (it.to === "/admins" || it.to === "/sales-panel") return perms.isSudo;
         const sec = NAV_SECTION[it.to as string];
         return sec ? perms.can(sec, "view") : true;
       }),
@@ -86,7 +113,7 @@ export default function AppLayout() {
   useEffect(() => {
     if (!perms.loaded) return;
     const sec = NAV_SECTION[location.pathname] ?? "overview";
-    if (sec === "admins") { if (!perms.isSudo) navigate("/"); return; }
+    if (sec === "admins" || location.pathname === "/sales-panel") { if (!perms.isSudo) navigate("/"); return; }
     if (!perms.can(sec, "view")) navigate("/");
   }, [perms.loaded, location.pathname]);
   const [palette, setPalette] = useState(false);
@@ -96,7 +123,7 @@ export default function AppLayout() {
     { id: "action-theme", title: `Toggle theme (${theme === "dark" ? "light" : "dark"})`, section: "Actions",
       run: () => { const next = theme === "dark" ? "light" : "dark"; setTheme(next); applyUiState(next, locale); } },
     { id: "action-locale", title: `Switch language (${locale === "fa" ? "English" : "فارسی"})`, section: "Actions",
-      run: () => { const next = locale === "fa" ? "en" : "fa"; setLocale(next); applyUiState(theme, next); } },
+      run: () => { const order = ["fa", "en", "ar", "ru", "tr"] as const; const next = order[(order.indexOf(locale) + 1) % order.length]; setLocale(next); applyUiState(theme, next); } },
   ], [theme, locale, setTheme, setLocale]));
 
   useEffect(() => {
@@ -137,6 +164,11 @@ export default function AppLayout() {
                 {t(group.section as Parameters<typeof t>[0])}
               </p>
             )}
+            {!sidebarCollapsed && "sub" in group && group.sub && (
+              <p className="px-2.5 pb-1 text-[11px] font-medium text-content-3">
+                {t(group.sub as Parameters<typeof t>[0])}
+              </p>
+            )}
             <ul className="space-y-0.5">
               {group.items.map((item) => {
                 if (item.key === "nav.advanced" && !advancedMode) return null;
@@ -144,6 +176,7 @@ export default function AppLayout() {
                 return (
                   <li key={item.to}>
                     <NavLink
+                      data-tour-nav={item.to}
                       to={item.to}
                       end={"end" in item && item.end}
                       title={t(item.key as Parameters<typeof t>[0])}
@@ -151,7 +184,7 @@ export default function AppLayout() {
                         "group flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] font-medium transition-all",
                         sidebarCollapsed && "justify-center",
                         isActive
-                          ? "bg-brand-soft text-brand"
+                          ? "bg-banjani-soft text-banjani shadow-[inset_2px_0_0_var(--banjani)]"
                           : "text-content-2 hover:bg-surface-2 hover:text-content",
                       )}
                     >
@@ -178,10 +211,10 @@ export default function AppLayout() {
   );
 
   return (
-    <div className="flex h-dvh overflow-hidden bg-surface text-content">
+    <div className="flex h-dvh overflow-hidden text-content">
       {/* desktop sidebar */}
       <aside className={clsx(
-        "hidden shrink-0 border-e border-border bg-surface-1 transition-[width] lg:block",
+        "glass hidden shrink-0 border-e border-border transition-[width] lg:block",
         sidebarCollapsed ? "w-[68px]" : "w-60",
       )}>
         {sidebar}
@@ -191,13 +224,13 @@ export default function AppLayout() {
       {mobileNav && (
         <div className="fixed inset-0 z-40 lg:hidden">
           <div className="absolute inset-0 bg-black/55" onClick={() => setMobileNav(false)} />
-          <aside className="absolute inset-y-0 start-0 w-64 border-e border-border bg-surface-1 shadow-pop">
+          <aside className="glass absolute inset-y-0 start-0 w-64 border-e border-border shadow-pop">
             {sidebar}
           </aside>
         </div>
       )}
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* topbar */}
         <header className="glass z-20 flex h-16 shrink-0 items-center gap-3 border-b border-border px-4">
           <button className="grid h-9 w-9 place-items-center rounded-lg text-content-2 hover:bg-surface-2 lg:hidden" onClick={() => setMobileNav(true)} aria-label={t("Menu")}>
@@ -208,17 +241,33 @@ export default function AppLayout() {
             className="flex h-9 w-full max-w-sm items-center gap-2.5 rounded-xl border border-border bg-surface-1 px-3 text-content-3 transition-colors hover:border-border-strong hover:text-content-2"
           >
             <Search size={15} />
-            <span className="flex-1 text-start text-[13px]">{t("shell.search")}</span>
-            <span className="kbd">⌘K</span>
+            <span className="min-w-0 flex-1 truncate whitespace-nowrap text-start text-[13px]">{t("shell.search")}</span>
+            <span className="kbd hidden sm:inline">⌘K</span>
           </button>
           <div className="ms-auto flex items-center gap-1.5">
-            <button
-              onClick={() => { const next = locale === "fa" ? "en" : "fa"; setLocale(next); applyUiState(theme, next); }}
+            <button onClick={() => navigate(`/help?section=${HELP_SECTION[location.pathname] ?? "start"}`)}
+              className="flex h-9 items-center gap-1.5 rounded-xl px-2.5 text-[12px] text-content-2 hover:bg-surface-2"
+              title={t("help.thisSection")} aria-label={t("help.thisSection")}>
+              <BookOpen size={16} />
+              <span className="hidden xl:inline">{t("help.thisSection")}</span>
+            </button>
+            <button onClick={() => navigate("/activity")}
               className="grid h-9 w-9 place-items-center rounded-xl text-content-2 hover:bg-surface-2"
+              title={t("nav.activity")} aria-label={t("nav.activity")}>
+              <Bell size={17} />
+            </button>
+            <select
+              value={locale}
+              onChange={(e) => { const next = e.target.value as typeof locale; setLocale(next); applyUiState(theme, next); }}
+              className="h-9 rounded-xl border border-border bg-surface-1 px-2 text-xs font-bold text-content-2"
               title={t("shell.language")} aria-label={t("shell.language")}
             >
-              <span className="text-xs font-bold">{locale === "fa" ? "EN" : "فا"}</span>
-            </button>
+              <option value="fa">فارسی</option>
+              <option value="en">English</option>
+              <option value="ar">العربية</option>
+              <option value="ru">Русский</option>
+              <option value="tr">Türkçe</option>
+            </select>
             <button
               onClick={() => { const next = theme === "dark" ? "light" : "dark"; setTheme(next); applyUiState(next, locale); }}
               className="grid h-9 w-9 place-items-center rounded-xl text-content-2 hover:bg-surface-2"
@@ -244,8 +293,10 @@ export default function AppLayout() {
         {/* page body — page-level ErrorBoundary: if ONE page crashes, the
             shell/sidebar stay alive and other pages keep working.
             The key resets the boundary on every navigation. */}
-        <main className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto w-full max-w-[1400px] p-4 sm:p-6">
+        <SponsorBanner />
+        <SeasonalOverlay />
+        <main className="min-h-0 flex-1 touch-pan-y overflow-y-auto overscroll-y-contain [-webkit-overflow-scrolling:touch]">
+          <div className="mx-auto w-full max-w-[1400px] p-4 pb-24 sm:p-6 lg:pb-6">
             <ErrorBoundary scope={`page:${location.pathname}`} key={location.pathname}>
               <Outlet />
             </ErrorBoundary>
@@ -253,7 +304,29 @@ export default function AppLayout() {
         </main>
       </div>
 
+      {/* mobile bottom dock (Rebecca parity) */}
+      <nav aria-label="dock" className="glass fixed inset-x-0 bottom-0 z-30 flex items-stretch justify-around border-t border-border lg:hidden">
+        {[
+          { to: "/", icon: LayoutDashboard, key: "nav.overview" },
+          { to: "/users", icon: Users, key: "nav.usersList" },
+          { to: "/services", icon: Layers, key: "nav.services" },
+          { to: "/activity", icon: Bell, key: "nav.activity" },
+          { to: "/settings", icon: Settings, key: "nav.settings" },
+        ].map((it) => {
+          const Icon = it.icon;
+          return (
+            <NavLink key={it.to} to={it.to} end={it.to === "/"}
+              className={({ isActive }) => clsx(
+                "flex flex-1 flex-col items-center gap-0.5 py-2 text-[10px] font-medium",
+                isActive ? "text-banjani" : "text-content-3")}>
+              <Icon size={19} />
+              <span className="max-w-full truncate px-1">{t(it.key as Parameters<typeof t>[0])}</span>
+            </NavLink>
+          );
+        })}
+      </nav>
       <CommandPalette open={palette} onClose={() => setPalette(false)} commands={commands} />
+      <FirstRunTour />
       <Toaster />
     </div>
   );

@@ -61,7 +61,7 @@ logger = logging.getLogger("zagros.cores.drivers.mtproto")
 # the operator can edit/delete it like any other inbound afterwards.
 DEFAULT_INBOUNDS: list[dict[str, Any]] = [
     {"tag": "mtproto-8585", "protocol": "mtproto", "listen": "0.0.0.0",
-     "port": 8585},
+     "port": 8585, "transport": "tcp", "security": "none"},
 ]
 
 _METRIC_RE = re.compile(
@@ -236,11 +236,24 @@ class MTProtoProxyDriver(BaseCoreDriver):
         return [{"account_id": aid, "secret": a["secret"], "tag": a.get("tag", "")}
                 for aid, a in sorted(self._backend.accounts_on_disk().items())]
 
+    @staticmethod
+    def _validated_tag(account: UserAccount) -> str:
+        """The ad tag is a Telegram protocol field: empty or exactly 32 hex
+        chars (``_TAG_RE``). Anything else is rejected here, at store time —
+        the tag used to be saved verbatim and rendered into the executed
+        daemon config (bug hunt §3 C1)."""
+        tag = str(account.settings.get("ad_tag") or "")
+        if tag and not _TAG_RE.match(tag):
+            raise CoreError(
+                "MTProto ad_tag must be empty or a 32-char hex string")
+        return tag
+
     def _store_upsert(self, account: UserAccount) -> None:
+        tag = self._validated_tag(account)
         store = self._backend.accounts_on_disk()
         store[account.account_id] = {
             "secret": str(account.settings.get("secret") or ""),
-            "tag": str(account.settings.get("ad_tag") or ""),
+            "tag": tag,
         }
         self._backend.save_accounts(store)
 
@@ -370,7 +383,7 @@ class MTProtoProxyDriver(BaseCoreDriver):
             self._ensure_secret(account)
             store[account.account_id] = {
                 "secret": str(account.settings.get("secret") or ""),
-                "tag": str(account.settings.get("ad_tag") or ""),
+                "tag": self._validated_tag(account),
             }
         self._backend.save_accounts(store)
         self._write_current()
@@ -385,6 +398,8 @@ class MTProtoProxyDriver(BaseCoreDriver):
         text = self._backend.fetch_prometheus_metrics()
         octets: dict[str, int] = {}
         live: dict[str, int] = {}
+        aggregate: set[str] = set()
+        split: dict[str, int] = {}
         for line in text.splitlines():
             m = _METRIC_RE.match(line.strip())
             if not m:
@@ -394,10 +409,18 @@ class MTProtoProxyDriver(BaseCoreDriver):
             if name.endswith("user_octets"):
                 # user_octets already sums both relay directions
                 octets[user] = max(octets.get(user, 0), value)
+                aggregate.add(user)
             elif name.endswith(("user_octets_from", "user_octets_to")):
-                octets[user] = max(octets.get(user, 0), value)
+                # §3 L1: the split counters must be SUMMED — max()
+                # silently billed only the larger direction (up to
+                # ~50% under-count) when the daemon exports no
+                # aggregate series.
+                split[user] = split.get(user, 0) + value
             else:  # user_connects_curr gauge
                 live[user] = value
+        for user, total in split.items():
+            if user not in aggregate:
+                octets[user] = total
         return octets, live
 
     def _live_connections(self) -> int:
@@ -452,6 +475,7 @@ class MTProtoProxyDriver(BaseCoreDriver):
     # ------------------------------------------------------------------ #
     async def build_client_config(
         self, account: UserAccount, node: Any | None = None,
+        context: Any | None = None,
     ) -> ClientConfig:
         from app.cores.delivery import resolve_delivery_host
 
@@ -465,7 +489,7 @@ class MTProtoProxyDriver(BaseCoreDriver):
                 inbound = ib
                 break
         server = resolve_delivery_host(
-            self.settings.get("advertise_host"), None, inbound.get("listen"))
+            self.settings.get("advertise_host"), context, inbound.get("listen"))
         if not server:
             raise CoreError(
                 "MTProto client config requires settings.advertise_host")
@@ -478,6 +502,10 @@ class MTProtoProxyDriver(BaseCoreDriver):
                 "port": int(inbound["port"]),
                 "secret": secret,
                 "ad_tag": str(account.settings.get("ad_tag") or ""),
+                "url": (f"tg://proxy?server={server}"
+                        f"&port={int(inbound['port'])}&secret={secret}"),
             },
             display_name="MTProto Proxy",
+            inbound_tag=str(inbound.get("tag")
+                            or f"mtproto-{inbound['port']}"),
         )

@@ -152,8 +152,13 @@ class LocalMtprotoBackend:
         modes, tls_domain = self._client_modes(inbounds)
         lines = ["USERS = {"]
         for a in accounts:
-            lines.append('    "%s": {"secret": "%s", "tag": "%s"},' % (
-                a["account_id"], a["secret"], a.get("tag") or ""))
+            # json.dumps, never %-formatting: this file is *executed* by the
+            # daemon (runpy), so every value must stay an inert string
+            # literal no matter what characters it contains.
+            lines.append('    %s: {"secret": %s, "tag": %s},' % (
+                json.dumps(str(a["account_id"])),
+                json.dumps(str(a["secret"])),
+                json.dumps(str(a.get("tag") or ""))))
         lines.append("}")
         users_block = "\n".join(lines)
         return (
@@ -172,6 +177,11 @@ class LocalMtprotoBackend:
             "METRICS_LISTEN_ADDR_IPV4 = \"127.0.0.1\"\n"
             "METRICS_LISTEN_ADDR_IPV6 = None\n"
             "STATS_PRINT_PERIOD = 6 * 60 * 60\n"
+            # Socket buffers: vendor defaults (128K/64K) cap a client
+            # near ~8 Mbps at 120 ms RTT.
+            "TO_CLT_BUFSIZE = (65536, 100, 1048576)\n"
+            "TO_TG_BUFSIZE = 1048576\n"
+            "CLIENT_KEEPALIVE = 60\n"
         )
 
     def write_config(self, inbounds: list[dict[str, Any]],

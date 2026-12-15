@@ -37,6 +37,9 @@ from app.platform.restore_errors import RestoreFormatError
 # -------------------------------------------------------------------------- #
 ARCHIVE_SUFFIXES: tuple[str, ...] = (
     ".tar.gz", ".tgz", ".tar", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".zip",
+    # Rebecca's backup: a tar.gz (zip also accepted by Rebecca) carrying
+    # manifest.json + database.sqlite3 / database.sql / database.json.
+    ".rbbackup",
 )
 DB_SUFFIXES: tuple[str, ...] = (
     ".db", ".sqlite", ".sqlite3", ".sqlite4", ".sqlitedb", ".db3", ".sdb",

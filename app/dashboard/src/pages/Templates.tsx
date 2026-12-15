@@ -41,6 +41,7 @@ export default function Templates() {
   // the new specs (quota/expiry/grants).
   const [syncAsk, setSyncAsk] = useState<{ template: UserTemplate } | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
+  const [syncExpiryMode, setSyncExpiryMode] = useState<"extend" | "from_now">("extend");
 
   const templates = useQuery({
     queryKey: ["user_templates"],
@@ -57,7 +58,7 @@ export default function Templates() {
     try {
       const res = await api.post<{ applied: string[]; errors: Array<{ username: string; error: string }> }>(
         "/zagros/users/apply-template",
-        { template_id: template.id, bound_to_template: true });
+        { template_id: template.id, bound_to_template: true, expiry_mode: syncExpiryMode });
       if (res.errors.length) {
         toast.info(`${res.applied.length} ${t("templates.syncApplied")} · ${res.errors.length} ${t("templates.syncFailed")}`);
       } else {
@@ -170,14 +171,22 @@ export default function Templates() {
         />
       )}
 
+      {syncAsk && (
+        <div className="flex gap-2">
+          <Button size="sm" variant={syncExpiryMode === "extend" ? "primary" : "secondary"}
+            onClick={() => setSyncExpiryMode("extend")}>{t("batch2.syncExtend")}</Button>
+          <Button size="sm" variant={syncExpiryMode === "from_now" ? "primary" : "secondary"}
+            onClick={() => setSyncExpiryMode("from_now")}>{t("batch2.syncFromNow")}</Button>
+        </div>
+      )}
       <ConfirmDialog
         open={!!syncAsk}
         onClose={() => setSyncAsk(null)}
         onConfirm={() => syncAsk && void syncBoundUsers(syncAsk.template)}
         title={t("templates.syncTitle")}
-        body={t("templates.syncBody")
+        body={`${t("templates.syncBody2")
           .replace("{name}", syncAsk?.template.name ?? "")
-          .replace("{count}", digits(String(syncAsk?.template.users_count ?? 0)))}
+          .replace("{count}", digits(String(syncAsk?.template.users_count ?? 0)))} — ${syncExpiryMode === "extend" ? t("batch2.syncExtend") : t("batch2.syncFromNow")}`}
         confirmLabel={t("templates.syncConfirm")}
         loading={syncBusy}
       />

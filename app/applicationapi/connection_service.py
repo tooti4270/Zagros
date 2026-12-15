@@ -47,7 +47,20 @@ class ApplicationConnectionService:
         self.runtime = runtime
         self.lease_ttl_seconds = int(lease_ttl_seconds)
         self._now = now
-        self._locks: dict[str, asyncio.Lock] = {}
+        # §4 M11: a fixed striped lock pool. The old registry kept one
+        # asyncio.Lock per (application, device, core, protocol) key
+        # FOREVER — unbounded growth in a long-lived panel. Striping
+        # bounds memory at _LOCK_STRIPES locks; unrelated keys that
+        # share a stripe merely serialize against each other briefly.
+        self._locks: list[asyncio.Lock] = [
+            asyncio.Lock() for _ in range(self._LOCK_STRIPES)]
+
+    _LOCK_STRIPES = 64
+
+    def _lock_for(self, key: str) -> asyncio.Lock:
+        import zlib
+
+        return self._locks[zlib.crc32(key.encode("utf-8")) % len(self._locks)]
 
     def _datetime(self) -> datetime:
         return datetime.fromtimestamp(self._now(), tz=timezone.utc)
@@ -139,9 +152,9 @@ class ApplicationConnectionService:
             self.repository.eligible_connection_node, str(driver.metadata.id))
         now = self._datetime()
         not_after = self._not_after(now)
-        lock = self._locks.setdefault(
+        lock = self._lock_for(
             f"{context.application_db_id}:{context.device_db_id}:"
-            f"{driver.metadata.id}:{source.protocol}", asyncio.Lock())
+            f"{driver.metadata.id}:{source.protocol}")
         async with lock:
             lease = await asyncio.to_thread(
                 self.repository.reserve_connection,
@@ -334,8 +347,10 @@ class ApplicationConnectionService:
             # Capture disconnect/final counters while historical lease->user
             # attribution still exists in SQL.
             try:
-                from app.platform.usage_recorder import record_once
-                await record_once(self.runtime)
+                # §2 L1: through the recorder's pass lock — the raw
+                # record_once call raced the 30 s scheduler tick.
+                from app.platform.usage_recorder import record_once_locked
+                await record_once_locked(self.runtime)
             except Exception as exc:
                 logger.warning("post-lease-teardown usage fold failed: %s", exc)
         return removed

@@ -271,3 +271,66 @@ def test_softether_tolerates_a_down_daemon():
     applied = asyncio.run(node.import_identity({"ipsec_psk": "master-psk"}))
     assert applied == ["ipsec_psk"]
     assert node.settings["ipsec_psk"] == "master-psk"  # applied on next start
+
+
+# --------------------------------------------------------------------------- #
+# node sync document: listener-bound identity pinned for first sync
+# --------------------------------------------------------------------------- #
+def _awg_master(tmp: str):
+    from app.cores.drivers.wireguard.driver import WireGuardDriver
+
+    settings = {
+        "work_dir": tmp, "advertise_host": "127.0.0.1",
+        "allow_loopback_advertise": True,
+        "listeners": [{
+            "tag": "awg-in", "protocol": "amneziawg", "port": 51821,
+            "subnet": "10.79.0.0/24",
+        }],
+    }
+    return WireGuardDriver(settings)
+
+
+def test_node_sync_document_pins_awg_identity_for_first_sync():
+    """Regression: on first sync a fresh node minted its own server key
+    and H1-H4 because neither travelled in the document and identity
+    material cannot land on a listener the node does not have yet."""
+    bare = {"inbounds": [{
+        "tag": "awg-in", "protocol": "amneziawg", "port": 51821,
+        "address": "10.79.0.0/24",
+    }]}
+    with tempfile.TemporaryDirectory() as master_tmp:
+        master = _awg_master(master_tmp)
+        master_listener = master._listeners()[0]
+        _, master_public = master._ensure_server_keys(master_listener)
+
+        enriched = master.node_sync_document(bare)
+        entry = enriched["inbounds"][0]
+        assert entry["public_key"] == master_public
+        assert entry["private_key"]
+        for bare_key in ("jc", "jmin", "jmax", "s1", "s2",
+                         "h1", "h2", "h3", "h4"):
+            assert entry[bare_key] == int(
+                master_listener[f"awg_{bare_key}"]), bare_key
+        # the stored master document is never mutated
+        assert "private_key" not in bare["inbounds"][0]
+        assert "h1" not in bare["inbounds"][0]
+
+        # a fresh node applying the enriched document converges exactly
+        with tempfile.TemporaryDirectory() as node_tmp:
+            node = _awg_master(node_tmp)
+            # simulate the fresh node: no such listener exists yet —
+            # apply replaces the set wholesale either way
+            asyncio.run(node.apply_studio_document(enriched))
+            node_listener = node._listeners()[0]
+            _, node_public = node._ensure_server_keys(node_listener)
+            assert node_public == master_public
+            for bare_key in ("h1", "h2", "h3", "h4"):
+                assert int(node_listener[f"awg_{bare_key}"]) == int(
+                    master_listener[f"awg_{bare_key}"]), bare_key
+
+        # control: the bare document (pre-fix behaviour) diverges
+        with tempfile.TemporaryDirectory() as node_tmp:
+            node = _awg_master(node_tmp)
+            asyncio.run(node.apply_studio_document(bare))
+            _, node_public = node._ensure_server_keys(node._listeners()[0])
+            assert node_public != master_public

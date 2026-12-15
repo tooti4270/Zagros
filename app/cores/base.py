@@ -59,6 +59,7 @@ class BaseCoreDriver(abc.ABC):
         merged = dict(self.metadata.default_settings)
         merged.update(settings or {})
         self.settings: dict[str, Any] = merged
+        self._version_cache: tuple[float, CoreVersionInfo] | None = None
 
     # ------------------------------------------------------------------ #
     # capabilities
@@ -94,7 +95,15 @@ class BaseCoreDriver(abc.ABC):
         reason instead of becoming a silent blank in Overview.
         """
         import asyncio
+        import time
 
+        # A binary's version only changes on install/update, but the
+        # probe is a subprocess (vpncmd & friends) paid on EVERY status
+        # call. Cache a successful probe for 10 minutes; failures are
+        # never cached, so a core installed a second ago reports at once.
+        cached = getattr(self, "_version_cache", None)
+        if cached is not None and time.monotonic() - cached[0] < 600:
+            return cached[1]
         probe = getattr(getattr(self, "_backend", None), "version", None)
         if not callable(probe):
             return CoreVersionInfo(
@@ -108,7 +117,9 @@ class BaseCoreDriver(abc.ABC):
         if not value:
             return CoreVersionInfo(
                 reason="runtime binary is not installed or returned no parseable version")
-        return CoreVersionInfo(version=value)
+        info = CoreVersionInfo(version=value)
+        self._version_cache = (time.monotonic(), info)
+        return info
 
     async def restart(self) -> None:
         """Default restart strategy; override for graceful/hot reload."""
@@ -140,6 +151,23 @@ class BaseCoreDriver(abc.ABC):
         self._require(Capability.SERVICE_CONTROL)
         raise NotImplementedError  # pragma: no cover
         yield  # pragma: no cover - keeps this an async generator
+
+    # ---- inbound-level (ownerless) usage ----
+    def inbound_usage_account_ids(self) -> list[str]:
+        """UsageRecord account ids that belong to an INBOUND, not a user.
+
+        Most cores account strictly per user and return []. A core with
+        site-to-site / per-inbound accounting (strongSwan GRE: the tunnel
+        *is* the inbound, there is no user) lists the synthetic account
+        ids its ``get_usage`` emits for those inbounds. The recorder folds
+        those records into the usage journal with ``user_id = NULL`` —
+        visible in per-core totals and the inbound row's traffic figure —
+        instead of dropping them as ownerless, and persists/restores
+        their tracker baselines under the same ``core:account`` keys as
+        per-user accounts. Ids returned here must also be emitted by
+        ``get_usage`` when explicitly requested in ``account_ids``.
+        """
+        return []
 
     # ---- usage-tracker restart safety (recorder job persists baselines) ----
     def usage_tracker_snapshot(self, account_ids: list[str] | None = None) -> dict:
@@ -271,6 +299,22 @@ class BaseCoreDriver(abc.ABC):
         raise NotImplementedError(
             f"{self.metadata.id} has no server identity to import")
 
+    def node_sync_document(self, document: dict) -> dict:
+        """Enrich the node-bound copy of this core's config document.
+
+        Identity material alone cannot federate identity that is bound to
+        a listener which does not exist on the node yet (first sync):
+        ``import_identity`` can only write material for listeners the node
+        already has, so a fresh node would mint its own server key /
+        protocol parameters when the document is applied and handshakes
+        against the master's identity would fail. Drivers whose identity
+        is expressible IN the document (server private key, protocol
+        parameters) inject the master's live values here so the node's
+        first apply converges in one pass. The stored master document is
+        never mutated — implementations return a copy.
+        """
+        return document
+
     # ------------------------------------------------------------------ #
     # statistics — capability gated
     # ------------------------------------------------------------------ #
@@ -336,7 +380,15 @@ class BaseCoreDriver(abc.ABC):
         """
         from app.cores.delivery import profile_from_client_config
 
-        config = await self.build_client_config(account)
+        # Drivers that accept a delivery context get the portal's public
+        # host — without it a blank advertise_host (the fresh-install
+        # default) made MTProto/Mieru/TrustTunnel render as
+        # "temporarily unavailable" even though the subscription itself
+        # was fetched through a perfectly dialable host.
+        if "context" in inspect.signature(self.build_client_config).parameters:
+            config = await self.build_client_config(account, context=context)
+        else:
+            config = await self.build_client_config(account)
         return profile_from_client_config(config, account=account)
 
     # ------------------------------------------------------------------ #

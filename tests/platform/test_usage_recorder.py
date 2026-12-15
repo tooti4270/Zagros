@@ -217,6 +217,31 @@ def test_builtin_xray_provider_identity_is_attributed_once(runtime):
     assert totals["xray"] == (100, 2900)
 
 
+def test_builtin_xray_naive_identity_is_attributed_once(runtime):
+    # Regression (live proof, cores15): the recorder's provider-alias set
+    # predated NaiveProxy — a naive account's legacy stats identity
+    # ("9.naive-proof") never aliased to its delivery row
+    # ("9.naive-proof.naive"), so real naive traffic folded as ownerless
+    # and was silently dropped while the core's own counters moved.
+    from app.platform import usage_recorder
+
+    driver = CumulativeDriver()
+    driver.metadata = CoreMetadata(
+        id="xray", name="Xray", protocols=["naive"],
+        capabilities={Capability.USER_MANAGEMENT, Capability.USAGE_ACCOUNTING},
+    )
+    runtime.core_manager.attach("xray", driver, enabled=True)
+    pid = _mk_account(
+        runtime, username="naive-owner", core_id="xray",
+        account_id="9.naive-owner.naive",
+    )
+    CumulativeDriver.backend_counters["9.naive-owner"] = (100, 2900)
+    assert asyncio.run(usage_recorder.record_once(runtime)) == 1
+    assert asyncio.run(runtime.quota.get(pid)).total_bytes == 3000
+    assert asyncio.run(usage_recorder.record_once(runtime)) == 0
+    assert asyncio.run(runtime.quota.get(pid)).total_bytes == 3000
+
+
 def test_managed_resetting_core_does_not_restore_stale_generation(runtime):
     from app.platform import usage_recorder
 

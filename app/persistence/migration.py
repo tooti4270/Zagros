@@ -113,7 +113,7 @@ def is_verifiable_hash(value: object) -> bool:
     return isinstance(value, str) and value.strip().startswith(_BCRYPT_PREFIXES)
 
 
-def _admin_hash_for(entry: dict[str, Any]) -> str:
+def _admin_hash_for(entry: dict[str, Any]) -> str | None:
     """The password hash to store for one imported admin.
 
     Marzban-shaped panels already store bcrypt — the same scheme Zagros uses —
@@ -126,6 +126,11 @@ def _admin_hash_for(entry: dict[str, Any]) -> str:
     **generated** password instead, stored as a real bcrypt hash so the admin
     can sign in once and change it — an imported credential nobody can use is
     not a migration, it is a lockout.
+
+    §4 M9: with neither a verifiable hash nor a generated password
+    there is NOTHING safe to store — this used to return "", creating
+    the admin with an empty password hash. It now returns None and
+    the caller skips the admin with a report entry.
     """
     generated = entry.get("generated_password")
     if generated:
@@ -133,7 +138,7 @@ def _admin_hash_for(entry: dict[str, Any]) -> str:
 
         return hash_password(generated)
     stored = (entry.get("password_hash") or "").strip()
-    return stored if is_verifiable_hash(stored) else ""
+    return stored if is_verifiable_hash(stored) else None
 
 
 def build_migration_plan(snapshot: LegacySnapshot) -> MigrationPlan:
@@ -315,7 +320,16 @@ class LegacyImportService:
         self._cipher = cipher
 
     def apply(self, plan: MigrationPlan) -> MigrationReport:
-        """Write the plan; safe to run repeatedly (upserts everywhere)."""
+        """Write the plan; safe to run repeatedly (upserts everywhere).
+
+        Transaction shape (§4 M3): hosts/nodes/admins/audit and the
+        usage rows commit with the outer session at the end, while
+        each repository upsert_user/upsert_core_account commits its
+        own session per user. A crash mid-apply can therefore leave
+        some users written and others not — re-running apply is the
+        resume mechanism, and it is safe precisely because every
+        write is an upsert and usage counters never move backwards.
+        """
         from sqlalchemy import select
 
         from app.persistence.models import (
@@ -350,7 +364,11 @@ class LegacyImportService:
                     s.add(UserUsageModel(user_id=user_id, uplink_bytes=0,
                                          downlink_bytes=int(used)))
                 else:
-                    usage.downlink_bytes = int(used)  # legacy counter is total-direction-agnostic
+                    # §4 M3: never rewind a live counter to a stale
+                    # snapshot — re-running an old import must not hand
+                    # back already-consumed quota. Counters only rise.
+                    usage.downlink_bytes = max(
+                        int(usage.downlink_bytes or 0), int(used))
                 for acc in (a for a in plan.accounts if a["username"] == u["username"]):
                     self._users.upsert_core_account(
                         user_id=user_id, core_id=acc["core_id"],
@@ -384,8 +402,10 @@ class LegacyImportService:
                     # a row written before inbound tags were recorded
                     next((row for row in candidates
                           if not (row.extras or {}).get("inbound_tag")), None))
-                if exists is None and candidates:
-                    exists = candidates[0]
+                # §4 M8: no match means NO match — the old fallback
+                # adopted candidates[0] and overwrote an unrelated
+                # host's port/sni/path with this host's values. Falling
+                # through with exists=None inserts a new row instead.
                 values = dict(
                     port=h["port"], sni=h["sni"], host_header=h["host_header"],
                     path=h["path"], security=h["security"], alpn=h["alpn"],
@@ -417,8 +437,17 @@ class LegacyImportService:
                     select(AdminModel).where(AdminModel.username == a["username"]).limit(1)
                 ).scalars().first()
                 if exists is None:
+                    password_hash = _admin_hash_for(a)
+                    if password_hash is None:
+                        # §4 M9: never create an admin with an empty
+                        # password hash — skip and say so in the report.
+                        report.skipped.append(
+                            f"admin '{a['username']}': source password "
+                            "hash is not verifiable and no generated "
+                            "password was provided — admin skipped")
+                        continue
                     s.add(AdminModel(username=a["username"],
-                                     password_hash=_admin_hash_for(a),
+                                     password_hash=password_hash,
                                      is_sudo=a["is_sudo"],
                                      telegram_id=a["telegram_id"]))
             # audit (append-only but deduplicated for idempotency)

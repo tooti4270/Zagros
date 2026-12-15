@@ -30,6 +30,8 @@ _META_PARAMS = {"type", "security", "encryption", "plugin", "plugin-opts"}
 _TRANSPORT_KEYS = (
     "path", "host", "serviceName", "service_name", "authority",
     "headerType", "header_type", "seed", "mode", "extra",
+    # XDRIVE de-facto link params (extra=/xdrive= JSON + flat fields)
+    "xdrive", "service", "remoteFolder", "secrets",
 )
 
 
@@ -111,6 +113,7 @@ def _netmap(raw: str) -> str:
         "kcp": "kcp", "mkcp": "kcp",
         "httpupgrade": "httpupgrade",
         "splithttp": "splithttp", "xhttp": "splithttp",
+        "xdrive": "xdrive",
     }
     return m.get(raw.lower(), raw.lower() or "tcp")
 
@@ -385,6 +388,27 @@ def _parse_userpass(url: str) -> ParsedShareURL:
                           transport="tcp", security=security)
 
 
+def _parse_snell(url: str) -> ParsedShareURL:
+    """snell://psk@host:port?version=4&userkey=&obfs=http&obfs-host="""
+    parsed = _urlparse(url)
+    psk, host, port = _split_userinfo_host(parsed, "snell")
+    if not psk:
+        raise ShareURLError("snell link is missing the PSK")
+    q = _query(parsed)
+    settings: dict = {"server": host, "server_port": port, "psk": psk,
+                      "security": "none",
+                      "version": q.get("version") or "4"}
+    if q.get("userkey"):
+        settings["userkey"] = q["userkey"]
+    if q.get("obfs"):
+        settings["obfs_mode"] = q["obfs"]
+    if q.get("obfs-host"):
+        settings["obfs_host"] = q["obfs-host"]
+    return ParsedShareURL(kind=OutboundKind.SNELL, settings=settings,
+                          name_hint=_fragment_name(parsed), protocol="snell",
+                          transport="tcp", security="none")
+
+
 _PARSERS = {
     "vless": _parse_vless,
     "trojan": _parse_trojan,
@@ -396,6 +420,7 @@ _PARSERS = {
     "hy2": _parse_hysteria2,
     "tuic": _parse_tuic,
     "anytls": _parse_anytls,
+    "snell": _parse_snell,
     "naive+https": _parse_userpass,
     "socks": _parse_userpass,
     "socks5": _parse_userpass,

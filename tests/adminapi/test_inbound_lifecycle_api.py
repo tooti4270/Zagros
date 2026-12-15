@@ -246,6 +246,32 @@ def test_double_submit_creates_exactly_one_inbound():
     assert [e["tag"] for e in inbounds] == ["vless-a"]
 
 
+def test_edit_preview_validates_replace_not_append():
+    """the operator 2026-12-10: editing veilway-gaming was blocked by the preview
+    gate — the dry-run appended the edited entry, so duplicate tag/port
+    always failed. With editing_tag the preview is the edit's replace."""
+    core_id = f"life-{uuid.uuid4().hex[:6]}"
+    token = _sudo_token()
+    _studio_driver(core_id)
+    body = _wizard_body("edit-a", 11011)
+    r = _client.post(f"/api/zagros/studio/{core_id}/wizard/inbound",
+                     headers=_auth(token), json=body)
+    assert r.status_code == 200, r.text
+    # no-op edit preview: valid, unchanged
+    r = _client.post(f"/api/zagros/studio/{core_id}/wizard/preview",
+                     headers=_auth(token),
+                     json={**body, "editing_tag": "edit-a"})
+    assert r.status_code == 200, r.text
+    assert r.json()["valid"] is True
+    # knob-change edit preview: valid
+    r = _client.post(f"/api/zagros/studio/{core_id}/wizard/preview",
+                     headers=_auth(token),
+                     json={**_wizard_body("edit-a", 11012),
+                           "editing_tag": "edit-a"})
+    assert r.status_code == 200, r.text
+    assert r.json()["valid"] is True
+
+
 def test_same_tag_different_settings_is_409_not_a_twin():
     core_id = f"life-{uuid.uuid4().hex[:6]}"
     token = _sudo_token()
@@ -315,10 +341,21 @@ def test_deleted_inbound_cleans_user_grants_and_save_stays_200():
                      headers=_auth(token), json=_wizard_body("in-a", 11021))
     assert r.status_code == 200, r.text
 
-    # 2) user granted on it
+    # 2) user granted on it via a Service (service-only gate)
+    from app.persistence.models import CoreHostModel
+    sf = _runtime().session_factory
+    with sf() as sess:
+        host = CoreHostModel(core_id=core_id, inbound_tag="in-a",
+                             remark="host", address="203.0.113.10",
+                             port=11021, extras={})
+        sess.add(host); sess.commit()
+        host_id = host.id
+    r = _client.post("/api/zagros/services", headers=_auth(token), json={
+        "name": f"svc-{uuid.uuid4().hex[:8]}",
+        "hosts": [{"core_id": core_id, "core_host_id": host_id}]})
+    assert r.status_code == 201, r.text
     r = _client.post("/api/user", headers=_auth(token), json={
-        "username": name, "proxies": {"shadowsocks": {}},
-        "core_access": {core_id: ["in-a"]},
+        "username": name, "service_id": r.json()["id"],
     })
     assert r.status_code == 200, r.text
     assert driver.created, "the grant never reached the core"
@@ -340,11 +377,15 @@ def test_deleted_inbound_cleans_user_grants_and_save_stays_200():
     assert core_access.get(core_id) in (None, []), \
         f"dangling grant on a deleted inbound: {core_access}"
 
-    # 5) PUT replaying the STALE selection (what a stale frontend sends after
-    #    a delete-on-another-tab): must be a clean 200, never a 500/422
+    # 5) service-only gate: replaying a stale direct selection is a
+    #    clean 422; a note-only edit stays a clean 200
     put = _client.put(f"/api/user/{name}", headers=_auth(token), json={
         "note": "edited after inbound deletion",
         "core_access": {core_id: ["in-a"]},
+    })
+    assert put.status_code == 422, put.text
+    put = _client.put(f"/api/user/{name}", headers=_auth(token), json={
+        "note": "edited after inbound deletion",
     })
     assert put.status_code == 200, put.text
     body_access = put.json().get("core_access") or {}

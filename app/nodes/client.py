@@ -154,7 +154,10 @@ class ZagrosNodeClient:
         body = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
                 if payload is not None else b"")
         headers = {"Content-Type": "application/json"}
-        route = path.partition("?")[0]
+        # §1 L2: the signature covers the FULL target — path AND query
+        # string. Signing only the path left query params (wait, tail,
+        # limit…) unauthenticated; the node verifies the same string.
+        route = path
         if signed:
             if self.node_id is None or self.signing_key is None:
                 raise NodeClientError("node client is not registered")

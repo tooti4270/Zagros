@@ -1,6 +1,8 @@
 // Overview — live system stats, bandwidth graph (polled), cores + nodes at a glance.
+// Rebecca-parity item 5: total traffic, status counters, disk gauge and
+// the CPU/RAM/disk history chart live here too.
 import { useQuery } from "@tanstack/react-query";
-import { Activity, ArrowDown, ArrowUp, Cpu, Gauge, MemoryStick, Users as UsersIcon, UserCheck, Wifi } from "lucide-react";
+import { Activity, ArrowDown, ArrowDownUp, ArrowUp, Cpu, Gauge, HardDrive, History, MemoryStick, Users as UsersIcon, UserCheck, Wifi, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { AreaChart } from "../components/charts";
@@ -8,7 +10,7 @@ import { Badge, Card, CardHeader, Progress, Skeleton, Stat, StatusDot, cn } from
 import { api } from "../lib/api";
 import { useDigits, formatBytes, formatNumber, formatSpeed } from "../lib/format";
 import { useT } from "../lib/i18n";
-import type { CoreView, Node, NodeList, Snapshot, SystemStats } from "../lib/types";
+import type { CoreView, Node, NodeList, ResourceHistory, Snapshot, SystemStats } from "../lib/types";
 
 const SAMPLES = 42;
 
@@ -16,6 +18,7 @@ export default function Overview() {
   const t = useT();
   const digits = useDigits();
   const [bandSeries, setBandSeries] = useState<{ rx: number[]; tx: number[] }>({ rx: [], tx: [] });
+  const [historyHours, setHistoryHours] = useState(24);
 
   const system = useQuery({
     queryKey: ["system"],
@@ -55,7 +58,35 @@ export default function Overview() {
     retry: false, // sudo-only surface — non-sudo admins fall back below
   });
 
+  const history = useQuery({
+    queryKey: ["zagros", "resources-history", historyHours],
+    queryFn: () => api.get<ResourceHistory>(`/zagros/dashboard/resources-history?hours=${historyHours}`),
+    refetchInterval: 30000,
+    retry: false,
+  });
+
   const sys = system.data;
+  // Status counters + traffic totals: the snapshot is the scoped source
+  // for resellers; /system carries the same numbers as the fallback when
+  // the snapshot surface is unavailable.
+  const counters = [
+    { key: "active", label: t("status.active"), tone: "ok" as const,
+      value: snapshot.data?.users_active ?? sys?.users_active ?? 0 },
+    { key: "on_hold", label: t("status.on_hold"), tone: "warn" as const,
+      value: snapshot.data?.users_on_hold ?? sys?.users_on_hold ?? 0 },
+    { key: "limited", label: t("status.limited"), tone: "warn" as const,
+      value: snapshot.data?.users_limited ?? sys?.users_limited ?? 0 },
+    { key: "expired", label: t("status.expired"), tone: "danger" as const,
+      value: snapshot.data?.users_expired ?? sys?.users_expired ?? 0 },
+    { key: "disabled", label: t("status.disabled"), tone: "muted" as const,
+      value: snapshot.data?.users_disabled ?? sys?.users_disabled ?? 0 },
+  ];
+  const trafficTotal = snapshot.data?.usage_total_bytes ?? sys?.total_traffic
+    ?? ((sys?.incoming_bandwidth ?? 0) + (sys?.outgoing_bandwidth ?? 0));
+  const trafficUp = snapshot.data?.usage_upload_bytes ?? sys?.incoming_bandwidth ?? 0;
+  const trafficDown = snapshot.data?.usage_download_bytes ?? sys?.outgoing_bandwidth ?? 0;
+  const historyPoints = history.data?.points ?? [];
+  const historyCurrent = history.data?.current;
   const onlineNow = onlineQ.data?.counts?.online
     ?? Object.values(onlineQ.data?.states ?? {}).filter((s) => s === "online").length;
   const unknownNow = onlineQ.data?.counts?.unknown
@@ -80,9 +111,71 @@ export default function Overview() {
   }, [sys]);
 
   const loading = system.isLoading;
+  const downCores = (cores.data?.cores ?? []).filter(
+    (c) => c.enabled !== false && (c.state === "stopped" || c.state === "error"));
+  const [gsDismissed, setGsDismissed] = useState(() => {
+    try { return localStorage.getItem("zagros.gs.dismissed") === "1"; } catch { return false; }
+  });
+  const usersTotal = snapshot.data?.users_total ?? sys?.total_user ?? 0;
+  const showGettingStarted = !gsDismissed && !loading && usersTotal <= 5;
 
   return (
     <div className="space-y-5 animate-fade-up">
+      {typeof location !== "undefined" && location.protocol === "http:" && (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-warn/30 bg-warn-soft px-3 py-2.5 text-[12.5px] leading-6 text-warn">
+          <span>{t("security.ssl.banner")}</span>
+          <Link to="/settings/security" className="font-medium underline underline-offset-2">
+            {t("security.ssl.bannerAction")}
+          </Link>
+        </div>
+      )}
+      {downCores.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-danger/30 bg-danger-soft px-3 py-2.5 text-[12.5px] leading-6 text-danger">
+          <span>{t("overview.coreDown", {
+            count: formatNumber(downCores.length, digits),
+            names: downCores.map((c) => c.name || c.id).join("، "),
+          })}</span>
+          <Link to="/cores" className="font-medium underline underline-offset-2">
+            {t("overview.coreDownAction")}
+          </Link>
+        </div>
+      )}
+      {showGettingStarted && (
+        <Card className="p-4">
+          <div className="flex items-start gap-2">
+            <h2 className="me-auto text-sm font-bold">{t("overview.gsTitle")}</h2>
+            <button type="button" aria-label={t("overview.gsDismiss")}
+              className="text-content-3 hover:text-content"
+              onClick={() => {
+                setGsDismissed(true);
+                try { localStorage.setItem("zagros.gs.dismissed", "1"); } catch { /* ignore */ }
+              }}>
+              <X size={15} />
+            </button>
+          </div>
+          <ol className="mt-2 list-decimal space-y-1 ps-5 text-[12.5px] leading-6 text-content-2">
+            <li>{t("overview.gs1")}</li>
+            <li>{t("overview.gs2")}</li>
+            <li>{t("overview.gs3")}</li>
+            <li>{t("overview.gs4")}</li>
+          </ol>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <Link to="/users" className="rounded-xl bg-brand px-3 py-1.5 text-xs font-medium text-brand-content">
+              {t("overview.gsAddUser")}
+            </Link>
+            <Link to="/inbounds" className="rounded-xl border border-border px-3 py-1.5 text-xs font-medium">
+              {t("overview.gsInbounds")}
+            </Link>
+            <button type="button" className="rounded-xl px-3 py-1.5 text-xs text-content-3"
+              onClick={() => {
+                setGsDismissed(true);
+                try { localStorage.setItem("zagros.gs.dismissed", "1"); } catch { /* ignore */ }
+              }}>
+              {t("overview.gsDismiss")}
+            </button>
+          </div>
+        </Card>
+      )}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         {loading ? Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-[76px]" />) : (
           <>
@@ -102,6 +195,36 @@ export default function Overview() {
               sub={formatBytes(sys?.outgoing_bandwidth ?? 0, digits)} />
           </>
         )}
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-3">
+        <Card className="lg:col-span-2">
+          <CardHeader title={<span className="inline-flex items-center gap-2"><UsersIcon size={16} className="text-brand" />{t("overview.userStatus")}</span>} />
+          {loading ? <Skeleton className="h-[64px]" /> : (
+            <div className="grid grid-cols-3 gap-3 sm:grid-cols-5">
+              {counters.map((c) => (
+                <div key={c.key} className="rounded-xl border border-border bg-surface-2 px-3 py-2.5 text-center">
+                  <div className="text-xl font-bold tabular-nums">{formatNumber(c.value, digits)}</div>
+                  <div className="mt-0.5 flex items-center justify-center gap-1.5 text-[11px] text-content-3">
+                    <StatusDot tone={c.tone} />{c.label}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+        <Card>
+          <CardHeader title={<span className="inline-flex items-center gap-2"><ArrowDownUp size={16} className="text-brand" />{t("overview.totalTraffic")}</span>} />
+          {loading ? <Skeleton className="h-[64px]" /> : (
+            <div className="px-1 py-1 text-center">
+              <div className="text-2xl font-bold tabular-nums">{formatBytes(trafficTotal, digits)}</div>
+              <div className="mt-1.5 flex items-center justify-center gap-4 text-[11px] text-content-3">
+                <span className="tabular-nums">↑ {t("statistics.upload")}: {formatBytes(trafficUp, digits)}</span>
+                <span className="tabular-nums">↓ {t("statistics.download")}: {formatBytes(trafficDown, digits)}</span>
+              </div>
+            </div>
+          )}
+        </Card>
       </div>
 
       <div className="grid gap-4 lg:grid-cols-3">
@@ -135,6 +258,15 @@ export default function Overview() {
                 </div>
                 <Progress value={sys?.cpu_usage ?? 0} tone="warn" />
               </div>
+              <div>
+                <div className="mb-1 flex justify-between text-[11px] text-content-3">
+                  <span className="inline-flex items-center gap-1"><HardDrive size={12} />{t("overview.disk")}</span>
+                  <span className="tabular-nums">{formatBytes(sys?.disk_used ?? historyCurrent?.disk_used ?? 0, digits)} / {formatBytes(sys?.disk_total ?? historyCurrent?.disk_total ?? 0, digits)}</span>
+                </div>
+                <Progress value={(sys?.disk_total ?? historyCurrent?.disk_total)
+                  ? ((sys?.disk_used ?? historyCurrent?.disk_used ?? 0) / (sys?.disk_total ?? historyCurrent?.disk_total ?? 1)) * 100
+                  : 0} tone="ok" />
+              </div>
               <div className="flex items-center justify-between border-t border-border pt-3 text-[11px] text-content-3">
                 <span>{t("overview.version")}: <span className="font-medium text-content">{sys?.version ?? "—"}</span></span>
                 <span>{t("overview.live")}: <span className="text-content tabular-nums">
@@ -145,6 +277,40 @@ export default function Overview() {
           )}
         </Card>
       </div>
+
+      <Card>
+        <CardHeader
+          title={<span className="inline-flex items-center gap-2"><History size={16} className="text-brand" />{t("overview.resourceHistory")}</span>}
+          actions={(
+            <div className="flex gap-1">
+              {[{ h: 1, label: t("overview.lastHour") }, { h: 6, label: t("overview.last6Hours") }, { h: 24, label: t("overview.last24Hours") }].map((r) => (
+                <button key={r.h} type="button" onClick={() => setHistoryHours(r.h)}
+                  className={cn("rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors",
+                    historyHours === r.h ? "bg-brand-soft text-brand" : "text-content-3 hover:bg-surface-2 hover:text-content")}>
+                  {r.label}
+                </button>
+              ))}
+            </div>
+          )} />
+        {history.isLoading ? <Skeleton className="h-[120px]" /> : historyPoints.length < 2 ? (
+          <p className="py-8 text-center text-xs text-content-3">{t("overview.collectingHistory")}</p>
+        ) : (
+          <AreaChart
+            series={[
+              historyPoints.map((p) => p.cpu),
+              historyPoints.map((p) => p.mem),
+              historyPoints.map((p) => p.disk),
+            ]}
+            colors={["var(--brand)", "var(--warn)", "var(--ok)"]}
+            maxValue={100}
+            labels={[
+              `${t("overview.cpu")} ${digits((historyCurrent?.cpu ?? 0).toFixed(0))}%`,
+              `${t("overview.memory")} ${digits((historyCurrent?.mem ?? 0).toFixed(0))}%`,
+              `${t("overview.disk")} ${digits((historyCurrent?.disk ?? 0).toFixed(0))}%`,
+            ]}
+          />
+        )}
+      </Card>
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>

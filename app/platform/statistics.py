@@ -107,7 +107,47 @@ def _core_names(runtime, core_ids: set[str]) -> dict[str, str]:
     return names
 
 
-def overview(runtime) -> dict[str, Any]:
+def journal_traffic_totals(session, admin_id: int | None) -> tuple[int, int] | None:
+    """All-core (uplink, downlink) from the usage journal aggregates.
+
+    Rebecca-parity item 5: the legacy ``system`` row only ever received
+    the Xray core's counters, so the dashboard bandwidth totals read
+    "0 B" (or Xray-only bytes) while the live NIC speed beside them
+    moved.  The journal aggregate (dimension ``system``) folds every
+    core in the same transaction as billing — that is the total.  A
+    non-sudo admin (``admin_id`` given) gets their own users' slice,
+    matching the scoped dashboard snapshot.  Returns None when the
+    platform tables/aggregate are absent (legacy-only database) so the
+    caller can fall back to the legacy row.
+    """
+    try:
+        if admin_id is None:
+            row = session.execute(
+                select(UsageAggregateModel.uplink_bytes,
+                       UsageAggregateModel.downlink_bytes)
+                .where(UsageAggregateModel.dimension == "system")
+            ).one_or_none()
+            if row is None:
+                return None
+            return int(row[0] or 0), int(row[1] or 0)
+        row = session.execute(
+            select(func.coalesce(func.sum(UserUsageModel.uplink_bytes), 0),
+                   func.coalesce(func.sum(UserUsageModel.downlink_bytes), 0))
+            .join(UserModel, UserModel.id == UserUsageModel.user_id)
+            .where(UserModel.admin_id == admin_id,
+                   UserModel.status != "deleted")
+        ).one()
+        return int(row[0] or 0), int(row[1] or 0)
+    except Exception:  # noqa: BLE001 — missing platform tables: legacy fallback
+        session.rollback()
+        return None
+
+
+def overview(runtime, spec: RangeSpec | None = None) -> dict[str, Any]:
+    # help-batch2: with a range, traffic cards + tables come from the
+    # usage journal inside [start, end]; active connections stay live.
+    if spec is not None:
+        return _ranged_overview(runtime, spec)
     with runtime.session_factory() as session:
         aggregates = {row.dimension: row for row in session.execute(
             select(UsageAggregateModel).where(
@@ -309,3 +349,100 @@ def user_traffic(runtime, user_id: int, spec: RangeSpec) -> dict[str, Any]:
         "points": history, "traffic_by_core": by_core,
         "traffic_by_node": by_node, "source": "usage_records",
     }
+
+
+def _ranged_overview(runtime, spec: RangeSpec) -> dict[str, Any]:
+    criteria = (UsageRecordModel.recorded_at >= spec.start,
+                UsageRecordModel.recorded_at <= spec.end)
+    with runtime.session_factory() as session:
+        core_rows = session.execute(
+            select(UsageRecordModel.core_id,
+                   func.coalesce(func.sum(UsageRecordModel.uplink_bytes), 0),
+                   func.coalesce(func.sum(UsageRecordModel.downlink_bytes), 0))
+            .where(*criteria).group_by(UsageRecordModel.core_id)
+            .order_by(UsageRecordModel.core_id)).all()
+        node_rows = session.execute(
+            select(UsageRecordModel.node_id,
+                   func.coalesce(func.sum(UsageRecordModel.uplink_bytes), 0),
+                   func.coalesce(func.sum(UsageRecordModel.downlink_bytes), 0))
+            .where(*criteria).group_by(UsageRecordModel.node_id)
+            .order_by(UsageRecordModel.node_id)).all()
+        active_users = int(session.scalar(
+            select(func.count(func.distinct(UsageRecordModel.user_id)))
+            .where(*criteria)) or 0)
+        node_ids = {int(n) for n, _u, _d in node_rows if n is not None}
+        nodes = dict(session.execute(
+            select(NodeModel.id, NodeModel.name).where(
+                NodeModel.id.in_(node_ids))).all()) if node_ids else {}
+        total_nodes = int(session.scalar(
+            select(func.count(NodeModel.id))) or 0)
+    core_ids = {str(c) for c, _u, _d in core_rows}
+    names = _core_names(runtime, core_ids)
+    by_core = [{"core_id": str(c), "core_name": names[str(c)],
+                "upload_bytes": int(u), "download_bytes": int(d),
+                "total_bytes": int(u) + int(d)} for c, u, d in core_rows]
+    by_node = [{"node_id": int(n) if n is not None else None,
+                "node_name": "Master" if n is None else nodes.get(int(n), str(n)),
+                "upload_bytes": int(u), "download_bytes": int(d),
+                "total_bytes": int(u) + int(d)} for n, u, d in node_rows]
+    upload = sum(r["upload_bytes"] for r in by_core)
+    download = sum(r["download_bytes"] for r in by_core)
+    from app.platform.monitoring import _snapshot
+    live = _snapshot(runtime)
+    connections = list(live.get("connections") or ())
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "range": spec.period, "start": spec.start.isoformat(),
+        "end": spec.end.isoformat(),
+        "total_traffic_bytes": upload + download,
+        "upload_bytes": upload, "download_bytes": download,
+        "active_users": active_users,
+        "active_connections": len(connections),
+        "total_nodes": total_nodes,
+        "total_cores": len(runtime.core_manager.list_cores()),
+        "traffic_by_core": by_core, "traffic_by_node": by_node,
+        "monitoring_generated_at": (
+            live["generated_at"].isoformat() if live.get("generated_at") else None),
+        "monitoring_partial": bool(live.get("failed_sources")),
+        "source": "usage_records",
+    }
+
+
+def export_csv(runtime, spec: RangeSpec) -> str:
+    """help-batch2: one CSV file — summary, history, by-core, by-node."""
+    import csv
+    import io
+
+    data = _ranged_overview(runtime, spec)
+    history = system_history(runtime, spec)
+    buf = io.StringIO()
+    buf.write("\ufeff")  # Excel-friendly UTF-8 BOM for Persian headers
+    writer = csv.writer(buf)
+    writer.writerow(["بازه", spec.period, spec.start.isoformat(),
+                     spec.end.isoformat()])
+    writer.writerow(["ترافیک کل (بایت)", data["total_traffic_bytes"]])
+    writer.writerow(["دانلود (بایت)", data["download_bytes"]])
+    writer.writerow(["آپلود (بایت)", data["upload_bytes"]])
+    writer.writerow(["کاربران فعال در بازه", data["active_users"]])
+    writer.writerow([])
+    writer.writerow(["تاریخچه ترافیک"])
+    writer.writerow(["شروع بازه", "آپلود (بایت)", "دانلود (بایت)", "کل (بایت)"])
+    for point in history["points"]:
+        writer.writerow([point["bucket_start"], point["upload_bytes"],
+                         point["download_bytes"], point["total_bytes"]])
+    writer.writerow([])
+    writer.writerow(["ترافیک بر اساس هسته"])
+    writer.writerow(["هسته", "شناسه", "آپلود (بایت)", "دانلود (بایت)", "کل (بایت)"])
+    for row in data["traffic_by_core"]:
+        writer.writerow([row["core_name"], row["core_id"],
+                         row["upload_bytes"], row["download_bytes"],
+                         row["total_bytes"]])
+    writer.writerow([])
+    writer.writerow(["ترافیک بر اساس گره"])
+    writer.writerow(["گره", "شناسه", "آپلود (بایت)", "دانلود (بایت)", "کل (بایت)"])
+    for row in data["traffic_by_node"]:
+        writer.writerow([row["node_name"],
+                         "" if row["node_id"] is None else row["node_id"],
+                         row["upload_bytes"], row["download_bytes"],
+                         row["total_bytes"]])
+    return buf.getvalue()

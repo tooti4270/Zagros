@@ -380,7 +380,11 @@ def test_0009_backfills_stable_domains_and_rule_defaults_with_lossless_downgrade
         )
         db.commit()
 
-    _upgrade(platform_url, legacy_url)
+    # §4 L8: scoped to 0009 itself — downgrading from HEAD to 0008
+    # would cross revisions 0013–0018 whose downgrades now REFUSE
+    # loudly (they used to be silent no-ops), which is the intended
+    # new behaviour, not something this test should route around.
+    _upgrade(platform_url, legacy_url, "0009_policy_routing_domains")
     with sqlite3.connect(base / "zagros.db") as db:
         domains = db.execute(
             "SELECT outbound_name, table_id, fwmark FROM routing_domains ORDER BY outbound_name"

@@ -207,6 +207,13 @@ class LegacyXrayBackend:
         "vless": "VLESSAccount",
         "trojan": "TrojanAccount",
         "shadowsocks": "ShadowsocksAccount",
+        # NAIVE track only: the patched core's Handler API accepts the
+        # xray.proxy.naive.Account TypedMessage like any other account.
+        "naive": "NaiveAccount",
+        # MASQUE CONNECT-IP (Xray >= v26.9.30): xray.proxy.masque.Account.
+        "masque": "MasqueAccount",
+        # Hysteria 2 (Xray-native): xray.proxy.hysteria.account.Account.
+        "hysteria": "HysteriaAccount",
     }
 
     def _account_model(self, protocol: str):

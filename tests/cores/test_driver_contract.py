@@ -110,6 +110,26 @@ def _build(core_id: str, tmp: str) -> tuple[BaseCoreDriver, Any]:
                 "port": 8585,
             }],
         }, backend=fakes.FakeMtprotoBackend(work_dir=work)), None
+    if core_id == "mieru":
+        from app.cores.drivers.mieru.driver import MieruDriver
+
+        return MieruDriver(settings={
+            "work_dir": work, "advertise_host": "vpn.example.test",
+            "inbounds": [{
+                "tag": "mieru-12012", "protocol": "mieru",
+                "listen": "0.0.0.0", "port": 12012, "transport": "tcp",
+            }],
+        }, backend=fakes.FakeMieruBackend(work_dir=work)), None
+    if core_id == "trusttunnel":
+        from app.cores.drivers.trusttunnel.driver import TrustTunnelDriver
+
+        return TrustTunnelDriver(settings={
+            "work_dir": work, "advertise_host": "vpn.example.test",
+            "inbounds": [{
+                "tag": "trusttunnel-443", "protocol": "trusttunnel",
+                "listen": "0.0.0.0", "port": 443, "hostname": "",
+            }],
+        }, backend=fakes.FakeTrustTunnelBackend(work_dir=work)), None
     if core_id == "pptp":
         from app.cores.drivers.pptp import PptpDriver
 
@@ -128,6 +148,78 @@ def _build(core_id: str, tmp: str) -> tuple[BaseCoreDriver, Any]:
                 "security_class": "legacy_insecure",
             }],
         }, backend=backend), None
+    if core_id == "openconnect":
+        from app.cores.drivers.openconnect import OpenConnectDriver
+
+        return OpenConnectDriver(settings={
+            "work_dir": work,
+            "advertise_host": "vpn.example.test",
+            "inbounds": [{
+                "tag": "oc-main", "protocol": "openconnect", "listen": "0.0.0.0",
+                "port": 443, "subnet": "10.80.0.0/24", "dns": ["1.1.1.1"],
+                "max_same_clients": 1, "full_tunnel": True,
+            }],
+        }, backend=fakes.FakeOpenConnectBackend(work)), None
+    if core_id == "strongswan":
+        from app.cores.drivers.strongswan import StrongSwanDriver
+
+        return StrongSwanDriver(settings={
+            "work_dir": work,
+            "advertise_host": "vpn.example.test",
+            "inbounds": [{
+                "tag": "ikev2-main", "protocol": "ikev2", "listen": "0.0.0.0",
+                "port": 500, "nat_port": 4500, "subnet": "10.78.0.0/24",
+                "dns": ["1.1.1.1"], "authentication": "EAP-MSCHAPv2",
+            }],
+        }, backend=fakes.FakeStrongSwanBackend(work)), None
+    if core_id == "webproxy":
+        from app.cores.drivers.webproxy.driver import WebProxyDriver
+
+        return WebProxyDriver(settings={
+            "work_dir": work, "advertise_host": "vpn.example.test",
+            "inbounds": [{
+                "tag": "wp-main", "protocol": "http", "listen": "0.0.0.0",
+                "port": 31000, "port_count": 500,
+                "protocols": ["http", "socks5"],
+            }],
+        }, backend=fakes.FakeGostBackend(work_dir=work)), None
+    if core_id == "veilway":
+        from app.cores.drivers.veilway.driver import VeilwayDriver
+
+        return VeilwayDriver(settings={
+            "work_dir": work, "advertise_host": "203.0.113.7",
+            "inbounds": [{
+                "tag": "veilway-gaming", "protocol": "udp-obfs",
+                "listen": "0.0.0.0", "port": 51827, "mtu": 1320,
+                "dns": "1.1.1.1", "padding_profile": "gaming-minimal",
+            }],
+        }, backend=fakes.FakeVeilwayBackend(work_dir=work)), None
+    if core_id == "hysteria2-apernet":
+        from app.cores.drivers.hysteria2_apernet.driver import (
+            Hysteria2ApernetDriver)
+
+        return Hysteria2ApernetDriver(settings={
+            "work_dir": work, "advertise_host": "vpn.example.test",
+            "inbounds": [{
+                "tag": "hy2-apernet-8443", "protocol": "hysteria2",
+                "listen": "0.0.0.0", "port": 8443, "sni": "www.bing.com",
+                "cert_mode": "self-signed", "obfs_mode": "salamander",
+                "up_mbps": 0, "down_mbps": 0,
+                "masquerade": "https://www.bing.com",
+            }],
+        }, backend=fakes.FakeHysteria2ApernetBackend(work_dir=work)), None
+    if core_id == "telegram-web":
+        from app.cores.drivers.telegram_web.driver import TelegramWebDriver
+
+        return TelegramWebDriver(settings={
+            "work_dir": work, "advertise_host": "203.0.113.7",
+            "inbounds": [{
+                "tag": "telegram-web-443", "protocol": "web",
+                "listen": "0.0.0.0", "port": 443,
+                "hostname": "proxy.example.test", "carrier": "https",
+                "secret_mode": "dd", "public_ip": "203.0.113.7",
+            }],
+        }, backend=fakes.FakeTelemtBackend(work_dir=work)), None
     raise AssertionError(
         f"no fake backend wiring for new core '{core_id}' — add it to tests/cores/fakes.py")
 
@@ -145,7 +237,16 @@ _PROTOCOL_SETTINGS: dict[str, dict[str, Any]] = {
     "tuic": {},                           # uuid/password are driver-generated
     "ssh": {"password": "pw"},
     "pptp": {"password": "pw"},
+    "ikev2": {"password": "pw"},
+    "openconnect": {"password": "pw"},
     "mtproto": {},                      # secret/ad_tag are driver-managed
+    "web": {},                          # secret/ad_tag are driver-managed
+    "mieru": {"password": "pw"},        # mita user password
+    "trusttunnel": {"password": "pw"},  # endpoint user password
+    "http": {"password": "pw"},         # web proxy (GOST) proxy password
+    "socks5": {"password": "pw"},       # web proxy (GOST) proxy password
+    "udp-obfs": {},                     # veilway device keys are driver-generated
+    "ws": {}, "tls": {}, "fronted": {},
 }
 
 #: method-override requirements per capability (contract coherence)
@@ -187,7 +288,10 @@ def test_registry_unique_and_metadata_sane() -> None:
     # openvpn, ssh, softether) — hysteria2/tuic folded INTO sing-box
     assert len(_DRIVERS) >= 6, f"expected >= 6 built-in drivers, got {_DRIVERS}"
     assert "hysteria2" not in _DRIVERS and "tuic" not in _DRIVERS, (
-        "standalone hysteria2/tuic cores must stay removed (consolidation)")
+        "the old standalone hysteria2/tuic core ids stay folded into "
+        "sing-box (consolidation); the apernet daemon is the distinct "
+        "'hysteria2-apernet' core")
+    assert "hysteria2-apernet" in _DRIVERS
     assert "sing-box" in _DRIVERS, "sing-box core missing from the registry"
     for core_id in _DRIVERS:
         cls = get_driver_class(core_id)

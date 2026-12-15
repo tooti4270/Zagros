@@ -25,7 +25,7 @@ import json
 import os
 from datetime import datetime, timezone
 
-from sqlalchemy import MetaData, Table, create_engine, inspect, text
+from sqlalchemy import Integer, MetaData, Table, create_engine, inspect, text
 
 # f-bootprobe-1: the server-database branches probe reachability through the
 # same one-shot helper bootwait uses. It went missing in the consolidation
@@ -160,12 +160,27 @@ def remove_legacy_source(url: str) -> str:
     if path is not None:
         if not os.path.isfile(path):
             return "already absent"
+        # §4 M10: fold any WAL tail into the main file and close our
+        # handle BEFORE renaming. The sidecars used to be deleted
+        # outright while the source engine was still open, silently
+        # discarding uncheckpointed commits from the rollback copy.
+        try:
+            engine = create_engine(url, pool_pre_ping=True)
+            try:
+                with engine.connect() as conn:
+                    conn.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
+            finally:
+                engine.dispose()
+        except Exception:  # noqa: BLE001 — renaming with sidecars still
+            pass             # preserves the data; never block retirement
         target = path + ".merged"
         os.replace(path, target)
         for suffix in ("-wal", "-shm"):
             side = path + suffix
             if os.path.isfile(side):
-                os.remove(side)
+                # rename ALONGSIDE the copy (never delete): whatever
+                # tail survived the checkpoint stays recoverable.
+                os.replace(side, target + suffix)
         return f"renamed to {target}"
     engine = create_engine(url, pool_pre_ping=True)
     try:
@@ -201,6 +216,29 @@ def effective_legacy_url(configured: str | None) -> str | None:
             and merged(main_url)):
         return main_url
     return configured
+
+
+def _reset_sequences_postgresql(conn, tables) -> None:
+    """Bug hunt §4 H1: rows are copied with their explicit IDs, but
+    PostgreSQL SERIAL sequences still start at 1 — every subsequent
+    insert into a merged table collided with a copied row until the
+    sequence burned through the existing IDs. Advance each copied
+    table's sequence past its copied max ID (SQLite/MySQL derive the
+    next value from the table itself and need nothing)."""
+    from sqlalchemy import text as _text
+
+    for table in tables:
+        pks = list(table.primary_key.columns)
+        if len(pks) != 1:
+            continue
+        column = pks[0]
+        if not isinstance(column.type, Integer):
+            continue
+        conn.execute(_text(
+            f'SELECT setval(pg_get_serial_sequence(:tbl, :col), '
+            f'COALESCE((SELECT MAX("{column.name}") FROM "{table.name}"), 1), '
+            f'(SELECT COUNT(*) FROM "{table.name}") > 0)'
+        ), {"tbl": table.name, "col": column.name})
 
 
 def _provision_legacy_into_main(main_url: str) -> None:
@@ -368,6 +406,7 @@ def main() -> int:
             if dst.dialect.name in ("mysql", "mariadb"):
                 dconn.execute(text("SET FOREIGN_KEY_CHECKS=0"))
             try:
+                copied_tables = []
                 for table in meta.sorted_tables:
                     src_name = INVERSE.get(table.name, table.name)
                     if src_name not in src_tables:
@@ -385,6 +424,9 @@ def main() -> int:
                         total += len(payload)
                     counts[table.name] = total
                     copied += 1
+                    copied_tables.append(table)
+                if dst.dialect.name == "postgresql":
+                    _reset_sequences_postgresql(dconn, copied_tables)
                 _set_marker(dconn, counts)
                 dconn.commit()
             except Exception:
@@ -394,6 +436,8 @@ def main() -> int:
                 src_conn.close()
         print(f"dbmerge: merged {copied} legacy table(s) into the main "
               f"database ({skipped} absent) — rows: {json.dumps(counts)}")
+        src.dispose()  # §4 M10: the source engine must be closed before
+        # its file is retired, not in the finally that runs afterwards
         try:
             print(f"dbmerge: retiring the legacy database — "
                   f"{remove_legacy_source(legacy_url)}")

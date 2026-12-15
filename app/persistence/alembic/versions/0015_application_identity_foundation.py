@@ -414,4 +414,8 @@ def downgrade() -> None:
     # ticket hashes, replay nonces or revocation metadata would silently weaken
     # authorization. Alembic may stamp 0014; replaying this idempotent upgrade
     # restores the forward revision without altering retained rows.
-    pass
+    raise RuntimeError(
+        "downgrade unsupported: this revision is intentionally "
+        "non-destructive (see above) — refusing to report a "
+        "successful downgrade that changes nothing (§4 L8)")
+

@@ -12,6 +12,7 @@ import io
 import json
 import os
 import platform
+import re
 import tarfile
 import urllib.error
 import urllib.request
@@ -21,6 +22,7 @@ from collections.abc import Callable
 from app.cores.exceptions import CoreError
 
 _RELEASES_API = "https://api.github.com/repos/{repo}/releases/latest"
+_RELEASE_BY_TAG_API = "https://api.github.com/repos/{repo}/releases/tags/{tag}"
 #: direct-download endpoints — work without the (rate-limited) REST API
 _DIRECT_DL = "https://github.com/{repo}/releases/latest/download/{asset}"
 _PINNED_DL = "https://github.com/{repo}/releases/download/{tag}/{asset}"
@@ -110,6 +112,133 @@ def fetch_recent_releases(repo: str, *, limit: int = 10, timeout: float = 20.0) 
         if len(out) >= limit:
             break
     return out
+
+
+# --------------------------------------------------------------------------- #
+# §1 L3: supply-chain integrity. A downloaded core binary is executed
+# as the panel user, so an install must never proceed without a
+# SHA-256 obtained from the release itself: an explicit pin, the
+# asset's GitHub-computed digest (REST API ``digest`` field), or the
+# publisher's checksum manifest shipped beside the asset
+# (``<asset>.sha256`` / ``<asset>.dgst`` / ``checksums.txt``). When no
+# checksum can be obtained, the install fails closed.
+# --------------------------------------------------------------------------- #
+_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _parse_checksum_manifest(text: str, asset_name: str) -> str | None:
+    """SHA-256 for *asset_name* from a publisher checksum manifest.
+
+    Handles the sha256sum format (``<hex>  <name>`` / ``<hex> *<name>``)
+    and the Xray .dgst format (``SHA2-256(<name>)= <hex>``).
+    """
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        dgst = re.match(r"(?:SHA2?-256)\((.+)\)\s*=\s*([0-9a-fA-F]{64})", line)
+        if dgst:
+            if dgst.group(1).rsplit("/", 1)[-1] == asset_name:
+                return dgst.group(2).lower()
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and _HEX64.match(parts[0]):
+            if parts[-1].lstrip("*").rsplit("/", 1)[-1] == asset_name:
+                return parts[0].lower()
+    return None
+
+
+def _asset_digest(asset: dict | None) -> str | None:
+    """The asset's GitHub-computed sha256 (``digest: "sha256:<hex>"``)."""
+    digest = str((asset or {}).get("digest") or "")
+    algo, _, hexpart = digest.partition(":")
+    if algo == "sha256" and _HEX64.match(hexpart.strip()):
+        return hexpart.strip().lower()
+    return None
+
+
+def _fetch_release_by_tag(repo: str, tag: str, *, timeout: float = 30.0) -> dict | None:
+    try:
+        with _open(_RELEASE_BY_TAG_API.format(repo=repo, tag=tag),
+                   timeout=timeout) as resp:
+            release = json.loads(resp.read().decode())
+    except Exception:  # noqa: BLE001 — discovery is best-effort
+        return None
+    return release if isinstance(release, dict) else None
+
+
+def _sibling_checksum(repo: str, tag: str | None, asset_name: str, *,
+                      timeout: float = 30.0) -> str | None:
+    """Checksum for *asset_name* from files published beside the asset."""
+    candidates = (f"{asset_name}.sha256", f"{asset_name}.dgst",
+                  "checksums.txt", f"{asset_name}.sha256sum")
+    for candidate in candidates:
+        url = (_PINNED_DL.format(repo=repo, tag=tag, asset=candidate) if tag
+               else _DIRECT_DL.format(repo=repo, asset=candidate))
+        try:
+            with _open(url, timeout=timeout) as resp:
+                text = resp.read().decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 — try the next candidate
+            continue
+        found = _parse_checksum_manifest(text, asset_name)
+        if found:
+            return found
+        stripped = text.strip()
+        if candidate.endswith((".sha256", ".sha256sum")) and _HEX64.match(stripped):
+            return stripped.lower()
+    return None
+
+
+def _discover_checksum(repo: str, asset_name: str, *,
+                       release: dict | None = None,
+                       asset: dict | None = None,
+                       tag: str | None = None,
+                       timeout: float = 30.0) -> str | None:
+    """Best-effort SHA-256 for an asset from its own release metadata."""
+    digest = _asset_digest(asset)
+    if digest:
+        return digest
+    if release is not None:
+        for candidate in release.get("assets", []):
+            cand_name = str(candidate.get("name", ""))
+            low = cand_name.lower()
+            if not ("checksum" in low or low.endswith(
+                    (".sha256", ".dgst", ".sha256sum"))):
+                continue
+            try:
+                with _open(str(candidate.get("browser_download_url")),
+                           timeout=timeout) as resp:
+                    text = resp.read().decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001
+                continue
+            found = _parse_checksum_manifest(text, asset_name)
+            if found:
+                return found
+    if tag:
+        by_tag = _fetch_release_by_tag(repo, tag, timeout=timeout)
+        if by_tag is not None:
+            match = next((a for a in by_tag.get("assets", [])
+                          if str(a.get("name", "")) == asset_name), None)
+            digest = _asset_digest(match)
+            if digest:
+                return digest
+    return _sibling_checksum(repo, tag, asset_name, timeout=timeout)
+
+
+def _require_checksum(repo: str, asset_name: str, *,
+                      release: dict | None = None,
+                      asset: dict | None = None,
+                      tag: str | None = None,
+                      timeout: float = 30.0) -> str:
+    found = _discover_checksum(repo, asset_name, release=release,
+                               asset=asset, tag=tag, timeout=timeout)
+    if not found:
+        raise CoreError(
+            f"refusing to install {asset_name} from {repo}: no SHA-256 "
+            "checksum could be obtained for it (no explicit pin, no "
+            "release digest, no published checksum manifest) — an "
+            "unverifiable binary is never installed (§1 L3).")
+    return found
 
 
 def _download_asset(repo: str, name: str, url: str | None, *,
@@ -206,9 +335,11 @@ def install_from_github(
     ``extra_members``: optional mapping of additional archive member names
     (e.g. ``geoip.dat``) to absolute target paths, installed alongside the
     main binary from the same archive with mode 0644.
-    ``sha256``: optional expected digest of the downloaded payload, verified
-    before extraction (used for Zagros-vendored binaries whose checksums are
-    published in the same vendor release).
+    ``sha256``: expected digest of the downloaded payload, verified
+    before extraction. When not supplied, the digest is DISCOVERED from
+    the release itself (asset digest / checksum manifest / sibling
+    checksum files) and the install fails closed when none can be
+    obtained (§1 L3) — an unverifiable binary is never installed.
 
     Returns the release tag (e.g. "v1.11.4", or "latest-direct" when the
     fallback path was used and the exact tag is unknown). Raises CoreError
@@ -216,6 +347,11 @@ def install_from_github(
     """
     if pinned is not None:
         tag, name = pinned
+        if sha256 is None:
+            # §1 L3: even a pinned install must verify — discover the
+            # checksum from the pinned release itself, fail closed.
+            sha256 = _require_checksum(
+                repo, name, tag=tag, timeout=min(timeout, 60.0))
         data, _ = _download_asset(
             repo, name, _PINNED_DL.format(repo=repo, tag=tag, asset=name),
             member_match=member_match, extra_members=extra_members,
@@ -225,6 +361,8 @@ def install_from_github(
     tag: str | None = None
     name: str | None = None
     url: str | None = None
+    release: dict | None = None
+    asset: dict | None = None
     try:
         release = fetch_latest_release(repo)
         tag = str(release.get("tag_name", "unknown"))
@@ -244,7 +382,16 @@ def install_from_github(
         if direct_asset is None:
             raise
         tag, name, url = "latest-direct", direct_asset, None
+        release = asset = None
 
+    if sha256 is None:
+        # §1 L3: "latest" installs used to proceed with no integrity
+        # check at all. Discover the checksum from the release (asset
+        # digest / checksum manifest / sibling files), fail closed.
+        sha256 = _require_checksum(
+            repo, name, release=release, asset=asset,
+            tag=tag if release is not None and tag != "unknown" else None,
+            timeout=min(timeout, 60.0))
     data, _ = _download_asset(repo, name, url, member_match=member_match,
                               extra_members=extra_members, timeout=timeout,
                               sha256=sha256)
@@ -285,7 +432,8 @@ def download_raw_asset(
         if asset is None:
             raise CoreError(f"asset {asset_name} not found in latest release of {repo}.") from None
         data, _ = _download_asset(repo, asset_name, str(asset["browser_download_url"]),
-                                  member_match=None, timeout=timeout)
+                                  member_match=None, timeout=timeout,
+                                  sha256=_asset_digest(asset))
     _install_bytes(data, target_path, mode=0o644)
     return target_path
 
