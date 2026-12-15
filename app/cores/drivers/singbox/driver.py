@@ -69,6 +69,12 @@ _INBOUND_KEYS: dict[str, set[str]] = {
     # are {username, password} — all are real per-user identities in the
     # sing-box inbound structs, so accounting/delivery work like the rest.
     "anytls": {"password"},
+    # ShadowTLS v3: the account password is the OUTER per-user password;
+    # the inner Shadowsocks user password is derived from it (see _shadowtls_pair).
+    "shadowtls": {"password"},
+    # Snell v5 (sing-box >= 1.14): the account password is the per-user
+    # userkey; the inbound carries the shared server PSK (wizard field).
+    "snell": {"password"},
     "naive": {"username", "password"},
     "socks": {"username", "password"},
     "http": {"username", "password"},
@@ -85,8 +91,11 @@ _USERPASS_PROTOCOLS = frozenset({"naive", "socks", "http", "mixed"})
 #: Studio wizard package while rendering a core configuration.
 _LEGACY_TCP_HTTP_DEFAULTS = {"http_method": "GET", "request_headers": None}
 #: the derived (no studio document) render only knows how to bind THESE —
-#: the newer per-user protocols exist only as wizard-created listeners
-_DERIVED_PROTOCOLS = frozenset({"vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic"})
+#: the remaining per-user protocols (naive/socks/http/mixed) exist only as
+#: wizard-created listeners. anytls joins the derived set with hysteria2/
+#: tuic: it is a password-only TLS protocol whose listener the driver can
+#: mint end-to-end (self-signed pair included) with no wizard-only fields.
+_DERIVED_PROTOCOLS = frozenset({"vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "shadowtls", "snell"})
 
 
 def _x25519_keypair() -> tuple[str, str]:
@@ -104,6 +113,62 @@ def _x25519_keypair() -> tuple[str, str]:
     return enc(private_key), enc(public_key)
 
 
+#: ShadowTLS v3 inner layer: fixed Shadowsocks chacha20-ietf-poly1305
+#: (fast inner, no TLS cert of its own — the outer layer IS the TLS
+#: face; a Trojan inner would add a second TLS handshake for zero
+#: quality gain). SS-2022 was the first choice but multi-user SS-2022
+#: behind ShadowTLS on the pinned sing-box 1.12.4 cuts every connection
+#: at ~580 KB (reproduced standalone, server+client 1.12.4 and 1.14
+#: client). Revisited on vendored 1.14.8 (Snell item): SS-2022 inner
+#: passes 2 MB clean there, but switching would change every delivered
+#: ShadowTLS link AND re-break on a 1.12.4 rollback — not clean, so the
+#: classic inner stays.
+_SHADOWTLS_INNER_METHOD = "chacha20-ietf-poly1305"
+#: curated handshake hosts: stable, TLS1.3-capable, large-site faces.
+#: The wizard offers these as the one quality knob (+ custom in advanced).
+SHADOWTLS_HANDSHAKE_HOSTS = [
+    "www.microsoft.com", "www.apple.com", "www.icloud.com",
+    "www.amazon.com", "www.bing.com", "www.yahoo.com",
+]
+
+
+def _shadowtls_inner_password(outer_password: str) -> str:
+    """Inner Shadowsocks user password (16-byte base64), derived
+    from the account's outer ShadowTLS password — one stored secret per
+    account, both layers always agree, nothing extra to persist/migrate."""
+    digest = hashlib.sha256(
+        f"zagros-shadowtls-inner:{outer_password}".encode("utf-8")).digest()
+    return base64.b64encode(digest[:16]).decode()
+
+
+def _shadowtls_outer_name(account_id: str) -> str:
+    """Outer-layer user name. Deliberately NOT the account_id: the inner
+    Shadowsocks user carries the account_id, so v2ray stats (users =
+    account_ids) fold each byte exactly once. The outer name is also
+    excluded from stats.inbounds at render time (second guard)."""
+    return f"zg-st:{account_id}"
+
+
+#: Snell v5 needs sing-box >= 1.14 (the vendored panel-pinned build).
+SNELL_MIN_VERSION = (1, 14, 0)
+#: obfs modes the v5 server struct accepts (verified against the binary;
+#: Surge v4/v5 clients speak http — tls obfs is v1-v3 legacy there).
+SNELL_OBFS_MODES = ("none", "http")
+
+
+def _snell_bootstrap_userkey(psk: str) -> str:
+    """Bootstrap userkey for a Snell listener with no panel user yet.
+
+    A Snell inbound with NO users is a single-key server: anyone holding
+    the server PSK (which every delivered link carries) could connect
+    unaccounted. Keeping one bootstrap user whose userkey is derived
+    from the PSK — and never delivered — holds the listener in
+    multi-user mode until panel users replace it."""
+    digest = hashlib.sha256(
+        f"zagros-snell-bootstrap:{psk}".encode("utf-8")).digest()
+    return base64.urlsafe_b64encode(digest[:24]).decode().rstrip("=")
+
+
 class SingBoxDriver(BaseCoreDriver):
     """Driver for SagerNet sing-box (config-render + restart strategy)."""
 
@@ -113,7 +178,9 @@ class SingBoxDriver(BaseCoreDriver):
         description=(
             "Universal proxy platform by SagerNet. Config-render driver; "
             "natively serves vless/vmess/trojan/shadowsocks plus the "
-            "consolidated Hysteria2 and TUIC v5 protocols (: the "
+            "consolidated Hysteria2 and TUIC v5 protocols, ShadowTLS v3 "
+            "(real-TLS-handshake camouflage over an inner Shadowsocks layer), "
+            "Snell v5 (Surge protocol, per-user userkey, sing-box 1.14+), (: the "
             "standalone hy2/tuic cores folded in — one verified matrix, "
             "unified per-user accounting), per-user AnyTLS / NaïveProxy / "
             "SOCKS5 / HTTP / mixed listeners, and still the richest native "
@@ -162,10 +229,14 @@ class SingBoxDriver(BaseCoreDriver):
             "work_dir": "/var/lib/zagros/cores/sing-box",
             "listen": "::",
             "ports": {"vless": 10001, "vmess": 10002, "trojan": 10003, "shadowsocks": 10004,
-                      "hysteria2": 4430, "tuic": 5443},
+                      "hysteria2": 4430, "tuic": 5443, "anytls": 8447,
+                      "shadowtls": 8448, "snell": 8449},
             "advertise_host": "",
             "allow_loopback_advertise": False,
             "ss_method": "aes-128-gcm",
+            "shadowtls_handshake_host": "www.microsoft.com",
+            "snell_psk": "",
+            "snell_obfs_mode": "none",
             "final_outbound": "direct",
             "geoip_db": "",
             "geosite_db": "",
@@ -210,7 +281,7 @@ class SingBoxDriver(BaseCoreDriver):
         self._studio_link_meta: dict[str, dict[str, Any]] = {}  # per-tag link metadata
         self._stats_error: str | None = None
         # consolidation: persisted settings rows carry a
-        # `ports` map WITHOUT the hysteria2/tuic keys — deep-merge the seed
+        # `ports` map WITHOUT the hysteria2/tuic/anytls keys — deep-merge the seed
         # defaults so the derived (pre-studio) render path never KeyErrors.
         port_defaults = dict(self.metadata.default_settings.get("ports") or {})
         self.settings["ports"] = {**port_defaults, **(self.settings.get("ports") or {})}
@@ -222,10 +293,31 @@ class SingBoxDriver(BaseCoreDriver):
     @staticmethod
     def _user_entry(account: UserAccount) -> dict[str, Any]:
         protocol = account.protocol
+        # §3 L4: sing-box stats names are user>>><identity>>>>traffic>>>
+        # <dir>; an identity containing ">>>" can never be parsed back
+        # (the backend requires exactly 4 parts and silently drops the
+        # row) — refuse to render such an identity at all.
+        if ">>>" in account.account_id:
+            raise CoreError(
+                f"sing-box user identity {account.account_id!r} contains "
+                "'>>>' and would be invisible to usage accounting")
+        if protocol in _USERPASS_PROTOCOLS:
+            _uname = str(account.settings.get("username") or "")
+            if ">>>" in _uname:
+                raise CoreError(
+                    "sing-box username contains '>>>' and would be "
+                    "invisible to usage accounting")
         entry: dict[str, Any] = {"name": account.account_id}
-        if protocol in ("hysteria2", "anytls"):
+        if protocol == "shadowtls":
+            entry = {"name": _shadowtls_outer_name(account.account_id),
+                     "password": str(account.settings["password"])}
+        elif protocol in ("hysteria2", "anytls"):
             # sing-box hysteria2/anytls users are {name, password}
             entry["password"] = str(account.settings["password"])
+        elif protocol == "snell":
+            # sing-box snell users are {name, userkey}; the name IS the
+            # account_id, so v2ray stats fold each byte exactly once.
+            entry["userkey"] = str(account.settings["password"])
         elif protocol in _USERPASS_PROTOCOLS:
             # naive/socks/http/mixed users are {username, password}; the
             # username IS the account identity (the stats service keys its
@@ -277,9 +369,9 @@ class SingBoxDriver(BaseCoreDriver):
                 if psk:
                     ss_extra["password"] = psk
             tls_extra: dict[str, Any] = {}
-            if protocol in ("hysteria2", "tuic"):
-                # TLS is MANDATORY for both protocols in sing-box (unlike the
-                # classic four) — a derived listener mints the panel
+            if protocol in ("hysteria2", "tuic", "anytls"):
+                # TLS is MANDATORY for these protocols in sing-box (unlike
+                # the classic four) — a derived listener mints the panel
                 # self-signed pair exactly like the studio path does.
                 tag = f"{protocol}-in"
                 cert_path, key_path = self._studio_materialize_certificate(tag, None, None)
@@ -288,6 +380,33 @@ class SingBoxDriver(BaseCoreDriver):
                                     "certificate_path": cert_path, "key_path": key_path}
                 if protocol == "tuic":
                     tls_extra["congestion_control"] = "bbr"
+                    tls_extra["zero_rtt_handshake"] = True
+            if protocol == "shadowtls":
+                inbounds.extend(self._shadowtls_pair(
+                    tag="shadowtls-in",
+                    listen=str(self.settings["listen"]),
+                    port=int(ports[protocol]),
+                    handshake_host=str(
+                        self.settings.get("shadowtls_handshake_host")
+                        or "www.microsoft.com"),
+                    handshake_port=443, strict_mode=True,
+                    accounts=[a for a in self._accounts.values()
+                              if a.protocol == "shadowtls" and a.enabled],
+                ))
+                continue
+            if protocol == "snell":
+                inbounds.append({
+                    "type": "snell", "tag": "snell-in",
+                    "listen": self.settings["listen"],
+                    "listen_port": int(ports[protocol]),
+                    "version": 5,
+                    "psk": self._snell_server_psk(),
+                    "users": users,
+                    **({"obfs_mode": str(self.settings.get("snell_obfs_mode"))}
+                       if str(self.settings.get("snell_obfs_mode") or "none") != "none"
+                       else {}),
+                })
+                continue
             inbounds.append({
                 "type": protocol,
                 "tag": f"{protocol}-in",
@@ -318,11 +437,68 @@ class SingBoxDriver(BaseCoreDriver):
         non-running sing-box)."""
         return self.render_config()
 
+    def _native_config_path(self) -> str:
+        """The rendered sing-box.json the binary runs (backend-owned)."""
+        path = getattr(self._backend, "config_path", None) \
+            or self.settings.get("config_path")
+        if path:
+            return str(path)
+        return os.path.join(str(self.settings.get("work_dir") or "."),
+                            "sing-box.json")
+
+    def _reality_harvest(self) -> dict[str, tuple[Any, Any]]:
+        """tag → (private_key, short_id) from the rendered config last
+        applied — migration source for pre-fix wizard documents.  NOTE:
+        pre-fix renders re-minted on every render, so the harvested
+        identity is the LAST APPLIED listener's; customers refresh
+        their subscription once and are stable from then on."""
+        import json
+
+        try:
+            with open(self._native_config_path(), encoding="utf-8") as fh:
+                native = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+        out: dict[str, tuple[Any, Any]] = {}
+        for ib in (native or {}).get("inbounds") or []:
+            if not isinstance(ib, dict):
+                continue
+            reality = ((ib.get("tls") or {}).get("reality") or {})
+            if reality.get("private_key"):
+                out[str(ib.get("tag") or "")] = (
+                    reality.get("private_key"), reality.get("short_id"))
+        return out
+
+    def normalize_studio_document(self, document: dict[str, Any]) -> dict[str, Any]:
+        """Persist REALITY identity into wizard entries (mint once,
+        harvest the live listener's keys on migration) so render_config
+        and delivery are pure functions of the document."""
+        from app.cores.reality import normalize_reality_document
+
+        return normalize_reality_document(
+            document,
+            is_wizard_entry=lambda e: not (e.get("type")
+                                           and e.get("listen_port")),
+            harvest=self._reality_harvest(),
+            public_key_implies_reality=True,
+        )
+
+    def validate_studio_document(self, document: dict[str, Any]) -> list[str]:
+        """Preview gate: REALITY identity errors (pasted public_key
+        without/mismatching its private half, malformed shortIds)
+        surface in the dry-run, not only at apply."""
+        try:
+            self.normalize_studio_document(document or {})
+        except CoreError as exc:
+            return [str(exc)]
+        return []
+
     async def apply_studio_document(self, document: dict[str, Any]) -> None:
         """Adopt the studio document: inbounds materialize on the binary
         (translation is STRICT — an unmappable key fails loudly instead of
         being silently dropped); restart only when running."""
-        self._studio_doc = copy.deepcopy(document)
+        self._studio_doc = self.normalize_studio_document(
+            copy.deepcopy(document))
         rendered = self.render_config()
         await asyncio.to_thread(self._backend.apply_config, rendered)
         if await asyncio.to_thread(self._backend.is_running):
@@ -362,6 +538,56 @@ class SingBoxDriver(BaseCoreDriver):
             await asyncio.to_thread(self._backend.stop)
             raise
 
+    def _shadowtls_pair(
+        self, *, tag: str, listen: str, port: int, handshake_host: str,
+        handshake_port: int, strict_mode: bool,
+        accounts: list[UserAccount],
+        bootstrap: tuple[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Two-layer ShadowTLS v3 listener: outer shadowtls inbound
+        (per-user password, detour) + inner Shadowsocks inbound with NO
+        listen socket (reachable only through the detour, never dialed
+        directly).
+
+        Accounting exactly once: inner users are named by account_id
+        (the stats identity, also the routing auth_user); outer users
+        carry a zg-st: name that is never in stats.users."""
+        inner_tag = f"zg-st-inner-{tag}"
+        if accounts:
+            outer_users = [self._user_entry(a) for a in accounts]
+            inner_users = [
+                {"name": a.account_id,
+                 "password": _shadowtls_inner_password(
+                     str(a.settings["password"]))}
+                for a in accounts
+            ]
+        elif bootstrap is not None:
+            boot_name, boot_password = bootstrap
+            outer_users = [{"name": boot_name, "password": boot_password}]
+            inner_users = [{
+                "name": f"zg-st-boot:{tag}",
+                "password": _shadowtls_inner_password(boot_password),
+            }]
+        else:
+            outer_users, inner_users = [], []
+        outer = {
+            "type": "shadowtls", "tag": tag, "listen": listen,
+            "listen_port": int(port), "version": 3,
+            "users": outer_users,
+            "handshake": {"server": handshake_host,
+                          "server_port": int(handshake_port)},
+            "strict_mode": bool(strict_mode),
+            "detour": inner_tag,
+        }
+        inner = {
+            "type": "shadowsocks", "tag": inner_tag,
+            "method": _SHADOWTLS_INNER_METHOD,
+            # users only, no top-level password: no shared inner secret
+            # exists that could authenticate anyone by itself.
+            "users": inner_users,
+        }
+        return [outer, inner]
+
     def _merge_studio_inbounds(self) -> list[dict[str, Any]]:
         merged: list[dict[str, Any]] = []
         self._studio_link_meta = {}
@@ -380,7 +606,28 @@ class SingBoxDriver(BaseCoreDriver):
             if meta:
                 self._studio_link_meta[tag] = meta
             ptype = ib.get("type")
-            if ptype in _PROTOCOLS:
+            if ptype == "shadowtls":
+                accounts = [
+                    a for a in self._accounts.values()
+                    if a.protocol == "shadowtls" and a.enabled
+                    and self._account_selects(a, tag)
+                ]
+                bootstrap = None
+                if not accounts and ib.get("users"):
+                    first = ib["users"][0]
+                    bootstrap = (str(first.get("name") or tag),
+                                 str(first.get("password") or ""))
+                handshake = ib.get("handshake") or {}
+                merged.extend(self._shadowtls_pair(
+                    tag=tag,
+                    listen=str(ib.get("listen") or self.settings["listen"]),
+                    port=int(ib.get("listen_port") or 0),
+                    handshake_host=str(handshake.get("server") or ""),
+                    handshake_port=int(handshake.get("server_port") or 443),
+                    strict_mode=bool(ib.get("strict_mode", True)),
+                    accounts=accounts, bootstrap=bootstrap,
+                ))
+            elif ptype in _PROTOCOLS:
                 users = [
                     self._user_entry(a)
                     for a in self._accounts.values()
@@ -402,6 +649,12 @@ class SingBoxDriver(BaseCoreDriver):
                     # explicitly created listener bound immediately; it simply
                     # authenticates nobody until the first grant arrives.
                     ib["users"] = []
+                    merged.append(ib)
+                elif ptype == "snell":
+                    # bootstrap user holds multi-user mode while nobody
+                    # is assigned (psk-only would be an open single-key
+                    # server); panel users replace it wholesale.
+                    ib["users"] = bootstrap
                     merged.append(ib)
                 elif ptype == "anytls":
                     # anytls REQUIRES a non-empty users list — the wizard's
@@ -447,6 +700,7 @@ class SingBoxDriver(BaseCoreDriver):
     _STUDIO_PROTOCOLS = {
         "vless", "vmess", "trojan", "shadowsocks",
         "socks", "http", "mixed", "naive", "anytls", "hysteria2", "tuic",
+        "shadowtls", "snell",
     }
 
     #: Shadowsocks 2022 ciphers - their passwords ARE the AEAD keys and must
@@ -496,6 +750,28 @@ class SingBoxDriver(BaseCoreDriver):
                 return stored
         os.makedirs(work_dir, exist_ok=True)
         psk = base64.b64encode(secrets.token_bytes(size)).decode()
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(psk + "\n")
+        return psk
+
+    def _snell_server_psk(self) -> str:
+        """Server PSK for the derived Snell listener: operator setting
+        wins; otherwise generated once and persisted 0600 under
+        work_dir (ss-2022 iPSK convention), so delivered links stay
+        valid across restarts."""
+        configured = str(self.settings.get("snell_psk") or "").strip()
+        if configured:
+            return configured
+        work_dir = str(self.settings.get("work_dir") or ".")
+        path = os.path.join(work_dir, ".snell-psk")
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                stored = fh.read().strip()
+            if stored:
+                return stored
+        os.makedirs(work_dir, exist_ok=True)
+        psk = secrets.token_urlsafe(24)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(psk + "\n")
@@ -644,13 +920,14 @@ class SingBoxDriver(BaseCoreDriver):
                 f"studio inbound '{raw.get('tag')}': sing-box has no server "
                 f"inbound '{proto}' — WireGuard exists in sing-box only as an "
                 "OUTBOUND (a WireGuard *listener* is the WireGuard core's job); "
-                "redirect/tproxy/tun/shadowtls are transparent-proxy facilities, "
+                "redirect/tproxy/tun are transparent-proxy facilities, "
                 "not per-user inbounds."
             )
         known = {"tag", "protocol", "listen", "port", "inbound_variant",
                  "transport", "security",
                  "path", "host", "headers", "service_name", "authority",
                  "sni", "alpn", "method", "flow", "fingerprint", "public_key",
+                 "reality_private_key", "reality_short_ids",
                  "congestion_control", "zero_rtt", "up_mbps", "down_mbps", "obfs",
                  "cipher", "ports", "ipsec_psk", "certificate", "certificate_key",
                  "mode", "username", "password", "auth", "padding_scheme",
@@ -660,7 +937,12 @@ class SingBoxDriver(BaseCoreDriver):
                  "http_method", "certificate_path", "certificate_key_path",
                  # v1.0.3: TCP (raw) HTTP camouflage — the xray RAW/TCP
                  # wizard on sing-box (rendered as the V2Ray http transport)
-                 "header_type", "request_headers"}
+                 "header_type", "request_headers",
+                 # shadowtls quality knobs
+                 "handshake_host", "handshake_custom_host",
+                 "handshake_port", "strict_mode",
+                 # snell quality knobs
+                 "obfs_mode", "obfs_host"}
         unknown = sorted(set(raw) - known)
         if unknown:
             raise CoreError(
@@ -673,6 +955,69 @@ class SingBoxDriver(BaseCoreDriver):
             "listen": raw.get("listen") or self.settings["listen"],
             "listen_port": int(raw["port"]),
         }
+        if proto == "shadowtls":
+            # Quality knobs only: handshake host (curated list, custom
+            # override in advanced), port (the inbound port), strict
+            # mode. Inner layer is fixed Shadowsocks by design; version is
+            # always 3 (v1/v2 are probe-able legacy).
+            host = str(raw.get("handshake_custom_host")
+                       or raw.get("handshake_host") or "").strip()
+            if not host or "://" in host or "/" in host or " " in host:
+                raise CoreError(
+                    f"shadowtls inbound '{raw['tag']}': handshake host "
+                    f"{host!r} is not a bare TLS site hostname "
+                    "(e.g. www.microsoft.com).")
+            password = str(raw.get("password") or "")
+            if not password:
+                raise CoreError(
+                    "shadowtls needs a listener password (keeps the "
+                    "listener bound while no panel user is assigned; "
+                    "assigned users get their own outer passwords).")
+            boot_name = str(raw.get("username") or raw["tag"])
+            if ">>>" in boot_name:
+                raise CoreError(
+                    "sing-box listener user name contains '>>>' and "
+                    "would be invisible to usage accounting")
+            ib.update({
+                "version": 3,
+                "users": [{"name": boot_name, "password": password}],
+                "handshake": {
+                    "server": host,
+                    "server_port": int(raw.get("handshake_port") or 443),
+                },
+                "strict_mode": bool(raw.get("strict_mode", True)),
+                "detour": f"zg-st-inner-{raw['tag']}",
+            })
+            return ib
+        if proto == "snell":
+            # Quality knobs only: port (the inbound port), obfs mode;
+            # version is always 5 (v4 clients speak the same wire; v6
+            # shaping is a later item). The wizard password IS the
+            # server PSK every link carries; panel users authenticate
+            # with their own userkey on top of it.
+            psk = str(raw.get("password") or "")
+            if not psk:
+                raise CoreError(
+                    "snell needs a server PSK (the wizard password; "
+                    "assigned users get their own userkeys).")
+            obfs_mode = str(raw.get("obfs_mode") or "none").lower()
+            if obfs_mode not in SNELL_OBFS_MODES:
+                raise CoreError(
+                    f"snell inbound '{raw['tag']}': obfs_mode "
+                    f"{obfs_mode!r} is not servable — v5 supports "
+                    f"{list(SNELL_OBFS_MODES)} (tls obfs is Snell "
+                    "v1-v3 legacy; Surge v4/v5 speak http).")
+            ib.update({
+                "version": 5,
+                "psk": psk,
+                "users": [{"name": str(raw["tag"]),
+                           "userkey": _snell_bootstrap_userkey(psk)}],
+            })
+            if obfs_mode != "none":
+                ib["obfs_mode"] = obfs_mode
+                if raw.get("obfs_host"):
+                    ib["_obfs_host"] = str(raw["obfs_host"])
+            return ib
         # transport — explicit selection wins (dynamic wizard sends it);
         # a transport sing-box cannot serve fails loudly instead of silently
         # degrading the listener to plain TCP
@@ -784,7 +1129,10 @@ class SingBoxDriver(BaseCoreDriver):
                     f"REALITY is not offered for {proto} — clients only do the "
                     "REALITY handshake under VLESS/Trojan."
                 )
-            private, public = _x25519_keypair()
+            from app.cores.reality import resolve_reality
+
+            private, public, short_ids = resolve_reality(
+                raw, tag=str(raw.get("tag") or ""))
             sni = str(raw.get("sni") or "").split(":")[0]
             if not sni:
                 raise CoreError("reality inbound needs a camouflage SNI")
@@ -795,7 +1143,7 @@ class SingBoxDriver(BaseCoreDriver):
                     "enabled": True,
                     "handshake": {"server": sni, "server_port": 443},
                     "private_key": private,
-                    "short_id": [secrets.token_hex(8)],
+                    "short_id": short_ids,
                 },
                 **({"alpn": alpn} if alpn else {}),
             }
@@ -850,7 +1198,12 @@ class SingBoxDriver(BaseCoreDriver):
                     "anytls inbound without at least one user; panel users "
                     "assigned to this inbound are added next to it)."
                 )
-            ib["users"] = [{"name": str(raw.get("username") or raw["tag"]),
+            _anytls_name = str(raw.get("username") or raw["tag"])
+            if ">>>" in _anytls_name:  # §3 L4: unparseable stats identity
+                raise CoreError(
+                    "sing-box listener user name contains '>>>' and "
+                    "would be invisible to usage accounting")
+            ib["users"] = [{"name": _anytls_name,
                             "password": password}]
             if raw.get("padding_scheme"):
                 scheme = raw["padding_scheme"]
@@ -867,9 +1220,10 @@ class SingBoxDriver(BaseCoreDriver):
             if raw.get("masquerade"):
                 ib["masquerade"] = str(raw["masquerade"])
         if proto == "tuic":
-            if raw.get("congestion_control"):
-                ib["congestion_control"] = raw["congestion_control"]
-            if raw.get("zero_rtt"):
+            # BBR + 0-RTT default: cubic/new_reno collapse on lossy
+            # paths; operator choice still wins when set.
+            ib["congestion_control"] = raw.get("congestion_control") or "bbr"
+            if raw.get("zero_rtt") or raw.get("zero_rtt") is None:
                 # verified against the real binary: sing-box tuic inbounds
                 # accept zero_rtt_handshake (1.12.4 + vendored 1.13.16,
                 # `sing-box check` green on both)
@@ -939,8 +1293,13 @@ class SingBoxDriver(BaseCoreDriver):
                 with open(path, encoding="utf-8") as fh:
                     if fh.read() == text:
                         continue  # idempotent — no needless restart ripple
-            with open(path, "w", encoding="utf-8") as fh:
+            # §3 L6: atomic publish (tmp + os.replace) — a direct
+            # truncation killed mid-write left a broken cert/key the
+            # core then refused to start with.
+            _tmp = f"{path}.tmp"
+            with open(_tmp, "w", encoding="utf-8") as fh:
                 fh.write(text)
+            os.replace(_tmp, path)
             os.chmod(path, mode)
         return cert_path, key_path
 
@@ -994,6 +1353,29 @@ class SingBoxDriver(BaseCoreDriver):
         ]
         final = self.settings.get("final_outbound") or "direct"
         inbounds = self._render_inbounds()
+        if any(ib.get("type") == "snell" for ib in inbounds):
+            # Snell exists only in sing-box >= 1.14; an older binary
+            # rejects the WHOLE config, taking every sing-box protocol
+            # down with it — refuse here with the honest remedy instead.
+            version = None
+            probe = getattr(self._backend, "version", None)
+            if callable(probe):
+                try:
+                    version = probe()
+                except Exception:  # noqa: BLE001 — unknown != old
+                    version = None
+            if version:
+                try:
+                    parts = tuple(int(x) for x in str(version).split(".")[:3])
+                except ValueError:
+                    parts = ()
+                if parts and parts < SNELL_MIN_VERSION:
+                    raise CoreError(
+                        f"Snell v5 needs sing-box >= 1.14, but the "
+                        f"installed binary is v{version} — update the "
+                        "sing-box core to the vendored 1.14 build from "
+                        "the Cores page version picker first (other "
+                        "sing-box protocols are unaffected).")
         config: dict[str, Any] = {
             # Info lines carry a shared connection context containing source
             # and authenticated account. They are parsed locally for strict
@@ -1027,6 +1409,10 @@ class SingBoxDriver(BaseCoreDriver):
                         f"{ib['tag']}"
                         for ib in inbounds
                         if not ib["tag"].startswith("zg-chain-")
+                        # ShadowTLS outer layer excluded: only the inner
+                        # Shadowsocks inbound (account_id users) counts,
+                        # so traffic folds exactly once.
+                        and ib.get("type") != "shadowtls"
                     ],
                     "outbounds": ["direct"],
                     "users": sorted(self._accounts),
@@ -1209,7 +1595,7 @@ class SingBoxDriver(BaseCoreDriver):
                 s["uuid"] = str(_uuid.uuid4())
             if not s.get("password"):
                 s["password"] = _secrets.token_hex(16)
-        elif proto in ("trojan", "shadowsocks", "hysteria2", "anytls") and not s.get("password"):
+        elif proto in ("trojan", "shadowsocks", "hysteria2", "anytls", "shadowtls", "snell") and not s.get("password"):
             s["password"] = _secrets.token_urlsafe(18)
         elif proto in _USERPASS_PROTOCOLS:
             if not s.get("username"):
@@ -1221,8 +1607,30 @@ class SingBoxDriver(BaseCoreDriver):
             if not s.get("password"):
                 s["password"] = _secrets.token_urlsafe(18)
 
+    def _check_userpass_aliases(self, accounts: list[UserAccount]) -> None:
+        """§3 L4: two userpass-protocol accounts sharing a rendered
+        username fold BOTH users' stats counters onto one account
+        (the alias map is keyed by username). Refuse the collision at
+        provision time instead of silently mis-billing."""
+        seen: dict[str, str] = {}
+        for account in accounts:
+            if account.protocol not in _USERPASS_PROTOCOLS:
+                continue
+            username = str(account.settings.get("username")
+                           or account.account_id)
+            other = seen.get(username)
+            if other is not None and other != account.account_id:
+                raise CoreError(
+                    f"sing-box username {username!r} is shared by "
+                    f"accounts {other!r} and {account.account_id!r} — "
+                    "their usage counters would fold together; give "
+                    "each account a distinct username")
+            seen[username] = account.account_id
+
     async def create_account(self, account: UserAccount) -> None:
         self._ensure_supported(account.protocol)
+        self._check_userpass_aliases(
+            [*self._accounts.values(), account])
         self._provision_credentials(account)
         account = self._normalize_account(account)
         key = account.settings.get("id") or account.settings.get("password") \
@@ -1237,6 +1645,9 @@ class SingBoxDriver(BaseCoreDriver):
 
     async def update_account(self, account: UserAccount) -> None:
         self._ensure_supported(account.protocol)
+        self._check_userpass_aliases(
+            [a for a in self._accounts.values()
+             if a.account_id != account.account_id] + [account])
         self._provision_credentials(account)
         self._accounts[account.account_id] = self._normalize_account(account)
         await self._republish()
@@ -1254,7 +1665,19 @@ class SingBoxDriver(BaseCoreDriver):
             await self._republish()
 
     async def resume_account(self, account: UserAccount) -> None:
-        self._accounts[account.account_id] = account.model_copy(update={"enabled": True})
+        # The platform enablement writer resumes with EMPTY settings
+        # (provisioning.sync_grants_enabled) — the stored account's
+        # credentials are the truth; replacing them wholesale rendered
+        # a user entry without its password and the resume failed
+        # (live: snell-proof). Merge: stored settings under any the
+        # caller actually supplied.
+        existing = self._accounts.get(account.account_id)
+        if existing is not None:
+            merged = {**existing.settings, **account.settings}
+            account = account.model_copy(update={"settings": merged})
+        self._provision_credentials(account)
+        self._accounts[account.account_id] = self._normalize_account(
+            account.model_copy(update={"enabled": True}))
         await self._republish()
 
     async def sync_accounts(self, accounts: list[UserAccount]) -> None:
@@ -1265,6 +1688,8 @@ class SingBoxDriver(BaseCoreDriver):
         written by an older build without creds gets healed, not dropped)."""
         for a in accounts:
             self._provision_credentials(a)
+        self._check_userpass_aliases(
+            [a for a in accounts if a.protocol in _PROTOCOLS])
         self._accounts = {
             a.account_id: self._normalize_account(a)
             for a in accounts
@@ -1806,7 +2231,7 @@ class SingBoxDriver(BaseCoreDriver):
         out: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
         for ib in rendered.get("inbounds", []):
             tag = str(ib.get("tag") or "")
-            if tag.startswith("zg-chain-"):
+            if tag.startswith("zg-chain-") or tag.startswith("zg-st-inner-"):
                 continue
             if ib.get("type") != account.protocol:
                 continue
@@ -1840,6 +2265,49 @@ class SingBoxDriver(BaseCoreDriver):
             "type": proto, "tag": f"{tag}-svc",
             "server": server, "server_port": int(ib.get("listen_port") or 0),
         }
+        if proto == "shadowtls":
+            # Client chain: Shadowsocks outbound detouring through a
+            # ShadowTLS v3 outbound. The share link encodes the same
+            # chain as ss:// + SIP003 shadow-tls plugin; the sing-box
+            # JSON form carries both outbounds (see client_config_items).
+            handshake = ib.get("handshake") or {}
+            host = str(handshake.get("server") or "")
+            outer_password = str(account.settings["password"])
+            return {
+                "type": "shadowsocks", "tag": f"{tag}-svc",
+                "server": server,
+                "server_port": int(ib.get("listen_port") or 0),
+                "method": _SHADOWTLS_INNER_METHOD,
+                "password": _shadowtls_inner_password(outer_password),
+                "network": "tcp",
+                "detour": f"{tag}-shadowtls",
+                "shadowtls": {"host": host, "password": outer_password,
+                              "version": 3},
+                "_detour_outbound": {
+                    "type": "shadowtls", "tag": f"{tag}-shadowtls",
+                    "server": server,
+                    "server_port": int(ib.get("listen_port") or 0),
+                    "version": 3, "password": outer_password,
+                    "tls": {"enabled": True, "server_name": host,
+                            "utls": {"enabled": True,
+                                     "fingerprint": "chrome"}},
+                },
+            }
+        if proto == "snell":
+            # Client wire version is 4 (v5 server, same wire; sing-box
+            # has no v5 client). psk = server PSK, userkey = the
+            # account's own key — both required in multi-user mode.
+            outbound.update({
+                "version": 4,
+                "psk": str(ib.get("psk") or ""),
+                "userkey": str(account.settings["password"]),
+                "reuse": True,
+            })
+            if ib.get("obfs_mode"):
+                outbound["obfs_mode"] = str(ib["obfs_mode"])
+                outbound["obfs_host"] = str(meta.get("_obfs_host") or "bing.com")
+            outbound.pop("tls", None)
+            return outbound
         # credentials — exactly what the listener expects
         if proto in ("vless", "vmess"):
             outbound["uuid"] = str(account.settings.get("id") or account.settings.get("uuid"))
@@ -1907,21 +2375,45 @@ class SingBoxDriver(BaseCoreDriver):
             }
         # protocol extras
         if proto == "hysteria2":
+            # Port hopping rides only when the inbound configures it
+            # (raw studio field); link emitters turn it into mport=.
+            mport = (ib.get("port_hopping") or ib.get("mport")
+                     or ib.get("_port_hopping") or meta.get("_port_hopping"))
+            if mport:
+                outbound["mport"] = str(mport)
+            elif ib.get("server_ports"):
+                outbound["server_ports"] = list(ib["server_ports"])
             obfs = ib.get("obfs") or {}
             if obfs.get("password"):
                 outbound["obfs"] = {
                     "type": obfs.get("type") or "salamander",
                     "password": str(obfs["password"]),
                 }
-        if proto == "tuic" and ib.get("congestion_control"):
-            outbound["congestion_control"] = ib["congestion_control"]
+        if proto == "tuic":
+            outbound["congestion_control"] = ib.get("congestion_control") or "bbr"
+            outbound["udp_relay_mode"] = "native"
+            outbound["zero_rtt_handshake"] = True
+            _tls = outbound.setdefault("tls", {"enabled": True})
+            if not _tls.get("alpn"):
+                _tls["alpn"] = ["h3"]
+        if proto in ("vless", "vmess"):
+            # Native UDP: xudp muxes all UDP over one TCP stream;
+            # one lost segment stalls game packets (HOL blocking).
+            outbound["packet_encoding"] = ""
+        if proto == "anytls" and ib.get("padding_scheme"):
+            # sing-box anytls OUTBOUNDS carry the listener's padding scheme
+            # (the anytls:// share link has no parameter for it, so this
+            # rides the JSON/sealed payloads only — exactly like the
+            # listener renders it).
+            outbound["padding_scheme"] = list(ib["padding_scheme"])
         return outbound
 
     @staticmethod
     def _protocol_display(protocol: str) -> str:
         return {"hysteria2": "Hysteria 2", "tuic": "TUIC v5", "anytls": "AnyTLS",
                 "naive": "NaïveProxy", "socks": "SOCKS5", "http": "HTTP proxy",
-                "mixed": "Mixed (SOCKS5+HTTP)"}.get(protocol, protocol.upper())
+                "mixed": "Mixed (SOCKS5+HTTP)",
+                "shadowtls": "ShadowTLS v3", "snell": "Snell v5"}.get(protocol, protocol.upper())
 
     async def describe_delivery(
         self, account: UserAccount, context: Any | None = None
@@ -1973,7 +2465,7 @@ class SingBoxDriver(BaseCoreDriver):
                 key="username", label="Username",
                 value=str(account.settings.get("username") or account.account_id)))
         if account.protocol in ("trojan", "shadowsocks", "hysteria2", "tuic",
-                                "anytls", *_USERPASS_PROTOCOLS):
+                                "anytls", "shadowtls", "snell", *_USERPASS_PROTOCOLS):
             # rows replayed without their secret must not crash the page:
             # the share link below reports the gap as a NOTE instead
             creds_fields.append(DeliveryField(
@@ -2002,6 +2494,29 @@ class SingBoxDriver(BaseCoreDriver):
             else:
                 section.artifacts.append(DeliveryArtifact(
                     kind=ArtifactKind.LINK, label=remark, content=link, qr=True,
+                ))
+            if account.protocol == "snell":
+                section.artifacts.append(DeliveryArtifact(
+                    kind=ArtifactKind.NOTE, label="Client apps",
+                    note=(
+                        "Use a sing-box app (SFA/SFI/SFM) or Hiddify with "
+                        "the sing-box subscription format — Snell here is "
+                        "multi-user (server PSK + your userkey), which "
+                        "Clash/mihomo and v2rayNG cannot express. Surge "
+                        "speaks Snell natively but has no userkey field. "
+                        "Suspending a user restarts the sing-box process, "
+                        "so other sing-box users reconnect briefly."
+                    ),
+                ))
+            if account.protocol == "shadowtls":
+                section.artifacts.append(DeliveryArtifact(
+                    kind=ArtifactKind.NOTE, label="Client apps",
+                    note=(
+                        "Use Hiddify or a sing-box app (SFA/SFI/SFM) — "
+                        "v2rayNG does not support ShadowTLS. Suspending a "
+                        "user restarts the sing-box process, so other "
+                        "sing-box users reconnect briefly."
+                    ),
                 ))
             if index == 0 and creds_fields:
                 section.artifacts.append(DeliveryArtifact(
@@ -2037,11 +2552,14 @@ class SingBoxDriver(BaseCoreDriver):
         items: list[ClientConfig] = []
         for tag, ib, meta in triples:
             outbound = self._compose_outbound(account, tag, ib, meta, node)
+            detour = outbound.pop("_detour_outbound", None)
+            outbound.pop("shadowtls", None)  # link-only encoding aid
+            outbounds = [outbound] + ([detour] if detour else [])
             items.append(ClientConfig(
                 core_id=self.metadata.id,
                 protocol=account.protocol,
                 engine="sing-box",
-                payload={"outbounds": [outbound]},
+                payload={"outbounds": outbounds},
                 display_name=f"{display} · {tag}",
                 inbound_tag=tag,
             ))

@@ -42,6 +42,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field, SecretStr
 
 # native Zagros multi-core nodes (see the nodes section at the bottom)
+from app.utils.online import ONLINE_WINDOW_SECONDS
 from app.nodes.client import NodeClientError
 from app.nodes.models import LifecycleBody, NodeCreate, NodeUpdate, PairBody
 from app.nodes.service import (
@@ -58,6 +59,7 @@ from app.nodes.service import (
     heartbeat,
     installer_command,
     list_nodes,
+    pairing_status,
     node_cores,
     pair,
     reconnect,
@@ -105,9 +107,13 @@ _TEST_LOG = logging.getLogger("zagros.admin.outbound_test")
 
 from app.cores.outbounds import OUTBOUNDS_KV_KEY as _OUTBOUNDS_KEY
 from app.cores.routing import RULES_KV_KEY as _RULES_KEY
-_PANEL_NETWORK_KEY = "admin.panel.network.v1"
-_PANEL_NETWORK_APPLIED_KEY = "admin.panel.network.applied.v1"
-_PANEL_NETWORK_PENDING_KEY = "admin.panel.network.pending.v1"
+from app.platform.domain_ssl import (
+    DOMAIN_SSL_KEY as _DOMAIN_SSL_KEY,
+    PANEL_NETWORK_APPLIED_KEY as _PANEL_NETWORK_APPLIED_KEY,
+    PANEL_NETWORK_KEY as _PANEL_NETWORK_KEY,
+    PANEL_NETWORK_PENDING_KEY as _PANEL_NETWORK_PENDING_KEY,
+)
+_DOMAIN_SSL_IPS_KEY = "admin.domain_ssl.server_ips.v1"
 
 
 # --------------------------------------------------------------------- #
@@ -170,6 +176,8 @@ def _err(exc: Exception, status: int = 400) -> HTTPException:
 async def cores_registry(runtime=Depends(get_runtime)):
     from app.cores.registry import available_drivers, get_driver_class
 
+    from app.platform.core_guide import guide_for
+
     installed = set(runtime.core_manager.list_cores())
     catalog = []
     for core_id in sorted(available_drivers()):
@@ -190,18 +198,26 @@ async def cores_registry(runtime=Depends(get_runtime)):
             "homepage": meta.homepage,
             "security_class": meta.security_class,
             "installed": core_id in installed,
+            # Fresh-install ruling: the catalog explains, in Persian
+            # first, what each core is for and who needs it — the
+            # operator installs on demand, nothing is pre-installed
+            # beyond built-in Xray.
+            "guide": guide_for(core_id),
         })
     return {"registry": catalog}
 
 
-async def _core_view(runtime, core_id: str, status_by_id: dict) -> dict:
+async def _core_view(runtime, core_id: str, status_by_id: dict,
+                     stored: dict | None = None) -> dict:
     from app.cores.manager import BUILTIN_CORE_IDS
+    from app.platform.core_guide import guide_for
     from app.cores.types import CoreState, HealthStatus
 
     manager = runtime.core_manager
     driver = manager.get(core_id)
     meta = driver.metadata
-    stored = await runtime.core_state.load()
+    if stored is None:
+        stored = await runtime.core_state.load()
     stored_entry = stored.get(core_id, {}) if isinstance(stored, dict) else {}
     status = status_by_id.get(core_id)
 
@@ -241,6 +257,7 @@ async def _core_view(runtime, core_id: str, status_by_id: dict) -> dict:
         "id": meta.id,
         "name": meta.name,
         "description": meta.description,
+        "guide": guide_for(core_id),
         "protocols": meta.protocols,
         "capabilities": sorted(c.value for c in meta.capabilities),
         "provides": sorted(meta.provides),
@@ -283,7 +300,13 @@ async def cores_list(runtime=Depends(get_runtime)):
         status_by_id = {s.core_id: s for s in statuses}
     except Exception:  # noqa: BLE001 - probing must not break the listing
         status_by_id = {}
-    cores = [await _core_view(runtime, cid, status_by_id) for cid in manager.list_cores()]
+    # One stored-state load for the whole list (was one per core).
+    try:
+        stored = await runtime.core_state.load()
+    except Exception:  # noqa: BLE001
+        stored = {}
+    cores = [await _core_view(runtime, cid, status_by_id, stored)
+             for cid in manager.list_cores()]
     return {"cores": cores}
 
 
@@ -384,7 +407,10 @@ async def cores_detail(core_id: str, runtime=Depends(get_runtime)):
     except CoreNotFoundError as exc:
         raise HTTPException(404, f"core '{core_id}' is not installed or not managed") from exc
     try:
-        status = await asyncio.wait_for(driver.status(), timeout=10)
+        # Manager status = cached/singleflight probe (speed pass);
+        # detail page no longer pays a fresh vpncmd round-trip.
+        status = await asyncio.wait_for(
+            runtime.core_manager.status(core_id), timeout=10)
     except Exception:  # noqa: BLE001
         status = None
     return await _core_view(runtime, core_id,
@@ -558,7 +584,9 @@ async def cores_install(core_id: str, body: CoreInstallBody, runtime=Depends(get
             if "pptp" not in runtime.core_manager.list_cores():
                 await runtime.core_manager.install_core("pptp", settings, enabled=True)
             state_val = await _ensure_pptp_auto_provisioned(runtime)
-            return {"ok": True, "core": "pptp", "state": state_val, "enabled": True}
+            warnings = await _fresh_install_warnings(runtime, "pptp")
+            return {"ok": True, "core": "pptp", "state": state_val,
+                    "enabled": True, "warnings": warnings}
 
         # Legacy/insecure providers are always installed disabled. Enabling is
         # a separate explicit operation after both backend-validated safety
@@ -581,7 +609,33 @@ async def cores_install(core_id: str, body: CoreInstallBody, runtime=Depends(get
                     runtime.core_hosts, core_id, [item.tag for item in group.inbounds])
     except Exception as exc:
         raise _err(exc) from exc
-    return {"ok": True, "core": core_id, "state": state.value, "enabled": enabled}
+    warnings = await _fresh_install_warnings(runtime, core_id) if enabled else []
+    return {"ok": True, "core": core_id, "state": state.value,
+            "enabled": enabled, "warnings": warnings}
+
+
+async def _fresh_install_warnings(runtime, core_id: str) -> list[str]:
+    """Default-service completeness for a just-installed/enabled core:
+    advertise_host, default inbound, default-service binding. Returns the
+    clear warnings for anything genuinely not deliverable yet."""
+    try:
+        from app.platform.fresh_install import reconcile_fresh_install
+
+        report = await reconcile_fresh_install(runtime, only_core=core_id)
+        return list(report.get("warnings") or [])
+    except Exception as exc:  # noqa: BLE001 — install itself succeeded
+        logger.warning("fresh-install reconcile for %s failed: %s",
+                       core_id, exc)
+        return [f"{core_id}: default-service setup failed: {exc}"]
+
+
+@zagros_admin_router.get("/fresh-install")
+async def fresh_install_status(runtime=Depends(get_runtime)):
+    """Last fresh-install completeness report: per-core delivery status
+    and the warnings for cores the default service cannot deliver yet."""
+    from app.platform.fresh_install import fresh_install_report
+
+    return await fresh_install_report(runtime)
 
 
 # --------------------------------------------------------------------- #
@@ -740,16 +794,37 @@ async def cores_uninstall(core_id: str, body: CoreUninstallBody,
     return {"ok": True, "core": core_id, "purged": body.purge}
 
 
+class CoreReinstallBody(BaseModel):
+    version: str | None = None
+
+
 @zagros_admin_router.post("/cores/{core_id}/reinstall")
-async def cores_reinstall(core_id: str, runtime=Depends(get_runtime)):
+async def cores_reinstall(core_id: str, body: CoreReinstallBody | None = None,
+                          runtime=Depends(get_runtime)):
     """Reinstall preserving EVERYTHING server-side: settings snapshot (the
     full unmasked one — the UI can never round-trip secrets), data dir
     (purge=False) and the running state. Binary is re-fetched by the
-    driver's own install()."""
+    driver's own install().
+
+    ``version`` (wireguard): the operator's picker on reinstall — choosing the
+    other AmneziaWG generation here switches it while accounts,
+    inbounds and keys are preserved."""
     manager = runtime.core_manager
     if core_id not in manager.list_cores():
         raise HTTPException(404, f"core '{core_id}' is not installed")
     settings = dict(manager.get(core_id).settings)
+    if body is not None and body.version:
+        if core_id != "wireguard":
+            raise HTTPException(
+                422, "reinstall version choice is only supported for "
+                     "the wireguard (AmneziaWG) core; use change-version")
+        from app.cores.drivers.wireguard.wgtool import normalize_awg_version
+        from app.cores.exceptions import CoreError
+
+        try:
+            settings["awg_version"] = normalize_awg_version(body.version)
+        except CoreError as exc:
+            raise HTTPException(422, str(exc)) from exc
     enabled = manager.is_enabled(core_id)
     states = await runtime.core_state.load()
     was_running = states.get(core_id, {}).get("state") == "running"
@@ -758,10 +833,22 @@ async def cores_reinstall(core_id: str, runtime=Depends(get_runtime)):
         state = await manager.install_core(core_id, settings, enabled=enabled)
         if was_running:
             await manager.start_core(core_id)
+        # Reinstall constructs a FRESH driver object: its in-memory
+        # account set is empty, so without replay every peer/user of
+        # the core silently vanishes until the next panel restart
+        # (live-proven on AmneziaWG: config preserved, handshake dead).
+        # Replay persisted accounts exactly like boot hydration does.
+        deferred = await runtime._restore_core_accounts({core_id})
+        if deferred:
+            raise HTTPException(
+                500, f"core '{core_id}' reinstalled but account replay "
+                     "failed; restart the panel to restore accounts")
     except Exception as exc:
         raise _err(exc) from exc
     return {"ok": True, "core": core_id, "state": state.value,
-            "restarted": was_running}
+            "restarted": was_running,
+            "awg_version": settings.get("awg_version")
+            if core_id == "wireguard" else None}
 
 
 @zagros_admin_router.post("/cores/{core_id}/start")
@@ -785,7 +872,9 @@ async def cores_restart(core_id: str, runtime=Depends(get_runtime)):
 @zagros_admin_router.post("/cores/{core_id}/enable")
 async def cores_enable(core_id: str, runtime=Depends(get_runtime)):
     await _manager_call(runtime, core_id, "enable_core")
-    return {"ok": True, "core": core_id, "enabled": True}
+    warnings = await _fresh_install_warnings(runtime, core_id)
+    return {"ok": True, "core": core_id, "enabled": True,
+            "warnings": warnings}
 
 
 @zagros_admin_router.post("/cores/{core_id}/disable")
@@ -797,6 +886,10 @@ async def cores_disable(core_id: str, runtime=Depends(get_runtime)):
 @zagros_admin_router.post("/cores/{core_id}/update")
 async def cores_update(core_id: str, body: CoreUpdateBody, runtime=Depends(get_runtime)):
     version = await _manager_call(runtime, core_id, "update_core", body.version)
+    # A version switch may change driver settings (AmneziaWG picker:
+    # awg_version + minted dormant params) — persist them so a panel
+    # restart cannot silently revert the generation.
+    await runtime.core_manager.persist_settings(core_id)
     states = await runtime.core_state.load()
     running = states.get(core_id, {}).get("state") == "running"
     return {"ok": True, "core": core_id, "version": version,
@@ -945,6 +1038,30 @@ async def unified_inbound_catalog(runtime=Depends(get_runtime),
                 out.append(d)
         return {"groups": out}
     return {"groups": [g.as_dict() for g in groups]}
+
+
+class InboundSelfTestBody(BaseModel):
+    core_id: str
+    tag: str
+    wait_seconds: float = 0.0
+
+
+@zagros_admin_router.post("/inbounds/self-test")
+async def inbound_self_test(body: InboundSelfTestBody,
+                            runtime=Depends(get_runtime),
+                            admin: Admin = Depends(
+                                _ap.fastapi_dep("inbounds", "view"))):
+    """«درست ساختم؟» — server-side proof for one inbound: core running,
+    port really listening, protocol handshake where one exists without
+    credentials. Green confirmation or red with a plain-Persian reason.
+    ``wait_seconds`` polls while a just-applied core restarts."""
+    allowed = None if admin.is_sudo else _ap.allowed_inbounds(admin.permissions)
+    if allowed is not None and body.tag not in allowed:
+        raise HTTPException(403, "this inbound is not in your allowed list")
+    from app.platform.inbound_selftest import self_test
+
+    return await self_test(runtime, body.core_id, body.tag,
+                           wait_seconds=body.wait_seconds)
 
 
 @zagros_admin_router.get("/access-catalog")
@@ -1359,14 +1476,23 @@ async def _udp_outbound_preflight(server: str, port: int) -> tuple[float, str]:
 
 def _test_result(
     *, status: str, rtt_ms: float | None = None, error: str | None = None,
-    availability: str | None = None,
+    availability: str | None = None, detail: str | None = None,
+    auth_proven: bool = False,
 ) -> dict[str, Any]:
-    """The public Test contract: status plus one optional real RTT only."""
-    result: dict[str, Any] = {"status": status, "rtt_ms": rtt_ms}
+    """Test contract: status, real RTT, and whether AUTH was proven.
+
+    help-batch2: green (healthy) for an upstream profile now means a real
+    request travelled through the outbound with its credentials — never a
+    bare TCP dial or UDP route check. ``auth_proven``/``detail`` say so.
+    """
+    result: dict[str, Any] = {"status": status, "rtt_ms": rtt_ms,
+                              "auth_proven": auth_proven}
     if error:
         result["error"] = error
     if availability:
         result["availability"] = availability
+    if detail:
+        result["detail"] = detail
     return result
 
 
@@ -1388,10 +1514,14 @@ async def _test_outbound(runtime, outbound: Outbound) -> dict[str, Any]:
         state = states.get(core_id, {}).get("state", "installed")
         running = state == "running"
         return _test_result(status="healthy" if running else "unhealthy")
-    if outbound.kind in (OutboundKind.DIRECT, OutboundKind.BLOCK,
-                         OutboundKind.BLACKHOLE, OutboundKind.DNS):
-        return _test_result(status="healthy")
-    if outbound.kind in PPP_CLIENT_KINDS:
+    if outbound.kind in (OutboundKind.BLOCK, OutboundKind.BLACKHOLE,
+                         OutboundKind.DNS):
+        return _test_result(
+            status="healthy",
+            detail="این خروجی اعتبارنامه ندارد؛ چیزی برای احراز هویت نیست.")
+    if outbound.kind in PPP_CLIENT_KINDS or outbound.kind in (
+            OutboundKind.OPENVPN, OutboundKind.SSH,
+            OutboundKind.SOFTETHER_NATIVE):
         # A TCP/UDP port probe is not a VPN test.  Establish the real isolated
         # provider domain together with all currently stored domains, collect
         # tunnel/interface/session health, then restore the exact persisted set.
@@ -1419,8 +1549,24 @@ async def _test_outbound(runtime, outbound: Outbound) -> dict[str, Any]:
                          if item["outbound"] == probe_outbound.name), None)
             if not view or not view.get("ready"):
                 raise CoreError("provider tunnel health check did not stay ready")
-            diagnostics = await asyncio.to_thread(
-                policy.measure_ppp, domain, probe_outbound)
+            if outbound.kind in PPP_CLIENT_KINDS:
+                diagnostics = await asyncio.to_thread(
+                    policy.measure_ppp, domain, probe_outbound)
+            else:
+                # help-batch2: the disposable domain's loopback SOCKS
+                # gateway only answers after the real tunnel/session is
+                # authenticated — a request through it proves auth.
+                from app.cores.outbounds.auth_probe import (
+                    DEFAULT_PROBE_URL, socks5_http_probe)
+                probe_url = str(
+                    outbound.settings.get("test_url") or "").strip()
+                if probe_url.startswith("https://"):
+                    probe_url = DEFAULT_PROBE_URL
+                rtt = await asyncio.to_thread(
+                    socks5_http_probe, int(domain.proxy_port),
+                    probe_url or DEFAULT_PROBE_URL)
+                diagnostics = {"selected_rtt_ms": rtt,
+                               "probe_url": probe_url or DEFAULT_PROBE_URL}
         except Exception as exc:  # noqa: BLE001 - result is returned after rollback
             error = exc
         rollback_error: Exception | None = None
@@ -1482,55 +1628,59 @@ async def _test_outbound(runtime, outbound: Outbound) -> dict[str, Any]:
         return _test_result(
             status="healthy",
             rtt_ms=float(diagnostics["selected_rtt_ms"]),
+            auth_proven=True,
+            detail="اتصال واقعی از داخل تونل برقرار شد؛ احراز هویت ثابت شد.",
         )
 
-    settings = outbound.settings
-    if outbound.kind is OutboundKind.OPENVPN:
-        server, port, transport = _openvpn_endpoint(settings)
-    else:
-        server, port = settings.get("server"), settings.get("server_port")
-        transport = str(settings.get("network") or "tcp").lower()
-    try:
-        server = str(server).strip()
-        port = int(port)
-    except (TypeError, ValueError):
-        return _test_result(
-            status="unhealthy",
-            error=f"invalid server/server_port: {server!r}:{port!r}")
-    if not server or not 1 <= port <= 65535:
-        return _test_result(
-            status="unhealthy",
-            error=f"invalid server/server_port: {server!r}:{port!r}")
+    # help-batch2: every remaining upstream kind (socks/http/vless/vmess/
+    # trojan/shadowsocks/wireguard/hysteria2/tuic/anytls/naive/snell and
+    # direct) is proven by a REAL request through a throwaway sing-box
+    # carrying exactly this outbound. Wrong credentials => red.
+    from app.cores.outbounds.auth_probe import (
+        AuthProbeError, probe_native_outbound, singbox_binary)
 
-    udp = outbound.kind in {
-        OutboundKind.HYSTERIA2, OutboundKind.TUIC, OutboundKind.WIREGUARD,
-    } or (outbound.kind is OutboundKind.OPENVPN and transport.startswith("udp"))
-    if udp:
+    binary = singbox_binary(runtime)
+    if not binary:
+        return _test_result(
+            status="unhealthy",
+            error="sing-box binary is not installed, so authentication "
+                  "cannot be proven — install the sing-box core first")
+    native = None
+    if outbound.kind is OutboundKind.SSH:
+        st = outbound.settings
+        native = {"type": "ssh", "tag": outbound.name,
+                  "server": st.get("server"),
+                  "server_port": int(st.get("server_port") or 22),
+                  "user": st.get("username") or st.get("user") or ""}
+        if st.get("password"):
+            native["password"] = st["password"]
+        if st.get("private_key"):
+            native["private_key"] = st["private_key"]
+    else:
         try:
-            latency, _detail = await _udp_outbound_preflight(server, port)
-        except Exception as exc:  # noqa: BLE001 - preflight failure is the answer
-            message = str(exc).strip() or "UDP endpoint preflight failed"
+            driver = runtime.core_manager.get("sing-box")
+            native, gap = driver._outbound_to_native(outbound)  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
             return _test_result(
                 status="unhealthy",
-                error=f"{type(exc).__name__}: {message}")
-        return _test_result(status="healthy", rtt_ms=latency)
-
-    started = time.monotonic()
+                error=f"cannot translate outbound for auth test: {exc}")
+        if gap is not None or native is None:
+            reason = gap.reason if gap is not None else "not representable"
+            return _test_result(status="unhealthy", error=reason)
+    probe_url = str(outbound.settings.get("test_url") or "").strip()
     try:
-        _reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(server, port), timeout=6)
-    except Exception as exc:  # noqa: BLE001 - dial failure IS the answer
-        message = str(exc).strip() or f"TCP connection to {server}:{port} failed"
-        return _test_result(
-            status="unhealthy",
-            error=f"{type(exc).__name__}: {message}")
-    latency = round((time.monotonic() - started) * 1000, 1)
-    writer.close()
-    try:
-        await writer.wait_closed()
-    except Exception:  # noqa: BLE001, S110 - close is best-effort cleanup
-        pass
-    return _test_result(status="healthy", rtt_ms=latency)
+        rtt = await asyncio.to_thread(
+            probe_native_outbound, binary, native,
+            tag=outbound.name, probe_url=probe_url)
+    except AuthProbeError as exc:
+        message = str(exc)
+        for key, value in outbound.settings.items():
+            if is_secret_setting(key) and value not in (None, ""):
+                message = message.replace(str(value), "<redacted>")
+        return _test_result(status="unhealthy", error=message[:400])
+    return _test_result(
+        status="healthy", rtt_ms=rtt, auth_proven=True,
+        detail="درخواست واقعی از داخل خروجی رد شد؛ احراز هویت ثابت شد.")
 
 
 @zagros_admin_router.post("/outbounds/test")
@@ -1760,10 +1910,85 @@ async def monitoring_ip_activity(page: int = 1, page_size: int = 100,
         user_id=user_id)
 
 
+class MonitoringActionBody(BaseModel):
+    user_id: int
+    ip: str = Field(min_length=3, max_length=45)
+    minutes: int = Field(default=60, ge=1, le=60 * 24 * 365)
+
+
+@zagros_admin_router.post("/monitoring/disconnect")
+async def monitoring_disconnect(body: MonitoringActionBody, request: Request,
+                                runtime=Depends(get_runtime)):
+    """help-batch2: drop live connections from this IP (no ban)."""
+    from app.platform.ip_limits import disconnect_ip
+    try:
+        result = await disconnect_ip(runtime, ip=body.ip)
+    except ValueError as exc:
+        raise HTTPException(422, f"invalid IP: {exc}") from exc
+    _audit(runtime, "monitoring.disconnect", body.ip, request=request)
+    return {"ok": True, **result}
+
+
+@zagros_admin_router.post("/monitoring/block")
+async def monitoring_block(body: MonitoringActionBody, request: Request,
+                           runtime=Depends(get_runtime)):
+    """help-batch2: block (user, IP) — ban + firewall + node push + kick."""
+    from app.platform.ip_limits import manual_ban
+    try:
+        result = await manual_ban(runtime, user_id=body.user_id, ip=body.ip,
+                                  minutes=body.minutes)
+    except ValueError as exc:
+        raise HTTPException(422, f"invalid IP: {exc}") from exc
+    _audit(runtime, "monitoring.block", body.ip, request=request)
+    return {"ok": True, **result}
+
+
+@zagros_admin_router.post("/monitoring/unblock")
+async def monitoring_unblock(body: MonitoringActionBody, request: Request,
+                             runtime=Depends(get_runtime)):
+    from app.platform.ip_limits import manual_unban
+    try:
+        result = await manual_unban(runtime, user_id=body.user_id, ip=body.ip)
+    except ValueError as exc:
+        raise HTTPException(422, f"invalid IP: {exc}") from exc
+    _audit(runtime, "monitoring.unblock", body.ip, request=request)
+    return {"ok": True, **result}
+
+
 @zagros_admin_router.get("/statistics/overview")
-async def statistics_overview(runtime=Depends(get_runtime)):
-    from app.platform.statistics import overview
+async def statistics_overview(range: str | None = None,
+                              start: str | None = None,
+                              end: str | None = None,
+                              runtime=Depends(get_runtime)):
+    # help-batch2: the range now drives cards + by-core/by-node tables
+    # too, not only the history chart. No range = lifetime (old contract).
+    from app.platform.statistics import overview, range_spec
+    if range:
+        try:
+            spec = range_spec(range, start, end)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return await asyncio.to_thread(overview, runtime, spec)
     return await asyncio.to_thread(overview, runtime)
+
+
+@zagros_admin_router.get("/statistics/export")
+async def statistics_export(range: str = "day", start: str | None = None,
+                            end: str | None = None,
+                            runtime=Depends(get_runtime)):
+    """help-batch2: CSV file export (history + by-core + by-node)."""
+    from fastapi.responses import Response
+
+    from app.platform.statistics import export_csv, range_spec
+    try:
+        spec = range_spec(range, start, end)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    content = await asyncio.to_thread(export_csv, runtime, spec)
+    return Response(
+        content=content, media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition":
+                 f'attachment; filename="zagros-statistics-{range}.csv"'})
 
 
 @zagros_admin_router.get("/statistics/traffic-history")
@@ -1783,6 +2008,8 @@ async def statistics_traffic_history(range: str = "day",
 async def statistics_user_overview(username: str,
                                    runtime=Depends(get_runtime)):
     from app.platform.statistics import user_overview
+    # §1 H1: per-user statistics are owner-scoped like everything else.
+    _platform_user_or_404(runtime, username, detail="user not found")
     result = await asyncio.to_thread(user_overview, runtime, username)
     if result is None:
         raise HTTPException(404, "user not found")
@@ -1799,6 +2026,8 @@ async def statistics_user_traffic(username: str, range: str = "day",
         spec = range_spec(range, start, end)
     except (TypeError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
+    # §1 H1: per-user statistics are owner-scoped like everything else.
+    _platform_user_or_404(runtime, username, detail="user not found")
     user = await asyncio.to_thread(user_overview, runtime, username)
     if user is None:
         raise HTTPException(404, "user not found")
@@ -1925,14 +2154,175 @@ def _data_dir(runtime) -> str:
     return "/var/lib/zagros"
 
 
+
+# --------------------------------------------------------------------- #
+# certificate usage — safety batch: a certificate that an inbound, the
+# panel listener or the subscription listener still points at must NOT
+# be deletable out from under them. Usage is detected from every place
+# a reference can live:
+#   * studio inbound documents (certificate_ref by name, a file path,
+#     or the inline PEM copy the wizard resolves a ref into);
+#   * panel network settings (desired + applied) and the live uvicorn
+#     TLS env paths;
+#   * portal/subscription listener settings.
+# --------------------------------------------------------------------- #
+
+def _cert_needles(runtime, cert) -> dict:
+    from pathlib import Path as _P
+
+    cert_path = _P(cert.path)
+    pem = ""
+    try:
+        pem = "".join(cert_path.read_text().split())
+    except OSError:
+        pass
+    return {
+        "name": cert.name,
+        "id": cert.id,
+        "paths": {str(cert_path), str(cert_path.parent),
+                  str(cert_path.parent / "key.pem")},
+        "pem": pem,
+    }
+
+
+def _string_uses_cert(value: str, needles: dict, *, key: str = "") -> bool:
+    if key == "certificate_ref" and value == needles["name"]:
+        return True
+    if value in (needles["id"],) or any(
+            path and path in value for path in needles["paths"]):
+        return True
+    # inline PEM copy (wizard resolves certificate_ref into PEM content)
+    if needles["pem"] and "BEGIN CERTIFICATE" in value:
+        return needles["pem"] in "".join(value.split())
+    return False
+
+
+def _walk_uses_cert(node, needles: dict, key: str = "") -> bool:
+    if isinstance(node, str):
+        return _string_uses_cert(node, needles, key=key)
+    if isinstance(node, dict):
+        return any(_walk_uses_cert(v, needles, key=str(k))
+                   for k, v in node.items())
+    if isinstance(node, (list, tuple)):
+        return any(_walk_uses_cert(v, needles) for v in node)
+    return False
+
+
+async def _all_certificate_usages(runtime, certs) -> dict:
+    """{cert name: [usage, ...]} for the given managed certificates."""
+    usages: dict[str, list] = {c.name: [] for c in certs}
+    if not certs:
+        return usages
+    needles = {c.name: _cert_needles(runtime, c) for c in certs}
+    by_ref = {}
+    for c in certs:
+        by_ref[c.name] = c.name
+        if c.id:
+            by_ref[c.id] = c.name
+
+    def _add(name, usage):
+        if name in usages and usage not in usages[name]:
+            usages[name].append(usage)
+
+    # panel network settings (desired + applied baseline)
+    for kv_key in (_PANEL_NETWORK_KEY, _PANEL_NETWORK_APPLIED_KEY):
+        try:
+            raw = await runtime.kv.get_value(kv_key)
+        except Exception:  # noqa: BLE001 — usage scan must not 500 the list
+            raw = None
+        ref = (raw or {}).get("tls_certificate_id") if isinstance(raw, dict) else None
+        if ref and str(ref) in by_ref:
+            _add(by_ref[str(ref)], {
+                "type": "panel",
+                "label": "تنظیمات شبکهٔ پنل (TLS پنل)"})
+    # live panel TLS env paths
+    try:
+        import config as _config
+        from pathlib import Path as _P
+
+        for attr in ("UVICORN_SSL_CERTFILE", "UVICORN_SSL_KEYFILE"):
+            configured = str(getattr(_config, attr, "") or "")
+            if not configured:
+                continue
+            for c in certs:
+                if configured in needles[c.name]["paths"] or \
+                        str(_P(configured).resolve()) in needles[c.name]["paths"]:
+                    _add(c.name, {"type": "panel",
+                                  "label": "شنوندهٔ فعلی پنل (TLS)"})
+    except Exception:  # noqa: BLE001
+        pass
+    # subscription/portal listener
+    try:
+        settings = await runtime.portal_settings.get_portal_settings()
+        ref = getattr(settings, "tls_certificate_id", None)
+        if ref and str(ref) in by_ref:
+            _add(by_ref[str(ref)], {
+                "type": "subscription",
+                "label": "شنوندهٔ اشتراک (TLS صفحهٔ اشتراک)"})
+    except Exception:  # noqa: BLE001
+        pass
+    # studio inbound documents, every installed core
+    try:
+        core_ids = list(runtime.core_manager.list_cores())
+    except Exception:  # noqa: BLE001
+        core_ids = []
+    for core_id in core_ids:
+        try:
+            doc = await runtime.studio_store.get_document(core_id)
+        except Exception:  # noqa: BLE001
+            doc = None
+        if not isinstance(doc, dict):
+            continue
+        inbounds = doc.get("inbounds")
+        entries = inbounds if isinstance(inbounds, list) else [doc]
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            tag = str(entry.get("tag") or entry.get("name") or "—")
+            for c in certs:
+                if _walk_uses_cert(entry, needles[c.name]):
+                    _add(c.name, {
+                        "type": "inbound", "core_id": core_id, "tag": tag,
+                        "label": f"ایندباند «{tag}» در هستهٔ {core_id}"})
+    return usages
+
+
+async def _certificate_usages_or_block(runtime, ident: str) -> list:
+    """Usages for one certificate addressed by name or inventory id."""
+    certs = certificates.scan(_data_dir(runtime), managed_only=True)
+    managed_name = ident[len("certs/"):] if ident.startswith("certs/") else ident
+    managed_name = managed_name.split("/")[0]
+    target = [c for c in certs
+              if c.name == managed_name or c.id == ident]
+    if not target:
+        return []
+    usages = await _all_certificate_usages(runtime, target)
+    return usages.get(target[0].name, [])
+
+
+def _cert_in_use_error(name: str, usages: list) -> HTTPException:
+    labels = "؛ ".join(u["label"] for u in usages)
+    return HTTPException(409, {
+        "code": "certificate_in_use",
+        "message": f"گواهی «{name}» هنوز در حال استفاده است و حذف نمی‌شود: "
+                   f"{labels}. اول آن را از این موارد بردارید.",
+        "usages": usages,
+    })
+
+
 @zagros_admin_router.get("/certificates")
 async def certificates_list(runtime=Depends(get_runtime)):
     from app.platform import acme
 
-    return {"certificates": [c.model_dump(mode="json")
-                             for c in certificates.scan(_data_dir(runtime),
-                                                        managed_only=True)],
-            "acme": acme.acme_available()}
+    certs = certificates.scan(_data_dir(runtime), managed_only=True)
+    usages = await _all_certificate_usages(runtime, certs)
+    rows = []
+    for c in certs:
+        row = c.model_dump(mode="json")
+        row["usages"] = usages.get(c.name, [])
+        row["in_use"] = bool(row["usages"])
+        rows.append(row)
+    return {"certificates": rows, "acme": acme.acme_available()}
 
 
 class AcmeIssueBody(BaseModel):
@@ -1999,6 +2389,9 @@ async def certificates_acme_remove(domain: str, runtime=Depends(get_runtime)):
     cleanup best-effort and reported."""
     from app.platform import acme
 
+    usages = await _certificate_usages_or_block(runtime, domain)
+    if usages:
+        raise _cert_in_use_error(domain, usages)
     try:
         return await asyncio.to_thread(acme.remove_acme, _data_dir(runtime), domain)
     except acme.ACMEError as exc:
@@ -2066,6 +2459,9 @@ async def certificates_remove(ident: str, runtime=Depends(get_runtime)):
                 409, f"'{managed_name}' is ACME-managed — delete it via the "
                      f"ACME endpoint (DELETE /api/zagros/certificates/acme/"
                      f"{managed_name}) so provider cleanup runs and is reported")
+    usages = await _certificate_usages_or_block(runtime, ident)
+    if usages:
+        raise _cert_in_use_error(managed_name.split("/")[0], usages)
     try:
         certificates.remove(_data_dir(runtime), ident)
     except FileNotFoundError as exc:
@@ -2099,6 +2495,57 @@ class NativeNodePairBody(PairBody):
 
 class NativeNodeLifecycleBody(LifecycleBody):
     pass
+
+
+def _require_sudo_admin() -> None:
+    """Minting node credentials is a sudo act.
+
+    The permission matrix already gates the nodes section (edit level)
+    for non-sudo admins; creating a node or (re)issuing its one-time
+    registration token additionally requires sudo, like the Rebecca
+    Services mutations. The router guard has always resolved the caller
+    into ``_current_admin`` by the time a handler runs.
+    """
+    from app.platform.routers import _current_admin
+
+    admin = _current_admin.get()
+    if admin is None or not getattr(admin, "is_sudo", False):
+        raise HTTPException(403, "You're not allowed")
+
+
+async def _request_base(runtime, request) -> str:
+    """The panel base for generated node commands.
+
+    The portal's configured public base URL wins; the address the
+    operator is actually using is the fallback. Empty when neither is
+    known.
+    """
+    base = ""
+    try:
+        settings = (await runtime.portal_settings.get_portal_settings()).normalize()
+        base = (settings.public_base_url() or "").rstrip("/")
+    except Exception:  # noqa: BLE001 — fall back to the address in use
+        base = ""
+    if not base and request is not None:
+        base = f"{request.url.scheme}://{request.url.netloc}"
+    return base
+
+
+async def _with_bootstrap(runtime, request, installer):
+    """Attach the short panel-served bootstrap command to an installer.
+
+    The long command stays canonical; the bootstrap is the same token and
+    the same installer, fetched from this panel as a ready script:
+    ``curl -fsSL <panel>/node-bootstrap/<token> | sudo bash``.
+    """
+    token = installer.registration_token
+    if not token:
+        return installer
+    base = await _request_base(runtime, request)
+    if base:
+        installer.bootstrap_command = (
+            f"curl -fsSL {base}/node-bootstrap/{token} | sudo bash")
+    return installer
 
 
 def _node_http_error(exc: Exception) -> HTTPException:
@@ -2142,10 +2589,25 @@ def _core_account_view(entry: dict) -> dict:
     }
 
 
-def _platform_user_or_404(runtime, username: str):
+def _platform_user_or_404(runtime, username: str,
+                          detail: str = "user has no platform identity"):
     user = runtime.users.get_user_by_username(username)
     if user is None:
-        raise HTTPException(404, "user has no platform identity")
+        raise HTTPException(404, detail)
+    # Bug hunt §1 C1: the core-credentials handlers built on this lookup
+    # expose private keys/passwords, so a non-sudo admin may only reach
+    # their OWN users (same scoping as the dashboard snapshot). A foreign
+    # user answers 404, exactly like a missing one — no existence leak.
+    # §1 H1 reuses the same gate for the per-user statistics handlers.
+    from app.platform import provisioning
+    from app.platform.routers import _current_admin
+
+    admin = _current_admin.get()
+    if admin is not None and not getattr(admin, "is_sudo", True):
+        # §1.4.2: platform admin_id vs legacy caller id are different
+        # id spaces — resolve ownership by username.
+        if not provisioning.caller_owns_platform_user(runtime, admin, user):
+            raise HTTPException(404, detail)
     return user
 
 
@@ -2248,17 +2710,23 @@ async def user_core_credential_adtag(username: str, body: CoreAdTagBody,
 
 
 @zagros_admin_router.post("/nodes", status_code=201)
-async def nodes_create(body: NativeNodeCreateBody,
+async def nodes_create(body: NativeNodeCreateBody, request: Request,
                        runtime=Depends(get_runtime)):
     """Create a node, issue its one-time token and return the installer command.
 
     The token is returned exactly once; only its SHA-256 (plus a sealed copy
-    the panel needs to finish pairing) is stored.
+    the panel needs to finish pairing) is stored. Minting it is sudo-only
+    (on top of the permission matrix) and audited.
     """
+    _require_sudo_admin()
     try:
-        node, installer = await create_node(runtime, body)
+        node, installer = await create_node(
+            runtime, body, base_url=await _request_base(runtime, request))
     except Exception as exc:  # noqa: BLE001 — mapped below
         raise _node_http_error(exc) from exc
+    _audit(runtime, "nodes.create", target=body.name,
+           detail={"node_id": node.id}, request=request)
+    installer = await _with_bootstrap(runtime, request, installer)
     return {"node": node.model_dump(mode="json"),
             "installer": installer.model_dump(mode="json")}
 
@@ -2288,13 +2756,34 @@ async def nodes_update(node_id: int, body: NodeUpdateBody,
 
 @zagros_admin_router.get("/nodes/{node_id}/installer-command")
 async def nodes_installer_command(node_id: int, rotate: bool = False,
+                                  request: Request = None,
                                   runtime=Depends(get_runtime)):
-    """Show the installer command (``?rotate=true`` issues a fresh token)."""
+    """Show the installer command (``?rotate=true`` issues a fresh token).
+
+    The response carries the live one-time token, so — like creating the
+    node — it is sudo-only; a rotation is audited as a fresh mint.
+    """
+    _require_sudo_admin()
     try:
-        installer = await installer_command(runtime, node_id, rotate=rotate)
+        installer = await installer_command(
+            runtime, node_id, rotate=rotate,
+            base_url=await _request_base(runtime, request))
     except Exception as exc:  # noqa: BLE001
         raise _node_http_error(exc) from exc
+    if rotate:
+        _audit(runtime, "nodes.token_rotated", target=str(node_id),
+               request=request)
+    installer = await _with_bootstrap(runtime, request, installer)
     return installer.model_dump(mode="json")
+
+
+@zagros_admin_router.get("/nodes/{node_id}/pairing-status")
+async def nodes_pairing_status(node_id: int, runtime=Depends(get_runtime)):
+    """Live pairing verdict in plain Persian (read-only probe)."""
+    try:
+        return (await pairing_status(runtime, node_id)).model_dump(mode="json")
+    except Exception as exc:  # noqa: BLE001
+        raise _node_http_error(exc) from exc
 
 
 @zagros_admin_router.post("/nodes/{node_id}/discover")
@@ -2312,6 +2801,7 @@ async def nodes_discover(node_id: int, runtime=Depends(get_runtime)):
 
 @zagros_admin_router.post("/nodes/{node_id}/pair")
 async def nodes_pair(node_id: int, body: NativeNodePairBody,
+                     request: Request = None,
                      runtime=Depends(get_runtime)):
     """Pin the node's certificate and exchange the signing key.
 
@@ -2327,9 +2817,14 @@ async def nodes_pair(node_id: int, body: NativeNodePairBody,
             registration_token=(body.registration_token.get_secret_value()
                                 if body.registration_token else None),
             node_id_hint=body.node_id,
+            # This endpoint is the human verification step: the caller
+            # compared the fingerprint with the installer's printout.
+            operator_confirmed=True,
         )
     except Exception as exc:  # noqa: BLE001
         raise _node_http_error(exc) from exc
+    _audit(runtime, "nodes.paired", target=str(node_id),
+           detail={"via": "manual"}, request=request)
     return node.model_dump(mode="json")
 
 
@@ -2436,14 +2931,17 @@ async def nodes_core_logs(node_id: int, core_id: str, tail: int = 200,
 
 
 @zagros_admin_router.post("/nodes/{node_id}/sync")
-async def nodes_sync(node_id: int, runtime=Depends(get_runtime)):
+async def nodes_sync(node_id: int, force: bool = False,
+                     runtime=Depends(get_runtime)):
     """Push the master's inbound configuration to the node and bind hosts.
 
     After a successful sync a client configuration whose address points at
-    the node's IP is served by the node itself.
+    the node's IP is served by the node itself. Node-side listener edits
+    are preserved and reported in the result notes; ``force=true`` makes
+    the master document overwrite them (also reported).
     """
     try:
-        result = await sync_node(runtime, node_id)
+        result = await sync_node(runtime, node_id, force=force)
     except Exception as exc:  # noqa: BLE001
         raise _node_http_error(exc) from exc
     return result.model_dump(mode="json")
@@ -2484,12 +2982,19 @@ async def users_online_states(runtime=Depends(get_runtime)):
     * ``counts`` — the three buckets tallied, so an aggregate display
       (the Overview "Online now" tile) can never disagree with the dots.
     """
-    window = 90.0
+    window = float(ONLINE_WINDOW_SECONDS)
     try:
         snapshot = (await runtime.kv.get_value("online.last_collect")) or {}
     except Exception:  # noqa: BLE001
         snapshot = {}
-    online_ids = set(snapshot.get("online_user_ids") or [])
+    # Stale snapshot (collect stalled >2 cycles): its ids are no longer
+    # presence evidence — decay to the online_at window like everywhere.
+    import time as _time
+    _snap_ts = snapshot.get("ts")
+    _snap_fresh = _snap_ts is None or \
+        _time.time() - float(_snap_ts) <= 2 * window
+    online_ids = set(snapshot.get("online_user_ids") or []) \
+        if _snap_fresh else set()
     failed = list(snapshot.get("failed_cores") or [])
     # snapshots predating the diagnostic field carry no count: treat a
     # missing count as "nothing answered" (honest, never a fake offline)
@@ -2751,17 +3256,39 @@ async def select_subscription_template(body: SubscriptionTemplateSelect,
 
 
 @zagros_admin_router.delete("/subscription/templates/{name}")
-async def delete_subscription_template(name: str, runtime=Depends(get_runtime)):
-    """Delete an uploaded template.
+async def delete_subscription_template(name: str, confirm: bool = False,
+                                       runtime=Depends(get_runtime)):
+    """Delete an uploaded template — explicit confirmation required
+    (``?confirm=true``; safety batch: one stray click used to delete
+    the live subscription page template with no way back).
 
-    Deleting the currently selected one is allowed: the portal serves the
-    built-in page again until another template is chosen.
+    Deleting the currently selected one is allowed once confirmed: the
+    portal serves the built-in page again until another is chosen.
     """
     from app.portal.templates_store import (
         TemplateError, data_dir_for, delete_template, list_templates, safe_name)
 
     try:
         name = safe_name(name)
+    except TemplateError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not confirm:
+        active = None
+        try:
+            settings = await runtime.portal_settings.get_portal_settings()
+            active = settings.subscription_template or None
+        except Exception:  # noqa: BLE001
+            active = None
+        raise HTTPException(400, {
+            "code": "template_delete_confirmation_required",
+            "message": f"حذف قالب «{name}» نیاز به تأیید صریح دارد"
+                       + ("؛ این قالب هم‌اکنون فعال است و با حذفش صفحهٔ "
+                          "پیش‌فرض اشتراک نمایش داده می‌شود."
+                          if active == name else "."),
+            "template": name,
+            "active": active == name,
+        })
+    try:
         deleted = delete_template(data_dir_for(runtime), name)
     except TemplateError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -2865,10 +3392,31 @@ async def _reconcile_panel_network_transaction(runtime) -> dict[str, Any] | None
         # coherent source of truth. Success finalizes it as rollback baseline.
         await runtime.kv.set_value(
             _PANEL_NETWORK_APPLIED_KEY, dict(pending.get("candidate") or {}))
+        if "domain_ssl_state" in pending:
+            await runtime.kv.set_value(
+                _DOMAIN_SSL_KEY, pending.get("domain_ssl_state"))
         await runtime.kv.set_value(_PANEL_NETWORK_PENDING_KEY, None)
     elif status == "failed":
         await runtime.kv.set_value(
             _PANEL_NETWORK_KEY, dict(pending.get("previous") or {}))
+        # One-click domain+SSL also staged portal/subscription URLs; a
+        # rolled-back panel must not leave subscription links pointing at
+        # an HTTPS origin that never came up.
+        portal_previous = pending.get("portal_previous")
+        if isinstance(portal_previous, dict) and portal_previous:
+            try:
+                from app.portal.models import PortalSettings
+
+                restored = PortalSettings.model_validate(
+                    portal_previous).normalize()
+                await runtime.portal_settings.save_portal_settings(restored)
+                try:
+                    await runtime.subscription_listener.apply(restored, runtime)
+                except Exception:  # noqa: BLE001 — shared mode is a no-op
+                    pass
+            except Exception:  # noqa: BLE001 — reconcile must not crash
+                logger.warning("portal rollback after failed network apply "
+                               "did not complete", exc_info=True)
         await runtime.kv.set_value(_PANEL_NETWORK_PENDING_KEY, None)
     return result
 
@@ -2974,6 +3522,94 @@ async def usage_coefficients_put(
             "inbounds": clean_inbounds}
 
 
+# --------------------------------------------------------------------- #
+# Operator alert bot (Telegram, notifications only — NOT sales).
+# Token + admin chat id are entered by the operator in Settings; the
+# token is stored encrypted and never returned/logged/audited.
+# --------------------------------------------------------------------- #
+
+class AlertBotBody(BaseModel):
+    enabled: bool = False
+    chat_id: str = ""
+    # Empty = keep the stored token; clear_token removes it.
+    token: str = ""
+    clear_token: bool = False
+    disk_threshold_pct: int = Field(default=90, ge=50, le=99)
+    cooldown_minutes: int = Field(default=30, ge=1, le=1440)
+    notify_core: bool = True
+    notify_node: bool = True
+    notify_disk: bool = True
+    notify_panel: bool = True
+
+
+@zagros_admin_router.get("/settings/alert-bot")
+async def alert_bot_get(runtime=Depends(get_runtime)):
+    from app.platform import alert_bot
+
+    return alert_bot.public_view(runtime.session_factory, runtime.cipher)
+
+
+@zagros_admin_router.put("/settings/alert-bot")
+async def alert_bot_put(body: AlertBotBody, runtime=Depends(get_runtime),
+                        request: Request = None):
+    from app.platform import alert_bot
+
+    try:
+        chat_id = alert_bot.validate_chat_id(body.chat_id)
+        token = alert_bot.validate_token(body.token) if body.token.strip() else ""
+    except alert_bot.AlertBotError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    cfg = {
+        "enabled": bool(body.enabled),
+        "chat_id": chat_id,
+        "disk_threshold_pct": int(body.disk_threshold_pct),
+        "cooldown_minutes": int(body.cooldown_minutes),
+        "notify_core": bool(body.notify_core),
+        "notify_node": bool(body.notify_node),
+        "notify_disk": bool(body.notify_disk),
+        "notify_panel": bool(body.notify_panel),
+    }
+    alert_bot.save_settings(runtime.session_factory, runtime.cipher, cfg,
+                            token=token or None,
+                            clear_token=bool(body.clear_token))
+    view = alert_bot.public_view(runtime.session_factory, runtime.cipher)
+    _audit(runtime, "alert_bot.update", target="settings",
+           detail={"enabled": view["enabled"],
+                   "token_set": view["token_set"],
+                   "chat_id_set": bool(view["chat_id"]),
+                   "disk_threshold_pct": view["disk_threshold_pct"],
+                   "cooldown_minutes": view["cooldown_minutes"]},
+           request=request)
+    return view
+
+
+class AlertBotTestBody(BaseModel):
+    # Optional pre-save overrides so the operator can test the values
+    # currently in the form; empty fields fall back to the saved ones.
+    token: str = ""
+    chat_id: str = ""
+
+
+@zagros_admin_router.post("/settings/alert-bot/test")
+async def alert_bot_test(body: AlertBotTestBody = AlertBotTestBody(),
+                         runtime=Depends(get_runtime),
+                         request: Request = None):
+    from app.platform import alert_bot
+
+    service = alert_bot.AlertBotService(runtime)
+    try:
+        result = await asyncio.to_thread(
+            service.send_test,
+            token_override=body.token.strip(),
+            chat_override=body.chat_id.strip())
+    except alert_bot.AlertBotError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    _audit(runtime, "alert_bot.test", target="settings",
+           detail={"bot_username": result.get("bot_username") or ""},
+           request=request)
+    return result
+
+
 @zagros_admin_router.get("/settings/panel-network")
 async def panel_network_get(runtime=Depends(get_runtime)):
     await _reconcile_panel_network_transaction(runtime)
@@ -3017,7 +3653,9 @@ async def panel_network_save(body: dict[str, Any], runtime=Depends(get_runtime))
     return {"ok": True, "settings": settings.model_dump(mode="json")}
 
 
-async def _panel_network_apply_locked(body: dict[str, Any], runtime):
+async def _panel_network_apply_locked(body: dict[str, Any], runtime, *,
+                                      portal_previous=None,
+                                      domain_ssl_state=...):
     from app.platform.network_settings import HostNetworkRequest, PanelNetworkSettings
 
     await _reconcile_panel_network_transaction(runtime)
@@ -3049,10 +3687,15 @@ async def _panel_network_apply_locked(body: dict[str, Any], runtime):
     # cannot read. Request failure restores synchronously; host failure is
     # reconciled from its signed-by-filesystem result on status/settings read.
     operation = secrets.token_hex(16)
-    await runtime.kv.set_value(_PANEL_NETWORK_PENDING_KEY, {
+    pending = {
         "operation_id": operation, "previous": previous,
         "candidate": candidate,
-    })
+    }
+    if portal_previous is not None:
+        pending["portal_previous"] = portal_previous
+    if domain_ssl_state is not ...:
+        pending["domain_ssl_state"] = domain_ssl_state
+    await runtime.kv.set_value(_PANEL_NETWORK_PENDING_KEY, pending)
     await runtime.kv.set_value(_PANEL_NETWORK_KEY, candidate)
     try:
         accepted = requester.request(settings, operation_id=operation)
@@ -3083,6 +3726,484 @@ async def panel_network_apply_status(operation_id: str | None = None,
             not operation_id or reconciled.get("operation_id") == operation_id):
         return reconciled
     return HostNetworkRequest().status(operation_id)
+
+
+# --------------------------------------------------------------------- #
+# One-click domain + SSL (Settings → General, Persian card).
+# DNS verify -> port checks -> Let's Encrypt HTTP-01 (existing ACME
+# engine) -> host-agent HTTPS apply + subscription URL update, with
+# the previous HTTP state kept for one-click revert. Staging issuance
+# proves the ACME path and is never applied. See domain_ssl.py.
+# --------------------------------------------------------------------- #
+
+class DomainSSLBody(BaseModel):
+    domain: str
+    email: str | None = None
+    https_port: int = Field(default=443, ge=1, le=65535)
+    staging: bool = False
+    force_reissue: bool = False
+
+
+class DomainSSLCheckBody(BaseModel):
+    domain: str
+    https_port: int = Field(default=443, ge=1, le=65535)
+
+
+class DomainSSLRevertBody(BaseModel):
+    http_port: int | None = Field(default=None, ge=1, le=65535)
+
+
+class DomainSSLRenewBody(BaseModel):
+    domain: str | None = None
+    force: bool = False
+
+
+def _domain_ssl_error(status: int, code: str, message_fa: str,
+                      guidance_fa: str = "", detail: str = "") -> HTTPException:
+    return HTTPException(status, {
+        "code": code, "message": message_fa, "message_fa": message_fa,
+        "guidance_fa": guidance_fa, "detail": detail,
+    })
+
+
+async def _domain_ssl_server_ips(runtime) -> list[str]:
+    """Server public IPs, cached 1 h in KV (detection is an external probe)."""
+    from app.platform import domain_ssl
+
+    try:
+        cached = await runtime.kv.get_value(_DOMAIN_SSL_IPS_KEY)
+    except Exception:  # noqa: BLE001
+        cached = None
+    if isinstance(cached, dict) and cached.get("ips") and \
+            time.time() - float(cached.get("ts") or 0) < 3600:
+        return list(cached["ips"])
+    ips = await asyncio.to_thread(domain_ssl.server_public_ips)
+    if ips:
+        try:
+            await runtime.kv.set_value(
+                _DOMAIN_SSL_IPS_KEY, {"ips": ips, "ts": time.time()})
+        except Exception:  # noqa: BLE001
+            pass
+    return ips
+
+
+async def _domain_ssl_port_conflict_fa(runtime, settings) -> None:
+    """Port-ownership check with a Persian, actionable refusal."""
+    try:
+        await _validate_panel_port_ownership(runtime, settings)
+    except HTTPException as exc:
+        raise _domain_ssl_error(
+            409, "https_port_in_use",
+            f"پورت {settings.port} الان دست یک سرویس دیگر است "
+            f"({exc.detail}). پنل را روی همان پورت نمی‌شود آورد و آن "
+            "سرویس را هم دست نمی‌زنیم. یا آن سرویس را جابه‌جا/متوقف کنید، "
+            "یا پورت HTTPS پنل را عوض کنید (مثلاً 8443) و دوباره تلاش کنید.",
+            detail=str(exc.detail)) from exc
+
+
+def _domain_ssl_cert_entry(runtime, domain: str | None) -> dict | None:
+    if not domain:
+        return None
+    from app.platform import acme
+
+    entry = next((e for e in acme.list_acme(_data_dir(runtime))
+                  if e["domain"] == domain), None)
+    if entry is None:
+        return None
+    return {k: entry.get(k) for k in (
+        "domain", "provider", "email", "issued_at", "renewed_at",
+        "days_left", "expired", "renew_due", "staging")}
+
+
+@zagros_admin_router.get("/settings/domain-ssl")
+async def domain_ssl_status(runtime=Depends(get_runtime)):
+    from app.platform import acme, domain_ssl
+    from app.platform.network_settings import HostNetworkRequest
+
+    await _reconcile_panel_network_transaction(runtime)
+    network = await _panel_network_settings(runtime)
+    state = await runtime.kv.get_value(_DOMAIN_SSL_KEY)
+    state = state if isinstance(state, dict) else None
+    domain = (state or {}).get("domain") or network.domain
+    portal = await runtime.portal_settings.get_portal_settings()
+    return {
+        "enabled": network.scheme == "https",
+        "domain": domain,
+        "https_port": (state or {}).get("https_port") or (
+            network.port if network.scheme == "https" else 443),
+        "public_url": network.public_url() if network.domain else None,
+        "network": network.model_dump(mode="json"),
+        "state": state,
+        "certificate": _domain_ssl_cert_entry(runtime, domain),
+        "acme": acme.acme_available(),
+        "host_agent_ready": HostNetworkRequest().agent_ready(),
+        "port80": domain_ssl.port80_status(),
+        "server_ips": await _domain_ssl_server_ips(runtime),
+        "subscription": {
+            "listener_mode": portal.listener_mode,
+            "base_url": portal.public_base_url(),
+            "follows_panel": portal.listener_mode != "dedicated",
+        },
+        "auto_renew": True,
+        "message_fa": (
+            f"HTTPS فعال است: {network.public_url()}"
+            if network.scheme == "https" and network.domain else
+            "پنل الان روی HTTP است. دامنه را وارد کنید تا با یک کلیک "
+            "گواهی Let's Encrypt گرفته و HTTPS فعال شود."),
+    }
+
+
+@zagros_admin_router.post("/settings/domain-ssl/check-dns")
+async def domain_ssl_check_dns(body: DomainSSLCheckBody,
+                               runtime=Depends(get_runtime)):
+    from app.platform import domain_ssl
+    from app.platform.network_settings import PanelNetworkSettings
+
+    try:
+        domain = domain_ssl.validate_panel_domain(body.domain)
+    except domain_ssl.DomainSSLError as exc:
+        raise _domain_ssl_error(422, exc.code, exc.message_fa,
+                                detail=exc.detail) from exc
+    ips = await _domain_ssl_server_ips(runtime)
+    dns = await asyncio.to_thread(
+        domain_ssl.check_dns, domain, server_ips=ips)
+    network = await _panel_network_settings(runtime)
+    candidate = PanelNetworkSettings(
+        domain=domain, port=body.https_port, scheme="https",
+        bind_address=network.bind_address,
+        tls_certificate_id=f"certs/{domain}/fullchain.pem")
+    port_conflict = None
+    try:
+        await _validate_panel_port_ownership(runtime, candidate)
+    except HTTPException as exc:
+        port_conflict = str(exc.detail)
+    return {**dns, "https_port": body.https_port,
+            "port80": domain_ssl.port80_status(),
+            "https_port_conflict": port_conflict,
+            "https_port_message_fa": (
+                f"پورت {body.https_port} دست سرویس دیگری است "
+                f"({port_conflict})؛ پورت دیگری مثل 8443 انتخاب کنید یا "
+                "آن سرویس را جابه‌جا کنید." if port_conflict else
+                f"پورت {body.https_port} برای HTTPS پنل آزاد است "
+                "(در فایروال سرور هم باید باز باشد).")}
+
+
+async def _domain_ssl_portal_candidate(runtime, *, domain, scheme, port,
+                                       cert_id):
+    """Portal/subscription settings following the panel origin.
+
+    Dedicated subscription listeners own their socket — they are left
+    exactly as configured. Shared/external modes only change the
+    advertised URL (and shared routes ride the panel listener itself).
+    Returns (previous_dict, candidate_or_None)."""
+    portal = await runtime.portal_settings.get_portal_settings()
+    previous = portal.model_dump(mode="json")
+    if portal.listener_mode == "dedicated":
+        return previous, None
+    candidate = portal.model_copy(update={
+        "public_domain": domain,
+        "custom_subdomain": None,
+        "public_scheme": scheme,
+        "public_port": port,
+        "force_https": scheme == "https",
+        "tls_certificate_id": cert_id or portal.tls_certificate_id,
+    }).normalize()
+    return previous, candidate
+
+
+async def _domain_ssl_save_portal(runtime, candidate) -> None:
+    if candidate is None:
+        return
+    await runtime.subscription_listener.apply(candidate, runtime)
+    await runtime.portal_settings.save_portal_settings(candidate)
+
+
+async def _domain_ssl_restore_portal(runtime, previous: dict) -> None:
+    try:
+        from app.portal.models import PortalSettings
+
+        restored = PortalSettings.model_validate(previous).normalize()
+        await _domain_ssl_save_portal(runtime, restored)
+    except Exception:  # noqa: BLE001
+        logger.warning("domain-ssl portal restore failed", exc_info=True)
+
+
+@zagros_admin_router.post("/settings/domain-ssl/enable")
+async def domain_ssl_enable(body: DomainSSLBody, runtime=Depends(get_runtime),
+                            request: Request = None):
+    from app.platform import acme, domain_ssl
+    from app.platform.network_settings import PanelNetworkSettings
+
+    lock = getattr(runtime, "_domain_ssl_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        runtime._domain_ssl_lock = lock
+    if lock.locked():
+        raise _domain_ssl_error(
+            409, "domain_ssl_busy",
+            "یک عملیات دامنه/SSL دیگر در حال انجام است؛ صبر کنید تا تمام شود.")
+    async with lock:
+        try:
+            domain = domain_ssl.validate_panel_domain(body.domain)
+        except domain_ssl.DomainSSLError as exc:
+            raise _domain_ssl_error(422, exc.code, exc.message_fa,
+                                    detail=exc.detail) from exc
+        email = (body.email or "").strip() or None
+        if email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            raise _domain_ssl_error(
+                422, "email_invalid",
+                "ایمیل معتبر نیست؛ یا خالی بگذارید یا یک ایمیل درست وارد "
+                "کنید (برای هشدار انقضای گواهی استفاده می‌شود).")
+        if body.https_port == 80:
+            raise _domain_ssl_error(
+                422, "https_port_80",
+                "پورت HTTPS نمی‌تواند 80 باشد؛ پورت 80 برای صدور و تمدید "
+                "گواهی لازم است. 443 یا 8443 را انتخاب کنید.")
+        await _reconcile_panel_network_transaction(runtime)
+        if await runtime.kv.get_value(_PANEL_NETWORK_PENDING_KEY):
+            raise _domain_ssl_error(
+                409, "network_apply_pending",
+                "یک تغییر شبکهٔ قبلی هنوز در حال اعمال است؛ چند لحظه صبر "
+                "کنید و دوباره تلاش کنید.")
+
+        # 1) DNS must point here BEFORE any issuance attempt.
+        ips = await _domain_ssl_server_ips(runtime)
+        dns = await asyncio.to_thread(
+            domain_ssl.check_dns, domain, server_ips=ips)
+        if not dns["ok"]:
+            raise _domain_ssl_error(422, dns["code"], dns["message_fa"],
+                                    dns.get("guidance_fa", ""))
+
+        network = await _panel_network_settings(runtime)
+        if (not body.staging and not body.force_reissue
+                and network.scheme == "https" and network.domain == domain
+                and network.port == body.https_port):
+            entry = _domain_ssl_cert_entry(runtime, domain)
+            if entry and not entry.get("expired") and not entry.get("staging"):
+                return {
+                    "ok": True, "staging": False, "applied": False,
+                    "already_enabled": True, "domain": domain, "dns": dns,
+                    "certificate": entry,
+                    "public_url": network.public_url(),
+                    "message_fa": f"HTTPS برای «{domain}» همین حالا فعال "
+                                  f"است: {network.public_url()} — کاری "
+                                  "لازم نیست؛ تمدید گواهی خودکار است.",
+                }
+        cert_id = f"certs/{domain}/fullchain.pem"
+        candidate = PanelNetworkSettings(
+            domain=domain, port=body.https_port, scheme="https",
+            bind_address=network.bind_address,
+            trusted_proxies=list(network.trusted_proxies),
+            hsts=False, redirect_http_to_https=False,
+            tls_certificate_id=cert_id)
+
+        # 2) HTTPS port must be free (never evict a core) — checked
+        #    before issuance so a conflict wastes no CA rate limit.
+        await _domain_ssl_port_conflict_fa(runtime, candidate)
+
+        # 3) Reuse a valid production cert; otherwise issue for real.
+        existing = next(
+            (c for c in certificates.scan(_data_dir(runtime),
+                                          managed_only=True)
+             if c.name == domain), None)
+        sidecar = acme._read_sidecar(_data_dir(runtime), domain)
+        reusable = bool(
+            existing and not body.staging and not body.force_reissue
+            and sidecar and not sidecar.get("staging")
+            and not existing.expired and existing.has_key
+            and existing.days_left > 7
+            and certificates.certificate_covers(existing.path, domain))
+        issued = None
+        if not reusable:
+            port80 = domain_ssl.port80_status()
+            if not port80["free"]:
+                raise _domain_ssl_error(
+                    409, "port80_busy", port80["message_fa"],
+                    detail=port80.get("detail", ""))
+            try:
+                issued = await asyncio.to_thread(
+                    acme.issue, _data_dir(runtime), domain, email=email,
+                    force=bool(body.force_reissue or sidecar),
+                    staging=bool(body.staging))
+            except acme.ACMEError as exc:
+                raise _domain_ssl_error(
+                    422, "acme_issue_failed",
+                    domain_ssl.persian_acme_error(str(exc)),
+                    detail=str(exc)) from exc
+
+        if body.staging:
+            _audit(runtime, "domain_ssl.staging_issue", target=domain,
+                   detail={"https_port": body.https_port}, request=request)
+            return {
+                "ok": True, "staging": True, "applied": False,
+                "domain": domain, "dns": dns,
+                "certificate": _domain_ssl_cert_entry(runtime, domain),
+                "message_fa": "صدور آزمایشی (Staging) موفق بود: DNS، پورت "
+                              "80 و مسیر صدور گواهی درست کار می‌کنند. "
+                              "گواهی آزمایشی را مرورگرها قبول ندارند، پس "
+                              "HTTPS فعال نشد و پنل روی HTTP ماند. حالا "
+                              "بدون گزینهٔ آزمایشی دوباره بزنید تا گواهی "
+                              "واقعی صادر و HTTPS فعال شود.",
+            }
+
+        # 4) Subscription URLs follow the panel, then the host agent
+        #    applies HTTPS atomically (health-check + rollback). Any
+        #    failure restores portal + leaves the panel on HTTP.
+        portal_previous, portal_candidate = \
+            await _domain_ssl_portal_candidate(
+                runtime, domain=domain, scheme="https",
+                port=body.https_port, cert_id=cert_id)
+        prior_state = await runtime.kv.get_value(_DOMAIN_SSL_KEY)
+        prior_state = prior_state if isinstance(prior_state, dict) else {}
+        if network.scheme == "http":
+            previous_network = network.model_dump(mode="json")
+        elif isinstance(prior_state.get("previous_network"), dict):
+            previous_network = prior_state["previous_network"]
+        else:
+            previous_network = {
+                **network.model_dump(mode="json"), "scheme": "http",
+                "port": 8000, "hsts": False,
+                "redirect_http_to_https": False, "tls_certificate_id": None,
+            }
+        state = {
+            "domain": domain, "email": email,
+            "https_port": body.https_port,
+            "enabled_at": datetime.now(timezone.utc).isoformat(),
+            "previous_network": previous_network,
+            "previous_portal": portal_previous,
+            "cert_id": cert_id, "auto_renew": True,
+        }
+        await _domain_ssl_save_portal(runtime, portal_candidate)
+        try:
+            accepted = await _panel_network_apply_locked(
+                candidate.model_dump(mode="json"), runtime,
+                portal_previous=portal_previous, domain_ssl_state=state)
+        except HTTPException as exc:
+            await _domain_ssl_restore_portal(runtime, portal_previous)
+            if exc.status_code == 503:
+                raise _domain_ssl_error(
+                    503, "host_agent_missing",
+                    "گواهی صادر شد، ولی عامل میزبان (host agent) نصب نیست "
+                    "تا HTTPS را اعمال کند؛ پنل روی HTTP ماند. نصب را با "
+                    "نصب‌کنندهٔ رسمی کامل کنید و دوباره بزنید (گواهی "
+                    "صادرشده دوباره استفاده می‌شود).",
+                    detail=str(exc.detail)) from exc
+            raise
+        _audit(runtime, "domain_ssl.enable", target=domain,
+               detail={"https_port": body.https_port,
+                       "reused_certificate": reusable,
+                       "operation_id": accepted.get("operation_id")},
+               request=request)
+        return {
+            "ok": True, "staging": False, "applied": True,
+            "domain": domain, "dns": dns,
+            "reused_certificate": reusable,
+            "certificate": _domain_ssl_cert_entry(runtime, domain),
+            "operation_id": accepted.get("operation_id"),
+            "public_url": candidate.public_url(),
+            "message_fa": f"گواهی صادر شد و HTTPS در حال فعال‌شدن است: "
+                          f"{candidate.public_url()} — چند ثانیه دیگر "
+                          "پنل با همین آدرس امن باز می‌شود. تمدید گواهی "
+                          "خودکار است. اگر باز نشد، پنل خودکار به HTTP "
+                          "قبلی برمی‌گردد.",
+        }
+
+
+@zagros_admin_router.post("/settings/domain-ssl/revert")
+async def domain_ssl_revert(body: DomainSSLRevertBody = DomainSSLRevertBody(),
+                            runtime=Depends(get_runtime),
+                            request: Request = None):
+    from app.platform.network_settings import PanelNetworkSettings
+
+    await _reconcile_panel_network_transaction(runtime)
+    if await runtime.kv.get_value(_PANEL_NETWORK_PENDING_KEY):
+        raise _domain_ssl_error(
+            409, "network_apply_pending",
+            "یک تغییر شبکه در حال اعمال است؛ صبر کنید تا تمام شود.")
+    network = await _panel_network_settings(runtime)
+    state = await runtime.kv.get_value(_DOMAIN_SSL_KEY)
+    state = state if isinstance(state, dict) else {}
+    if network.scheme != "https" and not state:
+        raise _domain_ssl_error(
+            409, "already_http",
+            "پنل همین حالا روی HTTP است؛ چیزی برای برگرداندن نیست.")
+    previous = state.get("previous_network")
+    if isinstance(previous, dict) and previous.get("scheme") == "http" \
+            and not body.http_port:
+        target = PanelNetworkSettings.model_validate(previous)
+    else:
+        target = PanelNetworkSettings(
+            domain=network.domain, port=body.http_port or 8000,
+            scheme="http", bind_address=network.bind_address,
+            trusted_proxies=list(network.trusted_proxies))
+    await _domain_ssl_port_conflict_fa(runtime, target)
+    portal_previous, portal_candidate = \
+        await _domain_ssl_portal_candidate(
+            runtime, domain=target.domain, scheme=target.scheme,
+            port=target.port, cert_id=target.tls_certificate_id)
+    await _domain_ssl_save_portal(runtime, portal_candidate)
+    try:
+        accepted = await _panel_network_apply_locked(
+            target.model_dump(mode="json"), runtime,
+            portal_previous=portal_previous, domain_ssl_state=None)
+    except HTTPException:
+        await _domain_ssl_restore_portal(runtime, portal_previous)
+        raise
+    _audit(runtime, "domain_ssl.revert",
+           target=str(network.domain or ""),
+           detail={"http_port": target.port,
+                   "operation_id": accepted.get("operation_id")},
+           request=request)
+    return {
+        "ok": True, "applied": True,
+        "operation_id": accepted.get("operation_id"),
+        "public_url": target.public_url(),
+        "message_fa": "بازگشت به HTTP در حال اعمال است: "
+                      f"{target.public_url()} — گواهی حذف نشد و هر وقت "
+                      "خواستید با یک کلیک دوباره HTTPS فعال می‌شود.",
+    }
+
+
+@zagros_admin_router.post("/settings/domain-ssl/renew")
+async def domain_ssl_renew(body: DomainSSLRenewBody = DomainSSLRenewBody(),
+                           runtime=Depends(get_runtime),
+                           request: Request = None):
+    from app.platform import acme, domain_ssl
+
+    state = await runtime.kv.get_value(_DOMAIN_SSL_KEY)
+    state = state if isinstance(state, dict) else {}
+    network = await _panel_network_settings(runtime)
+    domain = (body.domain or state.get("domain") or network.domain or "")
+    try:
+        domain = domain_ssl.validate_panel_domain(domain)
+    except domain_ssl.DomainSSLError as exc:
+        raise _domain_ssl_error(422, exc.code, exc.message_fa) from exc
+    try:
+        out = await asyncio.to_thread(
+            acme.renew, _data_dir(runtime), domain, force=bool(body.force),
+            unseal=lambda blob: runtime.cipher.decrypt_json(
+                blob, aad="acme-dns-env"))
+    except acme.ACMEError as exc:
+        raise _domain_ssl_error(
+            422, "acme_renew_failed",
+            domain_ssl.persian_acme_error(str(exc)),
+            detail=str(exc)) from exc
+    # A renewed file on disk is not loaded by the running TLS listener:
+    # re-apply the same binding through the host agent (atomic recreate).
+    reloaded = False
+    if network.scheme == "https" and network.domain == domain:
+        accepted = await _panel_network_apply_locked(
+            network.model_dump(mode="json"), runtime)
+        reloaded = bool(accepted.get("accepted"))
+    _audit(runtime, "domain_ssl.renew", target=domain,
+           detail={"force": bool(body.force), "reloaded": reloaded},
+           request=request)
+    return {"ok": True, "domain": domain, "reloaded": reloaded,
+            "certificate": _domain_ssl_cert_entry(runtime, domain),
+            "message_fa": "گواهی تمدید شد" + (
+                " و پنل با گواهی جدید در حال بارگذاری مجدد است."
+                if reloaded else "."),
+            "detail": out.get("message", "")}
 
 
 # --------------------------------------------------------------------- #
@@ -3143,6 +4264,12 @@ class HostEntryBody(BaseModel):
     noise_setting: str | None = None
     random_user_agent: bool = False
     use_sni_as_host: bool = False
+    address_selection_mode: str = "random"   # random | ttl (Rebecca rotation)
+    address_selection_ttl: int | None = None
+    sni_selection_mode: str = "random"
+    sni_selection_ttl: int | None = None
+    host_selection_mode: str = "random"
+    host_selection_ttl: int | None = None
 
     model_config = {"extra": "allow"}     # unrecognized attrs round-trip
 
@@ -3179,6 +4306,16 @@ def _validate_entry(e: HostEntryBody, *, for_xray: bool) -> None:
     # a nullable compatibility value into ProxyHost validation.
     e.alpn = e.alpn or ""
     e.fingerprint = e.fingerprint or ""
+    for field in ("address", "sni", "host"):
+        mode = str(getattr(e, f"{field}_selection_mode") or "random").lower()
+        if mode not in ("random", "ttl"):
+            raise HTTPException(
+                422, f"invalid {field} rotation mode '{mode}' — random or ttl")
+        setattr(e, f"{field}_selection_mode", mode)
+        ttl = getattr(e, f"{field}_selection_ttl")
+        if ttl is not None and not (1 <= int(ttl) <= 86400):
+            raise HTTPException(
+                422, f"invalid {field} rotation TTL — 1..86400 seconds")
     if for_xray:
         # the legacy columns are single-value enums — validate membership
         from app.models.proxy import ProxyHostALPN, ProxyHostFingerprint
@@ -3215,6 +4352,12 @@ def _entry_wire(e) -> dict[str, Any]:
         "noise_setting": get("noise_setting"),
         "random_user_agent": bool(get("random_user_agent", False)),
         "use_sni_as_host": bool(get("use_sni_as_host", False)),
+        "address_selection_mode": get("address_selection_mode") or "random",
+        "address_selection_ttl": get("address_selection_ttl"),
+        "sni_selection_mode": get("sni_selection_mode") or "random",
+        "sni_selection_ttl": get("sni_selection_ttl"),
+        "host_selection_mode": get("host_selection_mode") or "random",
+        "host_selection_ttl": get("host_selection_ttl"),
     }
     extras = getattr(e, "extras", None) or getattr(e, "model_extra", None) or {}
     out.update(extras)
@@ -3295,6 +4438,71 @@ async def host_settings_put(body: HostsPutBody, core_id: str,
             for tag, entries in grouped.items()}
 
 
+
+# ---- expired/limited placeholder: per-admin override (Rebecca) ------- #
+
+class PlaceholderPolicyBody(BaseModel):
+    admin_id: int
+    service_id: int | None = None      # None = all services ("*")
+    inherit: bool = False              # True clears the override
+    enabled: bool = True
+    expired_remark: str = ""
+    limited_remark: str = ""
+    disabled_remark: str = ""
+
+
+@zagros_admin_router.get("/subscription-placeholders")
+async def subscription_placeholders_get(runtime=Depends(get_runtime)):
+    """Global policy + every per-admin override (admin_id → service → policy)."""
+    from app.platform import settings_kv
+
+    settings = await runtime.portal_settings.get_portal_settings()
+    return {
+        "global": {
+            "enabled": settings.subscription_placeholder_enabled,
+            "expired_remark": settings.expired_remark,
+            "limited_remark": settings.limited_remark,
+            "disabled_remark": settings.disabled_remark,
+        },
+        "by_admin": settings_kv.load(
+            runtime.session_factory,
+            "subscription_placeholders_by_admin", {}) or {},
+    }
+
+
+@zagros_admin_router.put("/subscription-placeholders")
+async def subscription_placeholders_put(body: PlaceholderPolicyBody,
+                                        runtime=Depends(get_runtime)):
+    """Set/clear one admin's placeholder policy (service-specific or all)."""
+    from app.platform import settings_kv
+
+    for value in (body.expired_remark, body.limited_remark,
+                  body.disabled_remark):
+        if len(value or "") > 255:
+            raise HTTPException(422, "placeholder messages must be "
+                                     "255 characters or fewer")
+    store = settings_kv.load(runtime.session_factory,
+                             "subscription_placeholders_by_admin", {}) or {}
+    per_admin = dict(store.get(str(body.admin_id)) or {})
+    key = str(body.service_id) if body.service_id else "*"
+    if body.inherit:
+        per_admin.pop(key, None)
+    else:
+        per_admin[key] = {
+            "enabled": bool(body.enabled),
+            "expired_remark": body.expired_remark.strip(),
+            "limited_remark": body.limited_remark.strip(),
+            "disabled_remark": body.disabled_remark.strip(),
+        }
+    if per_admin:
+        store[str(body.admin_id)] = per_admin
+    else:
+        store.pop(str(body.admin_id), None)
+    settings_kv.save(runtime.session_factory,
+                     "subscription_placeholders_by_admin", store)
+    return {"by_admin": store}
+
+
 # ---- built-in xray: legacy hosts table, managed independently --------- #
 
 def _xray_stack():
@@ -3328,6 +4536,12 @@ def _xray_host_wire(row) -> dict[str, Any]:
         "noise_setting": row.noise_setting,
         "random_user_agent": bool(row.random_user_agent),
         "use_sni_as_host": bool(row.use_sni_as_host),
+        "address_selection_mode": getattr(row, "address_selection_mode", None) or "random",
+        "address_selection_ttl": getattr(row, "address_selection_ttl", None),
+        "sni_selection_mode": getattr(row, "sni_selection_mode", None) or "random",
+        "sni_selection_ttl": getattr(row, "sni_selection_ttl", None),
+        "host_selection_mode": getattr(row, "host_selection_mode", None) or "random",
+        "host_selection_ttl": getattr(row, "host_selection_ttl", None),
     }
 
 
@@ -3391,7 +4605,11 @@ def _xray_hosts_put(body: HostsPutBody) -> dict[str, list[dict[str, Any]]]:
 # --------------------------------------------------------------------- #
 
 DEFAULT_SUPPORT_BOT_URL = "https://support.zagrosgm.site"
-DEFAULT_SUPPORT_INTEGRATION_SECRET = "6b3f42e6569ab1184fafe7ed3e60879ba5cb74ce855371d92274d36987ebd6dc"
+# §1 M7: there is deliberately NO default integration secret. The old
+# hardcoded fallback was printed in the source (and every public
+# mirror), so anyone could forge "panel" signatures to the support
+# bot; that value is treated as compromised. Operators set their own
+# secret in Support settings; forwarding refuses until they do.
 
 
 class SupportBotError(RuntimeError):
@@ -3466,6 +4684,11 @@ async def _forward_ticket_to_bot(
     import time
     import httpx
 
+    if not secret:
+        raise SupportBotError(
+            "the support integration secret is not configured — set your "
+            "own secret in Support settings before sending (there is no "
+            "built-in default)", status=503)
     timestamp = str(int(time.time()))
     sig_payload = f"{timestamp}:{ticket_type}:{subject}:{message}".encode("utf-8")
     signature = hmac.new(secret.encode("utf-8"), sig_payload, hashlib.sha256).hexdigest()
@@ -3543,7 +4766,7 @@ async def _support_settings(runtime) -> tuple[str, str]:
     except Exception:  # noqa: BLE001 - settings must never block a ticket
         raw = {}
     bot_url = str(raw.get("bot_url") or "").strip() or DEFAULT_SUPPORT_BOT_URL
-    secret = str(raw.get("integration_secret") or "").strip() or DEFAULT_SUPPORT_INTEGRATION_SECRET
+    secret = str(raw.get("integration_secret") or "").strip()
     return bot_url, secret
 
 
@@ -3553,7 +4776,7 @@ async def support_config_get(
 ):
     raw = await runtime.kv.get_value("admin.support.config.v1") or {}
     bot_url = str(raw.get("bot_url") or "").strip() or DEFAULT_SUPPORT_BOT_URL
-    secret = str(raw.get("integration_secret") or "").strip() or DEFAULT_SUPPORT_INTEGRATION_SECRET
+    secret = str(raw.get("integration_secret") or "").strip()
     return {
         "bot_url": bot_url,
         "secret_configured": bool(secret),
@@ -3572,7 +4795,7 @@ async def support_config_save(
         new_secret = existing["integration_secret"]
     payload = {
         "bot_url": body.bot_url.strip() or DEFAULT_SUPPORT_BOT_URL,
-        "integration_secret": new_secret or DEFAULT_SUPPORT_INTEGRATION_SECRET,
+        "integration_secret": new_secret,
     }
     await runtime.kv.set_value("admin.support.config.v1", payload)
     return {"ok": True, "bot_url": payload["bot_url"], "secret_configured": bool(payload["integration_secret"])}
@@ -3596,11 +4819,119 @@ async def support_test_send(
         )
         return {"ok": True, "detail": "Test message delivered successfully to Telegram Bot", "ticket_id": res.get("ticket_id")}
     except SupportBotError as exc:
+        await _support_ticket_record(
+            runtime, ticket_type=t_type, subject=subj, message=msg,
+            remote_id=None, sent=False, error=str(exc)[:300],
+            attachment_name=file_name)
         logger.error("Support test connection failed: %s", exc)
         raise HTTPException(502, f"Support service unavailable: {exc}") from exc
     except Exception as exc:
         logger.error("Support test connection failed: %s", exc)
         raise HTTPException(502, "Support service is temporarily unavailable.") from exc
+
+
+# help-batch2: tickets live IN the panel too — list, status and replies
+# are no longer lost the moment the form is sent. The external bot still
+# receives the same payload; the local copy is the operator's record.
+_SUPPORT_TICKETS_KEY = "admin.support.tickets.v1"
+_SUPPORT_TICKET_STATUSES = ("open", "answered", "closed", "send_failed")
+
+
+async def _support_tickets_load(runtime) -> list[dict[str, Any]]:
+    raw = await runtime.kv.get_value(_SUPPORT_TICKETS_KEY) or []
+    return list(raw) if isinstance(raw, list) else []
+
+
+async def _support_tickets_save(runtime, tickets: list[dict[str, Any]]) -> None:
+    await runtime.kv.set_value(_SUPPORT_TICKETS_KEY, tickets[-200:])
+
+
+async def _support_ticket_record(runtime, *, ticket_type: str, subject: str,
+                                 message: str, remote_id: Any,
+                                 sent: bool, error: str | None = None,
+                                 attachment_name: str | None = None) -> dict:
+    import secrets as _secrets
+    from datetime import datetime as _dt, timezone as _tz
+    now = _dt.now(_tz.utc).isoformat()
+    ticket = {
+        "id": "ZG-" + _secrets.token_hex(4).upper(),
+        "remote_id": remote_id, "type": ticket_type, "subject": subject,
+        "status": "open" if sent else "send_failed",
+        "created_at": now, "updated_at": now,
+        "attachment_name": attachment_name,
+        "messages": [{"from": "panel", "text": message, "at": now,
+                      "sent": sent, **({"error": error} if error else {})}],
+    }
+    try:
+        tickets = await _support_tickets_load(runtime)
+        tickets.append(ticket)
+        await _support_tickets_save(runtime, tickets)
+    except Exception:  # noqa: BLE001 — local record must never break sending
+        logger.warning("support ticket local record failed", exc_info=True)
+    return ticket
+
+
+@zagros_admin_router.get("/support/tickets")
+async def support_tickets_list(runtime=Depends(get_runtime)):
+    tickets = await _support_tickets_load(runtime)
+    return {"tickets": list(reversed(tickets))}
+
+
+class SupportReplyBody(BaseModel):
+    message: str = Field(min_length=1, max_length=8000)
+
+
+@zagros_admin_router.post("/support/tickets/{ticket_id}/reply")
+async def support_ticket_reply(ticket_id: str, body: SupportReplyBody,
+                               runtime=Depends(get_runtime)):
+    """Reply from inside the panel: stored locally AND forwarded."""
+    from datetime import datetime as _dt, timezone as _tz
+    tickets = await _support_tickets_load(runtime)
+    ticket = next((t for t in tickets if t.get("id") == ticket_id), None)
+    if ticket is None:
+        raise HTTPException(404, "ticket not found")
+    text = body.message.strip()
+    if not text:
+        raise HTTPException(422, "message is required")
+    bot_url, secret = await _support_settings(runtime)
+    sent, error, remote_id = False, None, None
+    try:
+        res = await _forward_ticket_to_bot(
+            bot_url=bot_url, secret=secret,
+            ticket_type=ticket.get("type") or "bug",
+            subject=f"Re: {ticket.get('subject', '')} [{ticket_id}]",
+            message=text)
+        sent, remote_id = True, res.get("ticket_id")
+    except Exception as exc:  # noqa: BLE001 — reply stays on record
+        error = str(exc)[:300]
+    now = _dt.now(_tz.utc).isoformat()
+    ticket.setdefault("messages", []).append(
+        {"from": "panel", "text": text, "at": now, "sent": sent,
+         **({"error": error} if error else {}),
+         **({"remote_id": remote_id} if remote_id else {})})
+    if ticket.get("status") in ("send_failed", "closed"):
+        ticket["status"] = "open" if sent else ticket["status"]
+    ticket["updated_at"] = now
+    await _support_tickets_save(runtime, tickets)
+    return {"ok": True, "sent": sent, "error": error, "ticket": ticket}
+
+
+class SupportStatusBody(BaseModel):
+    status: str = Field(pattern="^(open|answered|closed)$")
+
+
+@zagros_admin_router.put("/support/tickets/{ticket_id}/status")
+async def support_ticket_status(ticket_id: str, body: SupportStatusBody,
+                                runtime=Depends(get_runtime)):
+    from datetime import datetime as _dt, timezone as _tz
+    tickets = await _support_tickets_load(runtime)
+    ticket = next((t for t in tickets if t.get("id") == ticket_id), None)
+    if ticket is None:
+        raise HTTPException(404, "ticket not found")
+    ticket["status"] = body.status
+    ticket["updated_at"] = _dt.now(_tz.utc).isoformat()
+    await _support_tickets_save(runtime, tickets)
+    return {"ok": True, "ticket": ticket}
 
 
 @zagros_admin_router.post("/support/ticket")
@@ -3639,7 +4970,13 @@ async def support_submit_ticket(
             ticket_type=t_type, subject=subj, message=msg,
             file_bytes=file_bytes, file_name=file_name, mime_type=mime_type,
         )
-        return {"ok": True, "ticket_id": res.get("ticket_id"), "detail": "Ticket submitted successfully"}
+        local = await _support_ticket_record(
+            runtime, ticket_type=t_type, subject=subj, message=msg,
+            remote_id=res.get("ticket_id"), sent=True,
+            attachment_name=file_name)
+        return {"ok": True, "ticket_id": res.get("ticket_id"),
+                "local_id": local["id"],
+                "detail": "Ticket submitted successfully"}
     except HTTPException:
         raise
     except SupportBotError as exc:
@@ -3664,6 +5001,7 @@ class BulkCreateUsersBody(BaseModel):
     upload_limit_mbps: int | None = None
     template_id: int | None = None
     core_access: dict[str, list[str]] | None = None
+    service_id: int | None = None
 
 
 @zagros_admin_router.post("/users/bulk-create")
@@ -3678,6 +5016,11 @@ async def users_bulk_create(
     from app.models.user import UserCreate, UserStatusCreate
     from app import xray
 
+    # Service-only gate (operator decision, 2026-12-10): bulk creation also goes
+    # through a Service; direct core_access grants are refused.
+    from app.platform import service_gate
+    service_gate.require_service_for_create(
+        body.service_id, core_access=body.core_access)
     created_usernames = []
     clean_prefix = re.sub(r"[^a-zA-Z0-9-_]", "", body.prefix.strip()) or "user"
     data_limit = int(body.data_limit_gb * (1024 ** 3)) if body.data_limit_gb and body.data_limit_gb > 0 else None
@@ -3694,6 +5037,18 @@ async def users_bulk_create(
         # the guard publishes the resolved PYDANTIC admin — take its username
         gov_admin = (crud.get_admin(db, getattr(_ctx, "username", ""))
                      if _ctx else None)
+        # Assignment gate: a rep may bulk-create only on an assigned
+        # service; refuse the whole batch before creating anyone.
+        service_gate.require_service_assigned(
+            body.service_id,
+            is_sudo=bool(getattr(_ctx, "is_sudo", False)),
+            admin_id=None if gov_admin is None else gov_admin.id,
+            session_factory=runtime.session_factory)
+        from app.platform import services as _svc
+        if _svc.get_service(runtime.session_factory,
+                            int(body.service_id)) is None:
+            raise HTTPException(
+                404, f"service {body.service_id} does not exist")
         tpl = crud.get_user_template(db, body.template_id) if body.template_id else None
         if tpl:
             if not data_limit and tpl.data_limit:
@@ -3701,7 +5056,7 @@ async def users_bulk_create(
             if not expire and tpl.expire_duration:
                 expire = int((datetime.utcnow() + timedelta(seconds=tpl.expire_duration)).timestamp())
 
-        core_access = body.core_access or {}
+        core_access = {}
 
         for i in range(body.count):
             attempts = 0
@@ -3717,10 +5072,8 @@ async def users_bulk_create(
                     break
 
             try:
-                proxies_val = {}
+                proxies_val = {"vless": {}}
                 inbounds_val = {}
-                if not core_access:
-                    proxies_val = {"vless": {}, "vmess": {}}
 
                 user_create = UserCreate(
                     username=username,
@@ -3740,7 +5093,9 @@ async def users_bulk_create(
                 dbuser = crud.create_user(db, user_create, admin=gov_admin)
                 try:
                     from app.platform import provisioning
-                    await provisioning.sync_user(runtime, dbuser, core_access if core_access else None)
+                    await provisioning.sync_user(runtime, dbuser, None)
+                    dbuser = crud.set_user_service(
+                        db, dbuser, int(body.service_id), runtime=runtime)
                 except Exception:
                     pass
 
@@ -3769,6 +5124,10 @@ class ApplyTemplateBody(BaseModel):
     # operator accepts the sync prompt. Bound (user, template) rows win over
     # any explicit usernames (capped at 500 like the batch endpoint).
     bound_to_template: bool = False
+    # help-batch2: "extend" (default) adds the template duration ON TOP of
+    # each user's current expiry (renewal semantics — remaining days are
+    # never eaten); "from_now" restarts the clock at sync time.
+    expiry_mode: str = "extend"
 
 
 @zagros_admin_router.post("/users/apply-template")
@@ -3794,6 +5153,14 @@ async def users_apply_template(
         tpl = crud.get_user_template(db, body.template_id)
         if tpl is None:
             raise HTTPException(404, f"template {body.template_id} not found")
+        # help-batch2: a template carrying non-Xray core access no longer
+        # rejects the whole sync. Quota/expiry always sync; core access
+        # stays governed by each user's Service (the service-only model),
+        # and the response reports that part as skipped-by-design instead
+        # of failing every user.
+        core_access_skipped = bool(tpl.core_access)
+        if body.expiry_mode not in ("extend", "from_now"):
+            raise HTTPException(422, "expiry_mode must be extend or from_now")
         # the guard publishes the resolved PYDANTIC admin — take its username
         caller = (crud.get_admin(db, getattr(_ctx, "username", ""))
                   if _ctx else None)
@@ -3807,11 +5174,8 @@ async def users_apply_template(
             usernames = [row[0] for row in bound]
 
         applied, skipped, errors = [], [], []
-        expire = None
-        if tpl.expire_duration:
-            expire = int((datetime.utcnow() +
-                          timedelta(seconds=int(tpl.expire_duration)))
-                         .replace(tzinfo=timezone.utc).timestamp())
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        duration = int(tpl.expire_duration or 0)
         for username in usernames:
             try:
                 dbuser = crud.get_user(db, username)
@@ -3824,14 +5188,18 @@ async def users_apply_template(
                                    "error": "not your user"})
                     continue
                 dbuser.data_limit = (tpl.data_limit or None)
-                if expire:
-                    dbuser.expire = expire
+                if duration:
+                    if body.expiry_mode == "from_now":
+                        dbuser.expire = now_ts + duration
+                    else:
+                        base = max(now_ts, int(dbuser.expire or 0))
+                        dbuser.expire = base + duration
                 dbuser.template_id = tpl.id
                 db.commit()
 
                 platform_id = await provisioning.sync_platform_user(
                     runtime, dbuser)
-                grants = dict(tpl.core_access or {})
+                grants = {} if core_access_skipped else dict(tpl.core_access or {})
                 if grants:
                     from app.db.models import User as LegacyUser
                     lu = db.query(LegacyUser).get(dbuser.id)
@@ -3846,7 +5214,13 @@ async def users_apply_template(
     if applied:
         asyncio.create_task(fanout_accounts(runtime, force=True))
     return {"ok": not errors, "applied": applied, "errors": errors,
-            "template_id": body.template_id}
+            "template_id": body.template_id,
+            "expiry_mode": body.expiry_mode,
+            "core_access_skipped": core_access_skipped,
+            "core_access_note": (
+                "دسترسی هسته‌ها از سرویس هر کاربر می‌آید و در سینک قالب "
+                "تغییر نمی‌کند؛ سقف داده و انقضا سینک شد."
+                if core_access_skipped else None)}
 
 
 class BulkInboundBody(BaseModel):
@@ -3870,6 +5244,11 @@ async def users_bulk_inbound(
     action = body.action.strip().lower()
     if action not in ("add", "remove"):
         raise HTTPException(400, "action must be 'add' or 'remove'")
+    if action == "add":
+        # Service-only gate: granting an inbound directly bypasses the
+        # service model — add the host to the Service instead.
+        from app.platform.service_gate import DIRECT_GRANT_MESSAGE
+        raise HTTPException(422, DIRECT_GRANT_MESSAGE)
     if body.core_id == provisioning.LEGACY_CORE_ID:
         raise HTTPException(
             400, "xray inbounds are per-protocol proxy sets — edit users "
@@ -4232,8 +5611,11 @@ async def get_backup_service(runtime=Depends(get_runtime)):
     store = getattr(runtime, "backup_service", None)
     if store is None:
         raise HTTPException(503, "backup service is not initialised")
+    from app.platform.backup_service import resolve_delivery
+
     settings, state = await asyncio.to_thread(store.load)
-    return {"settings": settings.public_dict(), "state": state.to_dict()}
+    return {"settings": settings.public_dict(), "state": state.to_dict(),
+            "delivery": resolve_delivery(runtime, settings).public_dict()}
 
 
 @zagros_admin_router.put("/backup/service")
@@ -4246,6 +5628,9 @@ async def put_backup_service(body: dict, runtime=Depends(get_runtime)):
         raise HTTPException(503, "backup service is not initialised")
     data = dict(body or {})
     data.pop("has_token", None)
+    data.pop("delivery", None)
+    data.pop("next_run_at", None)
+    data.pop("telegram_max_bytes", None)
     settings = BackupServiceSettings(**{
         k: v for k, v in data.items()
         if k in BackupServiceSettings().__dict__})
@@ -4254,22 +5639,35 @@ async def put_backup_service(body: dict, runtime=Depends(get_runtime)):
         raise HTTPException(422, "; ".join(problems))
     saved = await asyncio.to_thread(store.save, settings)
     _audit(runtime, "backup.service.updated",
-           f"enabled={saved.enabled} schedule={saved.cron_expression()}")
-    return {"settings": saved.public_dict()}
+           f"enabled={saved.enabled} schedule={saved.cron_expression()} "
+           f"tz={saved.timezone} keep={saved.keep}")
+    from app.platform.backup_service import resolve_delivery
+
+    _settings, state = await asyncio.to_thread(store.load)
+    return {"settings": saved.public_dict(), "state": state.to_dict(),
+            "delivery": resolve_delivery(runtime, saved).public_dict()}
 
 
 @zagros_admin_router.post("/backup/service/test")
 async def test_backup_service(runtime=Depends(get_runtime)):
-    """Send a probe message so a wrong chat id is found now, not at 3 AM."""
-    from app.platform.backup_service import test_token
+    """Probe the SAME target a scheduled backup would use (alert bot
+    first, legacy backup bot as fallback) so a wrong chat is found now,
+    not at 3 AM."""
+    from app.platform.backup_service import resolve_delivery, test_token
 
     store = getattr(runtime, "backup_service", None)
     if store is None:
         raise HTTPException(503, "backup service is not initialised")
     settings, _state = await asyncio.to_thread(store.load)
+    target = resolve_delivery(runtime, settings)
+    if not target.configured:
+        raise HTTPException(
+            400, "ربات هشدار پیکربندی نشده است — اول در تنظیمات ← عمومی ← "
+                 "«ربات هشدار (تلگرام)» توکن و شناسهٔ چت را وارد و فعال کنید.")
     try:
-        result = await asyncio.to_thread(test_token, settings.bot_token,
-                                         settings.chat_id)
+        result = await asyncio.to_thread(test_token, target.token,
+                                         target.chat_id)
+        result["delivery_source"] = target.source
     except Exception as exc:  # noqa: BLE001 - network + API errors
         raise HTTPException(400, str(exc)) from exc
     return result
@@ -4331,7 +5729,11 @@ async def inspect_restore_archive(body: dict, runtime=Depends(get_runtime)):
     staged = str((body or {}).get("staged") or "")
     if source not in restore_sources.SOURCES:
         raise HTTPException(400, f"unsupported source: {source}")
-    path = Path(staged)
+    try:
+        path = restore_service.resolve_staged_file(
+            staged, _backup_data_dir(runtime))
+    except restore_service.RestoreError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if not path.is_file():
         raise HTTPException(404, "staged archive not found — upload it again")
     try:
@@ -4357,7 +5759,11 @@ async def apply_restore_archive(body: dict, request: Request,
     staged = str((body or {}).get("staged") or "")
     if source not in restore_sources.SOURCES:
         raise HTTPException(400, f"unsupported source: {source}")
-    path = Path(staged)
+    try:
+        path = restore_service.resolve_staged_file(
+            staged, _backup_data_dir(runtime))
+    except restore_service.RestoreError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if not path.is_file():
         raise HTTPException(404, "staged archive not found — upload it again")
 
@@ -4397,6 +5803,31 @@ async def apply_restore_archive(body: dict, request: Request,
             payload.setdefault("warnings", []).append(
                 f"users were imported but their inbounds could not be created "
                 f"on the xray core: {exc} — add them in Inbounds → Add inbound")
+    if source != "zagros" and report.pending_extras is not None:
+        # Rebecca graph LAST: materialization above rewrites legacy host
+        # rows for freshly created inbounds, and service rhosts must wrap
+        # the final rows. Then re-sync members so subscriptions reflect
+        # their service immediately.
+        from app.platform.restore_rebecca import apply_rebecca_extras
+
+        try:
+            extras = await asyncio.to_thread(
+                apply_rebecca_extras, report.pending_extras,
+                session_factory=runtime.session_factory,
+                legacy_session_factory=GetDB, dry_run=False)
+            payload.setdefault("counts", {}).update(extras["counts"])
+            payload.setdefault("warnings", []).extend(extras["warnings"])
+            payload.setdefault("steps", []).extend(extras["steps"])
+            if report.imported_usernames:
+                from app.platform.restore_inbounds import _sync_users
+
+                synced = await _sync_users(runtime, report.imported_usernames)
+                payload["counts"]["users_synced_after_service_assignment"] = synced
+        except Exception as exc:  # noqa: BLE001 — rows are in; say what failed
+            logger.warning("restore: Rebecca extras failed: %s", exc)
+            payload.setdefault("warnings", []).append(
+                f"users were imported but services/assignments could not "
+                f"be rebuilt: {exc}")
     return payload
 
 
@@ -4464,10 +5895,15 @@ async def set_ip_limit_settings(body: dict, request: Request,
     try:
         ban_minutes = int(data.get("ban_duration_minutes", 15))
         review_seconds = int(data.get("review_interval_seconds", 5))
+        extras = {k: data[k] for k in (
+            "enabled", "whitelist", "escalation_enabled",
+            "escalation_multiplier", "escalation_window_days",
+            "escalation_max_minutes") if k in data}
         saved = await asyncio.to_thread(
             save_settings, runtime,
             ban_duration_minutes=ban_minutes,
             review_interval_seconds=review_seconds,
+            extras=extras or None,
         )
     except (TypeError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -4569,9 +6005,12 @@ async def set_token_lifetime(body: dict, request: Request,
     """Override ``JWT_ACCESS_TOKEN_EXPIRE_MINUTES`` without editing .env.
 
     ``null`` (or a missing value) removes the override and falls back to the
-    environment. ``0`` means tokens never expire.
+    environment. §1 M8: lifetimes are bounded — 1 minute to 30 days;
+    ``0`` used to mean "tokens never expire" and is rejected, as are
+    negative and over-maximum values.
     """
     from app.platform.settings_kv import save as kv_save
+    from app.utils.jwt import MAX_TOKEN_LIFETIME_MINUTES
 
     value = (body or {}).get("expire_minutes", None)
     if value is None:
@@ -4581,14 +6020,52 @@ async def set_token_lifetime(body: dict, request: Request,
             minutes = int(value)
         except (TypeError, ValueError) as exc:
             raise HTTPException(422, "expire_minutes must be an integer") from exc
-        if minutes < 0:
-            raise HTTPException(422, "expire_minutes cannot be negative")
+        if minutes < 1 or minutes > MAX_TOKEN_LIFETIME_MINUTES:
+            raise HTTPException(
+                422, f"expire_minutes must be between 1 and "
+                     f"{MAX_TOKEN_LIFETIME_MINUTES}")
     saved = await asyncio.to_thread(kv_save, runtime.session_factory,
                                     SECURITY_SETTINGS_KEY,
                                     {"token_expire_minutes": minutes})
     _audit(runtime, "security.token_lifetime", str(minutes), request=request)
     return {"override_minutes": saved.get("token_expire_minutes"),
             "source": "database" if minutes is not None else "environment"}
+
+
+@zagros_admin_router.post("/security/revoke-admin-sessions")
+async def revoke_admin_sessions(body: dict, request: Request,
+                                runtime=Depends(get_runtime)):
+    """Bump an admin's token epoch (§1 M8): every token they hold dies
+    at once, without a password change. An admin may revoke their OWN
+    sessions; revoking someone else's requires sudo. The env sudoer is
+    covered through the settings-KV epoch."""
+    from app.platform.routers import _current_admin
+
+    caller = _current_admin.get()
+    if caller is None:
+        raise HTTPException(401, "authentication required")
+    target = str((body or {}).get("username") or caller.username).strip()
+    if target != caller.username and not getattr(caller, "is_sudo", False):
+        raise HTTPException(403, "only a sudo admin can revoke another admin's sessions")
+
+    def _bump() -> int:
+        from config import SUDOERS
+
+        if target in SUDOERS:
+            from app.utils.jwt import bump_sudoer_token_epoch
+
+            return bump_sudoer_token_epoch()
+        from app.db import GetDB, crud
+
+        with GetDB() as db:
+            row = crud.get_admin(db, target)
+            if row is None:
+                raise HTTPException(404, f"admin '{target}' not found")
+            return crud.bump_admin_token_epoch(db, row).token_epoch
+
+    epoch = await asyncio.to_thread(_bump)
+    _audit(runtime, "security.admin_sessions.revoked", target, request=request)
+    return {"username": target, "token_epoch": epoch}
 
 
 # --------------------------------------------------------------------- #
@@ -4659,3 +6136,9 @@ def _list_sessions(runtime) -> list[dict]:
 
 def _iso(value) -> str | None:
     return value.isoformat() if value is not None else None
+
+# Rebecca Services endpoints register on the same router (seam map §1.7);
+# importing here keeps the registration import-driven like this module's
+# own, so route-coverage gates enumerate them without a full app build.
+from app.platform import services_api as _services_api  # noqa: E402,F401
+from app.platform import overpanel_api as _overpanel_api  # noqa: E402,F401

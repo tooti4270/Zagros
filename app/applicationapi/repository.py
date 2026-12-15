@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
+from app.utils.online import ONLINE_WINDOW_SECONDS
 from app.applicationapi.errors import (
     ActivationTicketInvalid,
     ApplicationAuthFailed,
@@ -403,6 +404,76 @@ class ApplicationAuthRepository:
                 "user_access_mode": app.user_access_mode,
             }
 
+    def update_application(self, *, application_public_id: str,
+                           name: str | None = None,
+                           api_base_url: str | None = None,
+                           default_lang: str | None = None) -> dict:
+        """help-batch2: edit name / API base URL / default language.
+
+        Identity (public_id, keys) never changes, so enrolled devices and
+        issued tickets keep working after an edit.
+        """
+        with self._sf() as session:
+            app = session.execute(select(ApplicationModel).where(
+                ApplicationModel.public_id == application_public_id,
+            )).scalar_one_or_none()
+            if app is None:
+                raise ApplicationForbidden("Application does not exist")
+            changed = {}
+            if name is not None and name.strip() and name.strip() != app.name:
+                changed["name"] = [app.name, name.strip()[:128]]
+                app.name = name.strip()[:128]
+            if (api_base_url is not None and api_base_url.strip()
+                    and api_base_url.strip() != app.api_base_url):
+                changed["api_base_url"] = [app.api_base_url,
+                                           api_base_url.strip()]
+                app.api_base_url = api_base_url.strip()
+            if (default_lang is not None and default_lang.strip()
+                    and default_lang.strip() != app.default_lang):
+                changed["default_lang"] = [app.default_lang,
+                                           default_lang.strip()[:16]]
+                app.default_lang = default_lang.strip()[:16]
+            if changed:
+                self._audit(session, "application.updated",
+                            application_id=app.id, detail=changed)
+            session.commit()
+            return {"application_id": app.public_id, "name": app.name,
+                    "api_base_url": app.api_base_url,
+                    "default_lang": app.default_lang,
+                    "changed": sorted(changed)}
+
+    def delete_application(self, *, application_public_id: str) -> dict:
+        """help-batch2: hard-delete an application and everything it owns.
+
+        Builds (RESTRICT FK) go first, enrolled subscription devices are
+        detached (not deleted — they belong to the user), then the app
+        row cascades keys/grants/tickets/config-grants/connections.
+        """
+        from app.persistence.models import AppBuildModel
+        with self._sf() as session:
+            app = session.execute(select(ApplicationModel).where(
+                ApplicationModel.public_id == application_public_id,
+            )).scalar_one_or_none()
+            if app is None:
+                raise ApplicationForbidden("Application does not exist")
+            app_id, name = app.id, app.name
+            builds = session.execute(
+                delete(AppBuildModel).where(
+                    AppBuildModel.application_id == app_id)).rowcount or 0
+            detached = session.execute(
+                update(SubscriptionDeviceModel).where(
+                    SubscriptionDeviceModel.application_id == app_id,
+                ).values(application_id=None)).rowcount or 0
+            self._audit(session, "application.deleted",
+                        application_id=app_id,
+                        detail={"name": name, "builds_deleted": int(builds)})
+            session.execute(delete(ApplicationModel).where(
+                ApplicationModel.id == app_id))
+            session.commit()
+            return {"application_id": application_public_id, "name": name,
+                    "builds_deleted": int(builds),
+                    "devices_detached": int(detached)}
+
     def active_signing_seed(self, *, application_public_id: str) -> str | None:
         """b64url Ed25519 seed of the application's ACTIVE signing key.
 
@@ -778,13 +849,33 @@ class ApplicationAuthRepository:
                 ApplicationKeyModel.kid == app.active_signing_kid,
                 ApplicationKeyModel.purpose == "signing",
             )).scalar_one_or_none()
-            user_mode = None if user is None else (
-                (user.access_mode or user.client_auth_mode)
-                or _portal_default_access_mode(session))
-            if (user is None or user_mode != _APPLICATION_MODE
-                    or grant is None or grant.status != _ACTIVE
-                    or key is None or key.status != _ACTIVE):
+            if (user is None or key is None or key.status != _ACTIVE):
                 raise ApplicationForbidden("Activation ticket cannot be issued")
+            # help-batch2: issuing a ticket CONNECTS the user first —
+            # grant created/reactivated and delivery mode switched to
+            # application — instead of refusing users who were never
+            # connected. The operator pressing "issue ticket" IS the
+            # intent; the audit trail records the auto-connect.
+            auto_connected = False
+            if grant is None:
+                grant = ApplicationUserGrantModel(
+                    application_id=app.id, user_id=user_id, status=_ACTIVE)
+                session.add(grant)
+                session.flush()
+                auto_connected = True
+            elif grant.status != _ACTIVE:
+                grant.status = _ACTIVE
+                grant.revoked_at = None
+                grant.revoked_reason = None
+                auto_connected = True
+            user_mode = ((user.access_mode or user.client_auth_mode)
+                         or _portal_default_access_mode(session))
+            if user_mode != _APPLICATION_MODE:
+                user.access_mode = _APPLICATION_MODE
+                auto_connected = True
+            if auto_connected:
+                self._audit(session, "application.user.auto_connected",
+                            application_id=app.id, user_id=user_id)
             intended_hash = None
             if intended_device_public_key:
                 raw = b64url_decode(intended_device_public_key, expected_length=32)
@@ -1594,7 +1685,7 @@ class ApplicationAuthRepository:
                 "username": user.app_username or "",
                 "status": user.status,
                 "online": bool(
-                    online_at and now - online_at < timedelta(seconds=90)),
+                    online_at and now - online_at < timedelta(seconds=ONLINE_WINDOW_SECONDS)),
                 "used_bytes": int(used),
                 "data_limit_bytes": user.data_limit_bytes,
                 "remaining_bytes": remaining,

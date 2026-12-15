@@ -68,6 +68,15 @@ _PROTOCOL_SETTINGS_KEYS: dict[str, set[str]] = {
     "vless": {"id", "flow"},
     "trojan": {"password", "flow"},
     "shadowsocks": {"password", "method"},
+    # NaiveProxy (NAIVE track only): HTTP Basic credentials; ``username``
+    # is optional — empty falls back to the account email inside the core.
+    "naive": {"password", "username"},
+    # MASQUE CONNECT-IP: HTTP Basic password; the username IS the
+    # account email (no separate field in the core).
+    "masque": {"password"},
+    # Hysteria 2 (Xray-native, Rebecca ``hysteria``): the account
+    # password is the client's ``auth`` string.
+    "hysteria": {"password"},
 }
 _PROTOCOLS = set(_PROTOCOL_SETTINGS_KEYS)
 
@@ -193,14 +202,7 @@ class XrayDriver(BaseCoreDriver):
         from a bare ``{"inbounds": []}`` — it validates outbounds too)."""
         import json
 
-        instance_settings = getattr(self, "settings", {})
-        if instance_settings.get("_runtime_mode") == "node":
-            XRAY_JSON = str(instance_settings.get("config_path") or "xray_config.json")
-        else:
-            try:
-                from config import XRAY_JSON
-            except Exception:  # noqa: BLE001 — stand-alone usage without host config
-                XRAY_JSON = "xray_config.json"
+        XRAY_JSON = self._native_config_path()
         if not os.path.exists(XRAY_JSON):
             return {
                 "log": {"loglevel": "warning"},
@@ -217,6 +219,54 @@ class XrayDriver(BaseCoreDriver):
         except (OSError, ValueError) as exc:
             raise CoreError(f"cannot read the legacy xray document '{XRAY_JSON}': {exc}") from exc
 
+    def _native_config_path(self) -> str:
+        """The file the running xray actually reads (panel: legacy
+        XRAY_JSON; node: the relocated config_path setting)."""
+        instance_settings = getattr(self, "settings", {})
+        if instance_settings.get("_runtime_mode") == "node":
+            return str(instance_settings.get("config_path") or "xray_config.json")
+        try:
+            from config import XRAY_JSON
+        except Exception:  # noqa: BLE001 — stand-alone usage without host config
+            return "xray_config.json"
+        return str(XRAY_JSON)
+
+    def _reality_harvest(self) -> dict[str, tuple[Any, Any]]:
+        """tag → (privateKey, shortIds) from the native config last
+        applied — migration source for pre-fix wizard documents that
+        never persisted REALITY identity.  Unreadable/absent file simply
+        means nothing to harvest (fresh identity is minted)."""
+        import json
+
+        try:
+            with open(self._native_config_path(), encoding="utf-8") as fh:
+                native = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+        out: dict[str, tuple[Any, Any]] = {}
+        for ib in (native or {}).get("inbounds") or []:
+            if not isinstance(ib, dict):
+                continue
+            reality = ((ib.get("streamSettings") or {})
+                       .get("realitySettings") or {})
+            if reality.get("privateKey"):
+                out[str(ib.get("tag") or "")] = (
+                    reality.get("privateKey"), reality.get("shortIds"))
+        return out
+
+    def normalize_studio_document(self, document: dict[str, Any]) -> dict[str, Any]:
+        """Persist REALITY identity into wizard entries (mint once,
+        harvest the live listener's keys on migration) so every apply
+        renders the SAME privateKey/shortIds customers already hold."""
+        from app.cores.reality import normalize_reality_document
+
+        return normalize_reality_document(
+            document,
+            is_wizard_entry=lambda e: "streamSettings" not in e
+            and "settings" not in e,
+            harvest=self._reality_harvest(),
+        )
+
     # ------------------------------------------------------------------ #
     # Config Studio bridge — the old gap: xray exported its
     # document but had NO apply path, so wizard-created inbounds lived only
@@ -230,20 +280,44 @@ class XrayDriver(BaseCoreDriver):
     # ------------------------------------------------------------------ #
     _STUDIO_PROTOCOLS = {
         "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "dokodemo-door",
+        # NaiveProxy — NAIVE track only (the patched core). A stock binary
+        # refuses the whole config over this inbound; the install-path
+        # guard in _install_xray is what keeps that from happening.
+        "naive",
+        # MASQUE CONNECT-IP (RFC 9484) — native since Xray v26.9.30;
+        # the NAIVE track's 26.11.9 base carries it. Only the masque
+        # transport + TLS; the wire (HTTP/3 UDP / HTTP/2 TCP / both on
+        # one port) is chosen by ALPN, surfaced as masque_mode.
+        "masque",
+        # Hysteria 2 in Xray itself (Rebecca ``hysteria``): QUIC/TLS
+        # only, per-user ``auth`` clients, hy2:// delivery. Distinct
+        # from the sing-box/apernet hysteria2 cores — same wire.
+        "hysteria",
+        # Rebecca Xray *service* inbounds (accountless by design in
+        # Rebecca too — no per-user clients exist upstream):
+        # tunnel = dokodemo-door successor (rewrite/portMap),
+        # tun = server TUN device into routing, wireguard = Xray
+        # WireGuard listener with static peers (Rebecca
+        # ``wireguard-xray``), mixed = SOCKS+HTTP on one port.
+        "tunnel", "tun", "wireguard", "mixed",
     }
     # verified live against Xray 26.3.27 (`xray run -test` per cell):
     # REALITY is only constructible on RAW/XHTTP/gRPC transports, and only
     # makes protocol sense for VLESS/Trojan (the AES-auth protocols cannot do
     # the reality handshake); h2/quic/old-mKCP-header transports were removed
     # upstream ("migrated to XHTTP stream-one H2 & H3").
-    _STUDIO_TRANSPORTS = {"tcp", "ws", "httpupgrade", "grpc", "xhttp", "mkcp"}
+    _STUDIO_TRANSPORTS = {"tcp", "ws", "httpupgrade", "grpc", "xhttp", "mkcp",
+                          # XDRIVE storage transport (VLESS-only,
+                          # encryption mandatory, no socket).
+                          "xdrive"}
     _REALITY_PROTOCOLS = {"vless", "trojan"}
     _REALITY_TRANSPORTS = {"tcp", "xhttp", "grpc"}
     _STUDIO_KNOWN_FIELDS = {
         "tag", "protocol", "listen", "port", "transport", "security",
         "path", "host", "headers", "service_name", "authority", "mode",
         "sni", "alpn", "certificate", "certificate_key", "fingerprint",
-        "public_key", "flow", "method",
+        "public_key", "reality_private_key", "reality_short_ids",
+        "flow", "method",
         "address", "target_port", "auth", "username", "password",
         "mtu", "tti", "congestion",
         # transport depth, all real xray mappings:
@@ -255,10 +329,59 @@ class XrayDriver(BaseCoreDriver):
         # certificate-by-path wizard mode (validated
         # against the same PEM rules as pasted content).
         "certificate_path", "certificate_key_path",
+        # NaiveProxy (settings-level, translated by
+        # _studio_protocol_settings; the wire + masquerade live in the
+        # protocol settings, NOT the stream — the core forces its own
+        # transport from settings.network).
+        "naive_network", "realm",
+        "masquerade_type", "masquerade_file", "masquerade_url",
+        "masquerade_rewrite_host", "masquerade_insecure",
+        "masquerade_string", "masquerade_headers", "masquerade_status_code",
+        # MASQUE: wire mode + tunnel address pool / MTU (advanced).
+        # ``path`` (shared field) carries the CONNECT-IP URI template.
+        "masque_mode", "masque_address", "masque_mtu",
+        # VLESS Encryption (mlkem768x25519plus): appearance mode +
+        # ticket lifetime; keys auto-generated per inbound (materialized
+        # in the cert dir, reused on edit) unless the operator pastes a
+        # decryption string. ``vless_encryption_client`` is only for
+        # ML-KEM-auth pairs whose client half cannot be derived.
+        "vless_encryption", "vless_encryption_ticket", "vless_decryption",
+        "vless_encryption_client",
+        # XDRIVE storage transport (VLESS-only).
+        "xdrive_service", "xdrive_remote_folder",
+        "xdrive_secret1", "xdrive_secret2", "xdrive_secret3",
+        "xdrive_s3_endpoint", "xdrive_s3_bucket", "xdrive_s3_region",
+        "xdrive_s3_path_style", "xdrive_template",
+        "xdrive_segment_bytes", "xdrive_flush_interval_ms",
+        "xdrive_poll_interval_ms", "xdrive_max_poll_interval_ms",
+        "xdrive_eager_window_ms", "xdrive_concurrency",
+        # Hysteria (Xray-native) tuning.
+        "hysteria_udp_idle_timeout", "hysteria_masquerade_url",
+        # tunnel (dokodemo successor) fields.
+        "rewrite_address", "rewrite_port", "port_map",
+        "allowed_network", "follow_redirect",
+        # tun device fields.
+        "tun_name", "tun_desc", "tun_mtu", "tun_gateway", "tun_dns",
+        # wireguard (Xray) fields.
+        "wg_secret_key", "wg_peers", "wg_mtu", "wg_dns",
+        "wg_no_kernel_tun",
+        # mixed fields (auth/username/password shared with socks/http).
+        "udp",
     }
+
+    def validate_studio_document(self, document: dict[str, Any]) -> list[str]:
+        """Preview gate: REALITY identity errors (pasted public_key
+        without/mismatching its private half, malformed shortIds)
+        surface in the dry-run, not only at apply."""
+        try:
+            self.normalize_studio_document(document or {})
+        except CoreError as exc:
+            return [str(exc)]
+        return []
 
     async def apply_studio_document(self, document: dict[str, Any]) -> None:
         """Adopt the studio document as THE running xray configuration."""
+        document = self.normalize_studio_document(document or {})
         inbounds = (document or {}).get("inbounds")
         if not isinstance(inbounds, list) or not inbounds:
             raise CoreError(
@@ -294,9 +417,7 @@ class XrayDriver(BaseCoreDriver):
         if proto not in self._STUDIO_PROTOCOLS:
             raise CoreError(
                 f"studio inbound '{raw.get('tag')}': protocol '{proto}' is not "
-                f"an xray server inbound ({', '.join(sorted(self._STUDIO_PROTOCOLS))}). "
-                "WireGuard is an OUTBOUND-only protocol in Xray (use the "
-                "WireGuard core, or sing-box >= 1.11, for a WireGuard listener)."
+                f"an xray server inbound ({', '.join(sorted(self._STUDIO_PROTOCOLS))})."
             )
         unknown = sorted(set(raw) - self._STUDIO_KNOWN_FIELDS)
         if unknown:
@@ -308,12 +429,107 @@ class XrayDriver(BaseCoreDriver):
         tag = str(raw.get("tag") or "").strip()
         if not tag:
             raise CoreError("studio inbound needs a non-empty tag.")
-        try:
-            port = int(raw["port"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise CoreError(f"studio inbound '{tag}' needs a numeric port.") from exc
+        if proto == "tun":
+            # TUN has no listener (Rebecca parity): no port/listen.
+            port = 0
+        else:
+            try:
+                port = int(raw["port"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise CoreError(
+                    f"studio inbound '{tag}' needs a numeric port.") from exc
+            if not 1 <= port <= 65535:
+                raise CoreError(
+                    f"studio inbound '{tag}': port {port} is outside 1..65535.")
         transport = str(raw.get("transport") or "tcp").lower()
         security = str(raw.get("security") or "none").lower()
+        if proto == "naive":
+            # NaiveProxy's transport IS the protocol (H2 over TLS on tcp,
+            # H3 over QUIC on udp — the core owns both sockets and forces
+            # its transport from settings.network), and TLS with a real
+            # certificate is mandatory: there is no cleartext or REALITY
+            # mode to offer.
+            if transport != "naive":
+                raise CoreError(
+                    f"studio inbound '{tag}': NaiveProxy needs its own "
+                    f"transport ('naive'), not '{transport}' — the wire "
+                    "(tcp/udp/both) is chosen by the naive_network field."
+                )
+            if security != "tls":
+                raise CoreError(
+                    f"studio inbound '{tag}': NaiveProxy requires "
+                    f"security=tls with a real certificate (got "
+                    f"'{security}') — a naive client does a plain TLS "
+                    "handshake, so REALITY/none cannot work."
+                )
+        if proto == "masque":
+            # MASQUE's transport IS the protocol (CONNECT-IP over
+            # HTTP/3 and/or HTTP/2, picked by ALPN) and TLS with a real
+            # certificate is mandatory — REALITY/none cannot work.
+            if transport != "masque":
+                raise CoreError(
+                    f"studio inbound '{tag}': MASQUE needs its own "
+                    f"transport ('masque'), not '{transport}' — the wire "
+                    "(HTTP/3, HTTP/2 or both) is chosen by the "
+                    "masque_mode field."
+                )
+            if security != "tls":
+                raise CoreError(
+                    f"studio inbound '{tag}': MASQUE requires "
+                    f"security=tls with a real certificate (got "
+                    f"'{security}')."
+                )
+        if proto == "hysteria":
+            if transport != "hysteria":
+                raise CoreError(
+                    f"studio inbound '{tag}': Hysteria needs its own "
+                    f"transport ('hysteria'), not '{transport}'.")
+            if security != "tls":
+                raise CoreError(
+                    f"studio inbound '{tag}': Hysteria requires "
+                    f"security=tls with a real certificate (got "
+                    f"'{security}').")
+        if proto in ("tunnel", "tun", "wireguard", "mixed"):
+            # Accountless service inbounds: no stream security layer
+            # exists upstream (Rebecca deletes streamSettings too).
+            if security != "none":
+                raise CoreError(
+                    f"studio inbound '{tag}': {proto} is a service "
+                    f"inbound with no TLS/REALITY layer (got "
+                    f"security={security}).")
+            if transport not in ("tcp", proto):
+                raise CoreError(
+                    f"studio inbound '{tag}': {proto} takes no "
+                    f"transport choice (got '{transport}').")
+        if transport == "xdrive":
+            # XDRIVE is VLESS-only upstream, VLESS Encryption is
+            # mandatory (the storage provider reads every object), flow
+            # is refused, and there is no REALITY/TLS cell — storage
+            # requests carry their own TLS.
+            if proto != "vless":
+                raise CoreError(
+                    f"studio inbound '{tag}': XDRIVE is a VLESS-only "
+                    f"transport (got protocol '{proto}').")
+            if security != "none":
+                raise CoreError(
+                    f"studio inbound '{tag}': XDRIVE takes security=none "
+                    f"(got '{security}') — TLS to the storage comes from "
+                    "the service URL/template, REALITY is refused.")
+            if str(raw.get("flow") or "") not in ("", "none"):
+                raise CoreError(
+                    f"studio inbound '{tag}': XDRIVE refuses flow "
+                    "(upstream rule) — clear the flow field.")
+            mode = str(raw.get("vless_encryption") or "native").lower()
+            if mode not in ("native", "xorpub", "random"):
+                raise CoreError(
+                    f"studio inbound '{tag}': XDRIVE requires VLESS "
+                    "Encryption (native/xorpub/random) — the storage "
+                    "provider can read every object without it.")
+        if proto != "vless" and str(
+                raw.get("vless_encryption") or "none").lower() != "none":
+            raise CoreError(
+                f"studio inbound '{tag}': VLESS Encryption only exists "
+                f"on VLESS (got protocol '{proto}').")
         certificate_keys = ("certificate", "certificate_key",
                             "certificate_path", "certificate_key_path")
         if security != "tls" and any(raw.get(key) for key in certificate_keys):
@@ -322,7 +538,9 @@ class XrayDriver(BaseCoreDriver):
                 "when security=tls; clear the certificate fields for "
                 f"security={security}."
             )
-        if transport not in self._STUDIO_TRANSPORTS:
+        if proto not in ("naive", "masque", "hysteria", "tunnel", "tun",
+                         "wireguard", "mixed") \
+                and transport not in self._STUDIO_TRANSPORTS:
             raise CoreError(
                 f"studio inbound '{tag}': transport '{transport}' is removed/not "
                 "available in current Xray — supported: tcp, ws, httpupgrade, "
@@ -344,27 +562,57 @@ class XrayDriver(BaseCoreDriver):
                 "the protocol's own identity IS the TLS layer; pick TLS or REALITY."
             )
 
-        inbound: dict[str, Any] = {
+        inbound = {
             "tag": tag,
-            "listen": raw.get("listen") or "0.0.0.0",
-            "port": port,
             "protocol": proto,
-            "settings": self._studio_protocol_settings(proto, raw),
-            "streamSettings": self._studio_stream_settings(tag, raw),
-            "sniffing": {
-                "enabled": True,
-                "destOverride": ["http", "tls", "quic"],
-                "routeOnly": True,
-            },
+            "settings": self._studio_protocol_settings(tag, proto, raw),
+            "sniffing": (
+                {"enabled": False} if proto in (
+                    "masque", "hysteria", "tunnel", "tun", "wireguard",
+                    "mixed") or transport == "xdrive" else {
+                    "enabled": True,
+                    "destOverride": ["http", "tls", "quic"],
+                    "routeOnly": True,
+                }
+            ),
         }
+        if proto == "tun":
+            return inbound
+        inbound["listen"] = raw.get("listen") or "0.0.0.0"
+        inbound["port"] = port
+        if proto not in ("tunnel", "wireguard", "mixed"):
+            inbound["streamSettings"] = self._studio_stream_settings(tag, raw)
         return inbound
 
-    @staticmethod
-    def _studio_protocol_settings(proto: str, raw: dict[str, Any]) -> dict[str, Any]:
+    def _studio_protocol_settings(self, tag: str, proto: str,
+                                  raw: dict[str, Any]) -> dict[str, Any]:
         if proto in ("vless", "vmess", "trojan"):
             settings: dict[str, Any] = {"clients": []}
             if proto == "vless":
-                settings["decryption"] = "none"
+                settings["decryption"] = self._vless_decryption(tag, raw)
+                client = str(raw.get("vless_encryption_client") or "").strip()
+                if client:
+                    # ML-KEM-auth pairs: the client half cannot be
+                    # derived from the seed, so it rides along in the
+                    # native settings for delivery (Xray ignores the
+                    # extra key, same pattern as reality publicKey).
+                    from app.xray.vlessenc import (
+                        VlessEncError, parse_encryption)
+
+                    try:
+                        parsed_client = parse_encryption(client)
+                    except VlessEncError as exc:
+                        raise CoreError(
+                            f"studio inbound '{tag}': {exc}") from exc
+                    mode = str(raw.get("vless_encryption")
+                               or "native").lower()
+                    if parsed_client["mode"] != mode:
+                        raise CoreError(
+                            f"studio inbound '{tag}': client encryption "
+                            f"mode '{parsed_client['mode']}' does not match "
+                            f"the inbound mode '{mode}' — both sides must "
+                            "use the same appearance mode.")
+                    settings["encryption"] = client
             return settings
         if proto == "shadowsocks":
             method = str(raw.get("method") or "")
@@ -407,6 +655,37 @@ class XrayDriver(BaseCoreDriver):
                     )
                 settings["accounts"] = [{"user": str(user), "pass": str(password)}]
             return settings
+        if proto == "naive":
+            return XrayDriver._studio_naive_settings(raw)
+        if proto == "masque":
+            return XrayDriver._studio_masque_settings(raw)
+        if proto == "hysteria":
+            return {"version": 2, "clients": []}
+        if proto == "mixed":
+            auth = str(raw.get("auth") or "password").lower()
+            if auth not in ("password", "noauth"):
+                raise CoreError(
+                    f"studio inbound '{tag}': mixed auth must be "
+                    "password or noauth.")
+            settings = {"auth": auth,
+                        "udp": bool(raw.get("udp", True)),
+                        "ip": "127.0.0.1"}
+            if auth == "password":
+                user, password = raw.get("username"), raw.get("password")
+                if not (user and password):
+                    raise CoreError(
+                        "a mixed inbound with password auth needs "
+                        "username AND password (per-user accounts live "
+                        "on the sing-box mixed inbound).")
+                settings["accounts"] = [
+                    {"user": str(user), "pass": str(password)}]
+            return settings
+        if proto == "tunnel":
+            return XrayDriver._studio_tunnel_settings(tag, raw)
+        if proto == "tun":
+            return XrayDriver._studio_tun_settings(tag, raw)
+        if proto == "wireguard":
+            return self._studio_wireguard_settings(tag, raw)
         # dokodemo-door (port-forward; the DNS-relay preset targets resolver:53)
         address = str(raw.get("address") or "").strip()
         if not address:
@@ -418,6 +697,516 @@ class XrayDriver(BaseCoreDriver):
         if not 1 <= target_port <= 65535:
             raise CoreError("dokodemo-door needs a target port between 1 and 65535.")
         return {"address": address, "port": target_port, "network": "tcp,udp"}
+
+    @staticmethod
+    def _studio_tunnel_settings(tag: str, raw: dict[str, Any]) -> dict[str, Any]:
+        """tunnel = dokodemo-door successor: rewriteAddress/Port,
+        portMap and followRedirect (Rebecca's exact settings shape)."""
+        network = str(raw.get("allowed_network") or "tcp,udp").lower()
+        network = network.replace(" ", "")
+        if network == "udp,tcp":
+            network = "tcp,udp"
+        if network not in ("tcp", "udp", "tcp,udp"):
+            raise CoreError(
+                f"studio inbound '{tag}': allowed_network must be "
+                "tcp, udp or tcp,udp.")
+        port_map: dict[str, str] = {}
+        raw_map = raw.get("port_map")
+        if isinstance(raw_map, dict):
+            port_map = {str(k): str(v) for k, v in raw_map.items()
+                        if str(k).strip() and str(v).strip()}
+        elif isinstance(raw_map, str) and raw_map.strip():
+            for line in raw_map.replace(",", "\n").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if "=" not in line:
+                    raise CoreError(
+                        f"studio inbound '{tag}': port_map line "
+                        f"{line!r} needs the form 53=1.1.1.1:53.")
+                key, _, value = line.partition("=")
+                port_map[key.strip()] = value.strip()
+        follow = bool(raw.get("follow_redirect"))
+        settings: dict[str, Any] = {
+            "portMap": port_map,
+            "allowedNetwork": network,
+            "followRedirect": follow,
+        }
+        address = str(raw.get("rewrite_address") or raw.get("address")
+                      or "").strip()
+        if address:
+            settings["rewriteAddress"] = address
+        rewrite_port = raw.get("rewrite_port") or raw.get("target_port")
+        if rewrite_port not in (None, ""):
+            try:
+                rewrite_port = int(rewrite_port)
+            except (TypeError, ValueError) as exc:
+                raise CoreError(
+                    f"studio inbound '{tag}': rewrite_port must be "
+                    "numeric.") from exc
+            if not 1 <= rewrite_port <= 65535:
+                raise CoreError(
+                    f"studio inbound '{tag}': rewrite_port must be "
+                    "between 1 and 65535.")
+            settings["rewritePort"] = rewrite_port
+        if not address and not port_map and not follow:
+            raise CoreError(
+                f"studio inbound '{tag}': tunnel needs a "
+                "rewrite_address, a port_map entry or follow_redirect.")
+        return settings
+
+    @staticmethod
+    def _studio_tun_settings(tag: str, raw: dict[str, Any]) -> dict[str, Any]:
+        """tun = server TUN device feeding routing (no listener, no
+        users; Rebecca's settings shape, system routing NOT auto-
+        captured unless the operator sets it in Advanced Mode)."""
+        name = str(raw.get("tun_name") or "xray0").strip()
+        if not name or len(name) > 15 or any(
+                c.isspace() for c in name):
+            raise CoreError(
+                f"studio inbound '{tag}': tun_name must be a short "
+                "interface name (max 15 chars, no spaces).")
+        try:
+            mtu = int(raw.get("tun_mtu") or 1500)
+        except (TypeError, ValueError) as exc:
+            raise CoreError(
+                f"studio inbound '{tag}': tun_mtu must be numeric."
+            ) from exc
+        if mtu < 0:
+            raise CoreError(
+                f"studio inbound '{tag}': tun_mtu cannot be negative.")
+        def _list(value: Any) -> list[str]:
+            if isinstance(value, list):
+                return [str(v).strip() for v in value if str(v).strip()]
+            return [v.strip() for v in str(value or "").split(",")
+                    if v.strip()]
+        settings: dict[str, Any] = {
+            "name": name,
+            "mtu": mtu,
+            "gateway": _list(raw.get("tun_gateway")),
+            "dns": _list(raw.get("tun_dns")),
+            "userLevel": 0,
+            "autoSystemRoutingTable": [],
+            "autoOutboundsInterface": "auto",
+        }
+        desc = str(raw.get("tun_desc") or "").strip()
+        if desc:
+            settings["desc"] = desc
+        return settings
+
+    def _studio_wireguard_settings(self, tag: str,
+                                   raw: dict[str, Any]) -> dict[str, Any]:
+        """wireguard (Xray) = static-peer WireGuard listener (Rebecca
+        ``wireguard-xray``). Per-user WireGuard lives on the WireGuard
+        core; here peers are operator-managed, exactly as upstream.
+        A blank server secret is minted once and persisted like the
+        wizard certs, so re-applying never rotates the server key."""
+        import base64 as _b64
+
+        def _valid_key(value: str) -> bool:
+            value = value.strip()
+            for decoder in (_b64.b64decode, _b64.urlsafe_b64decode):
+                try:
+                    if len(decoder(value + "=" * (-len(value) % 4))) == 32:
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                return len(bytes.fromhex(value)) == 32
+            except ValueError:
+                return False
+
+        secret = str(raw.get("wg_secret_key") or "").strip()
+        if secret and not _valid_key(secret):
+            raise CoreError(
+                f"studio inbound '{tag}': wg_secret_key must be a "
+                "32-byte WireGuard key.")
+        if not secret:
+            secret = self._materialize_wg_xray_key(tag)
+        try:
+            mtu = int(raw.get("wg_mtu") or 1420)
+        except (TypeError, ValueError) as exc:
+            raise CoreError(
+                f"studio inbound '{tag}': wg_mtu must be numeric."
+            ) from exc
+        if mtu < 1:
+            raise CoreError(
+                f"studio inbound '{tag}': wg_mtu must be at least 1.")
+        peers: list[dict[str, Any]] = []
+        raw_peers = raw.get("wg_peers")
+        peer_rows: list[dict[str, Any]] = []
+        if isinstance(raw_peers, list):
+            peer_rows = [p for p in raw_peers if isinstance(p, dict)]
+        elif isinstance(raw_peers, str) and raw_peers.strip():
+            text = raw_peers.strip()
+            if text.startswith("["):
+                import json as _json
+                try:
+                    peer_rows = _json.loads(text)
+                except ValueError as exc:
+                    raise CoreError(
+                        f"studio inbound '{tag}': wg_peers is not "
+                        "valid JSON.") from exc
+            else:
+                for line in text.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parts = [p.strip() for p in line.split(",")]
+                    peer_rows.append({
+                        "publicKey": parts[0],
+                        "allowedIPs": parts[1:] or ["0.0.0.0/0"],
+                    })
+        for peer in peer_rows:
+            public = str(peer.get("publicKey") or "").strip()
+            if not _valid_key(public):
+                raise CoreError(
+                    f"studio inbound '{tag}': every wg peer needs a "
+                    "32-byte publicKey.")
+            allowed = peer.get("allowedIPs") or []
+            if isinstance(allowed, str):
+                allowed = [a.strip() for a in allowed.split(",")
+                           if a.strip()]
+            normalized: dict[str, Any] = {
+                "publicKey": public,
+                "allowedIPs": [str(a) for a in allowed],
+            }
+            psk = str(peer.get("preSharedKey") or "").strip()
+            if psk:
+                if not _valid_key(psk):
+                    raise CoreError(
+                        f"studio inbound '{tag}': peer preSharedKey "
+                        "must be a 32-byte WireGuard key.")
+                normalized["preSharedKey"] = psk
+            if peer.get("keepAlive") not in (None, ""):
+                normalized["keepAlive"] = int(peer["keepAlive"])
+            peers.append(normalized)
+        settings: dict[str, Any] = {
+            "mtu": mtu,
+            "secretKey": secret,
+            "peers": peers,
+            "noKernelTun": bool(raw.get("wg_no_kernel_tun", True)),
+        }
+        dns = str(raw.get("wg_dns") or "").strip()
+        if dns:
+            settings["dns"] = dns
+        return settings
+
+    def _materialize_wg_xray_key(self, tag: str) -> str:
+        """Per-inbound Xray-WireGuard server key, persisted 0600 in
+        the cert dir and reused on every re-apply/edit."""
+        import re as _re
+
+        safe_tag = _re.sub(r"[^A-Za-z0-9_.-]+", "_", tag)
+        cert_dir = self.settings.get("cert_dir") or "/var/lib/zagros/cores/xray/certs"
+        key_path = os.path.join(cert_dir, f"{safe_tag}.wgxray.key")
+        try:
+            with open(key_path, encoding="ascii") as fh:
+                existing = fh.read().strip()
+            if existing:
+                return existing
+        except OSError:
+            pass
+        # Curve25519 private key in WireGuard base64 form.
+        import base64 as _b64
+
+        raw_key = bytearray(secrets.token_bytes(32))
+        raw_key[0] &= 248
+        raw_key[31] &= 127
+        raw_key[31] |= 64
+        secret = _b64.b64encode(bytes(raw_key)).decode()
+        os.makedirs(cert_dir, exist_ok=True)
+        tmp = f"{key_path}.tmp"
+        with open(tmp, "w", encoding="ascii") as fh:
+            fh.write(secret + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, key_path)
+        return secret
+
+    def _vless_decryption(self, tag: str, raw: dict[str, Any]) -> str:
+        """Wizard VLESS-Encryption fields → native ``decryption`` string.
+
+        Mode none (and not XDRIVE) → "none". Otherwise: an operator-
+        pasted decryption string is validated (mode must match the
+        picker); blank auto-generates X25519 authentication — the
+        private key is materialized 0600 in the cert dir per tag and
+        REUSED on every re-apply/edit (minting fresh keys per apply
+        would break every delivered client link, same trap the
+        self-signed cert reuse avoids). Changing mode/ticket re-wraps
+        the same key."""
+        from app.xray.vlessenc import (
+            MODES, VlessEncError, make_decryption, parse_decryption)
+
+        transport = str(raw.get("transport") or "tcp").lower()
+        mode = str(raw.get("vless_encryption") or
+                   ("native" if transport == "xdrive" else "none")).lower()
+        if mode == "none":
+            if transport == "xdrive":
+                raise CoreError(
+                    f"studio inbound '{tag}': XDRIVE requires VLESS "
+                    "Encryption — pick native/xorpub/random.")
+            return "none"
+        if mode not in MODES:
+            raise CoreError(
+                f"studio inbound '{tag}': vless_encryption '{mode}' is "
+                f"not one of none, {', '.join(MODES)}.")
+        pasted = str(raw.get("vless_decryption") or "").strip()
+        if pasted:
+            try:
+                parsed = parse_decryption(pasted)
+            except VlessEncError as exc:
+                raise CoreError(f"studio inbound '{tag}': {exc}") from exc
+            if parsed["mode"] != mode:
+                raise CoreError(
+                    f"studio inbound '{tag}': pasted decryption mode "
+                    f"'{parsed['mode']}' does not match the picker "
+                    f"'{mode}' — both sides must use the same mode.")
+            return pasted
+        ticket_raw = raw.get("vless_encryption_ticket")
+        try:
+            ticket = int(600 if ticket_raw in (None, "") else ticket_raw)
+        except (TypeError, ValueError) as exc:
+            raise CoreError(
+                f"studio inbound '{tag}': vless_encryption_ticket must "
+                "be seconds (a number).") from exc
+        if not 1 <= ticket <= 86400:
+            raise CoreError(
+                f"studio inbound '{tag}': vless_encryption_ticket "
+                f"{ticket} is outside 1..86400 seconds.")
+        private, _public = self._materialize_vless_enc_key(tag)
+        return make_decryption(mode, ticket, private)
+
+    def _materialize_vless_enc_key(self, tag: str) -> tuple[str, str]:
+        """Per-inbound X25519 auth keypair, persisted like wizard certs."""
+        import re as _re
+
+        safe_tag = _re.sub(r"[^A-Za-z0-9_.-]+", "_", tag)
+        cert_dir = self.settings.get("cert_dir") or "/var/lib/zagros/cores/xray/certs"
+        key_path = os.path.join(cert_dir, f"{safe_tag}.vlessenc.key")
+        try:
+            with open(key_path, encoding="ascii") as fh:
+                private = fh.read().strip()
+            if private:
+                import base64
+
+                raw = base64.urlsafe_b64decode(
+                    private + "=" * (-len(private) % 4))
+                if len(raw) == 32:
+                    from app.crypto import x25519
+
+                    public = base64.urlsafe_b64encode(
+                        x25519.public_from_private(raw)).rstrip(b"=").decode()
+                    return private, public
+        except (OSError, ValueError):
+            pass
+        private, public = self._xray_x25519_keypair()
+        os.makedirs(cert_dir, exist_ok=True)
+        tmp = f"{key_path}.tmp"
+        with open(tmp, "w", encoding="ascii") as fh:
+            fh.write(private + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, key_path)
+        return private, public
+
+    @staticmethod
+    def _studio_naive_settings(raw: dict[str, Any]) -> dict[str, Any]:
+        """Wizard fields → native naive ``settings`` (clients are attached
+        by the account layer, exactly like the other protocols).
+
+        ``network`` is the single source of truth for the wire: ``tcp`` =
+        HTTP/2 over TLS, ``udp`` = HTTP/3 over QUIC, ``tcp,udp`` = both on
+        the same port. The masquerade is the in-core decoy the patched
+        core serves to anything that is not an authenticated CONNECT —
+        since naiveproxy v147 the client itself fetches ``/``, so this is
+        part of the protocol, not decoration.
+        """
+        tag = str(raw.get("tag") or "")
+        wire = str(raw.get("naive_network") or "tcp,udp").strip().lower()
+        if wire not in ("tcp", "udp", "tcp,udp"):
+            raise CoreError(
+                f"studio inbound '{tag}': naive_network '{wire}' is not a "
+                "naive wire — supported: tcp (HTTP/2), udp (HTTP/3), "
+                "tcp,udp (both)."
+            )
+        settings: dict[str, Any] = {"clients": [], "network": wire}
+        realm = str(raw.get("realm") or "").strip()
+        if realm:
+            settings["realm"] = realm
+
+        mtype = str(raw.get("masquerade_type") or "404").strip().lower()
+        if mtype not in ("404", "file", "proxy", "string"):
+            raise CoreError(
+                f"studio inbound '{tag}': masquerade_type '{mtype}' is "
+                "not a naive masquerade — supported: 404, file, proxy, string."
+            )
+        masquerade: dict[str, Any] = {"type": mtype}
+        if mtype == "file":
+            directory = str(raw.get("masquerade_file") or "").strip()
+            if not directory:
+                raise CoreError(
+                    f"studio inbound '{tag}': masquerade type 'file' "
+                    "needs the directory to serve (masquerade_file)."
+                )
+            masquerade["file"] = directory
+        elif mtype == "proxy":
+            url = str(raw.get("masquerade_url") or "").strip()
+            if not url:
+                raise CoreError(
+                    f"studio inbound '{tag}': masquerade type 'proxy' "
+                    "needs the URL to reverse-proxy (masquerade_url)."
+                )
+            masquerade["url"] = url
+            if raw.get("masquerade_rewrite_host"):
+                masquerade["rewriteHost"] = True
+            if raw.get("masquerade_insecure"):
+                masquerade["insecure"] = True
+        elif mtype == "string":
+            masquerade["string"] = str(raw.get("masquerade_string") or "")
+            if raw.get("masquerade_headers"):
+                from app.studio.headers import parse_http_headers
+
+                headers = parse_http_headers(
+                    raw.get("masquerade_headers"),
+                    context=f"naive inbound '{tag}' masquerade")
+                if headers:
+                    masquerade["headers"] = headers
+            if raw.get("masquerade_status_code"):
+                try:
+                    masquerade["statusCode"] = int(raw["masquerade_status_code"])
+                except (TypeError, ValueError) as exc:
+                    raise CoreError(
+                        f"studio inbound '{tag}': masquerade_status_code "
+                        "must be numeric.") from exc
+        settings["masquerade"] = masquerade
+        return settings
+
+    @staticmethod
+    def _studio_masque_settings(raw: dict[str, Any]) -> dict[str, Any]:
+        """Wizard fields → native masque ``settings`` (clients are
+        attached by the account layer as ``{email, pass}``).
+
+        ``address`` is the tunnel address pool (required by the core):
+        the first address is the server's own, the rest are leased to
+        tunnels. The default pool is quality-neutral and auto-configured
+        (the operator's model); it only surfaces in the collapsed advanced
+        section. MTU defaults to the core's 1280.
+        """
+        import ipaddress
+
+        tag = str(raw.get("tag") or "")
+        pool_raw = str(raw.get("masque_address") or "10.99.0.1/24").strip()
+        pool = [part.strip() for part in pool_raw.split(",") if part.strip()]
+        if not pool or len(pool) > 2:
+            raise CoreError(
+                f"studio inbound '{tag}': masque_address needs one IPv4 "
+                "and/or one IPv6 prefix, comma separated "
+                "(e.g. 10.99.0.1/24).")
+        seen_families: set[int] = set()
+        for prefix in pool:
+            try:
+                iface = ipaddress.ip_interface(prefix)
+            except ValueError as exc:
+                raise CoreError(
+                    f"studio inbound '{tag}': masque_address "
+                    f"'{prefix}' is not an IP prefix.") from exc
+            if iface.version in seen_families:
+                raise CoreError(
+                    f"studio inbound '{tag}': masque_address carries "
+                    "two prefixes of one family — at most one IPv4 and "
+                    "one IPv6.")
+            seen_families.add(iface.version)
+            max_prefix = 30 if iface.version == 4 else 126
+            if iface.network.prefixlen > max_prefix:
+                raise CoreError(
+                    f"studio inbound '{tag}': masque_address "
+                    f"'{prefix}' is too small — prefix length at most "
+                    f"{max_prefix} for IPv{iface.version}.")
+        settings: dict[str, Any] = {"clients": [], "address": pool}
+        mtu_raw = raw.get("masque_mtu")
+        if mtu_raw not in (None, ""):
+            try:
+                mtu = int(mtu_raw)
+            except (TypeError, ValueError) as exc:
+                raise CoreError(
+                    f"studio inbound '{tag}': masque_mtu must be "
+                    "numeric.") from exc
+            if not 1280 <= mtu <= 65535:
+                raise CoreError(
+                    f"studio inbound '{tag}': masque_mtu {mtu} is "
+                    "outside the core's 1280..65535 range.")
+            settings["mtu"] = mtu
+        return settings
+
+    @staticmethod
+    def _masque_alpn(raw: Mapping[str, Any]) -> list[str]:
+        """masque_mode → tlsSettings.alpn (the core's wire selector):
+        h3 = HTTP/3/UDP only, h2 = HTTP/2/TCP only, both (default) =
+        both wires on the same port."""
+        mode = str(raw.get("masque_mode") or "both").strip().lower()
+        if mode == "h3":
+            return ["h3"]
+        if mode == "h2":
+            return ["h2"]
+        if mode == "both":
+            return ["h3", "h2"]
+        raise CoreError(
+            f"masque_mode '{mode}' is not a MASQUE wire — supported: "
+            "both (HTTP/3 + HTTP/2), h3 (HTTP/3/UDP), h2 (HTTP/2/TCP).")
+
+    @staticmethod
+    def _studio_xdrive_settings(tag: str, raw: dict[str, Any]) -> dict[str, Any]:
+        """Wizard XDRIVE fields → native ``xdriveSettings`` (validated
+        by the shared grammar in app.xray.vlessenc)."""
+        import json as _json
+
+        from app.xray.vlessenc import VlessEncError, validate_xdrive_settings
+
+        service = str(raw.get("xdrive_service") or "google-drive").lower()
+        secrets = [str(raw.get(f"xdrive_secret{i}") or "")
+                   for i in (1, 2, 3)]
+        while secrets and not secrets[-1]:
+            secrets.pop()
+        settings: dict[str, Any] = {
+            "service": service,
+            "remoteFolder": str(raw.get("xdrive_remote_folder") or ""),
+            "secrets": secrets,
+        }
+        if service == "s3":
+            settings["s3"] = {
+                "endpoint": str(raw.get("xdrive_s3_endpoint") or ""),
+                "bucket": str(raw.get("xdrive_s3_bucket") or ""),
+                "region": str(raw.get("xdrive_s3_region") or "us-east-1"),
+                "pathStyle": raw.get("xdrive_s3_path_style") is not False
+                and str(raw.get("xdrive_s3_path_style")).lower() != "false",
+            }
+        if service == "template":
+            template_raw = raw.get("xdrive_template")
+            if isinstance(template_raw, str) and template_raw.strip():
+                try:
+                    settings["template"] = _json.loads(template_raw)
+                except ValueError as exc:
+                    raise CoreError(
+                        f"studio inbound '{tag}': xdrive_template is "
+                        "not valid JSON.") from exc
+            elif isinstance(template_raw, dict):
+                settings["template"] = template_raw
+            folder = str(raw.get("xdrive_remote_folder") or "")
+            if folder:
+                settings["remoteFolder"] = folder
+        for wizard_key, native_key in (
+                ("xdrive_segment_bytes", "segmentBytes"),
+                ("xdrive_flush_interval_ms", "flushIntervalMs"),
+                ("xdrive_poll_interval_ms", "pollIntervalMs"),
+                ("xdrive_max_poll_interval_ms", "maxPollIntervalMs"),
+                ("xdrive_eager_window_ms", "eagerWindowMs"),
+                ("xdrive_concurrency", "concurrency")):
+            value = raw.get(wizard_key)
+            if value not in (None, ""):
+                settings[native_key] = value
+        try:
+            return validate_xdrive_settings(settings)
+        except VlessEncError as exc:
+            raise CoreError(f"studio inbound '{tag}': {exc}") from exc
 
     def _studio_stream_settings(self, tag: str, raw: dict[str, Any]) -> dict[str, Any]:
         net = str(raw.get("transport") or "tcp").lower()
@@ -476,10 +1265,45 @@ class XrayDriver(BaseCoreDriver):
             camouflage = self._studio_tcp_settings(tag, raw)
             if camouflage:
                 stream["tcpSettings"] = camouflage
+        elif net == "hysteria":
+            try:
+                idle = int(raw.get("hysteria_udp_idle_timeout") or 60)
+            except (TypeError, ValueError) as exc:
+                raise CoreError(
+                    f"studio inbound '{tag}': "
+                    "hysteria_udp_idle_timeout must be numeric.") from exc
+            if idle < 0:
+                raise CoreError(
+                    f"studio inbound '{tag}': "
+                    "hysteria_udp_idle_timeout cannot be negative.")
+            hysteria_settings: dict[str, Any] = {
+                "version": 2, "udpIdleTimeout": idle}
+            masquerade_url = str(
+                raw.get("hysteria_masquerade_url") or "").strip()
+            if masquerade_url:
+                hysteria_settings["masquerade"] = {
+                    "type": "proxy", "url": masquerade_url}
+            stream["hysteriaSettings"] = hysteria_settings
+        elif net == "masque":
+            path = str(raw.get("path") or "/.well-known/masque/ip/*/*/").strip()
+            if not path.startswith("/"):
+                raise CoreError(
+                    f"studio inbound '{tag}': MASQUE path must start "
+                    f"with '/', got '{path}'.")
+            stream["masqueSettings"] = {"path": path}
+        elif net == "xdrive":
+            stream["xdriveSettings"] = self._studio_xdrive_settings(tag, raw)
+        elif net == "naive":
+            # The core forces this transport from settings.network at
+            # load (NormalizeNaiveInboundStream); the stream carries the
+            # TLS material and mirrors the wire for readability.
+            wire = str(raw.get("naive_network") or "tcp,udp").strip().lower()
+            stream["naiveSettings"] = {"network": wire}
         else:
             raise CoreError(
                 f"xray cannot serve transport '{net}' — supported: tcp, ws, "
-                "httpupgrade, grpc, xhttp, mkcp."
+                "httpupgrade, grpc, xhttp, mkcp, naive, masque, hysteria, "
+                "xdrive."
             )
         stream.update(self._studio_security(tag, raw))
         return stream
@@ -576,6 +1400,10 @@ class XrayDriver(BaseCoreDriver):
     def _studio_security(self, tag: str, raw: dict[str, Any]) -> dict[str, Any]:
         security = str(raw.get("security") or "none").lower()
         alpn = [a for a in (raw.get("alpn") or []) if a]
+        if str(raw.get("protocol") or "") == "masque":
+            # ALPN *is* the MASQUE wire selector in the core; the
+            # generic ALPN picker must not fight masque_mode.
+            alpn = self._masque_alpn(raw)
         if security == "none":
             return {"security": "none"}
         if security == "tls":
@@ -616,9 +1444,9 @@ class XrayDriver(BaseCoreDriver):
                     f"Reality inbound '{tag}' needs a camouflage target (SNI) — "
                     "a TLSv1.3+h2 site the server masquerades as."
                 )
-            private, public = self._xray_x25519_keypair()
-            import secrets as _secrets
+            from app.cores.reality import resolve_reality
 
+            private, public, short_ids = resolve_reality(raw, tag=tag)
             return {
                 "security": "reality",
                 "realitySettings": {
@@ -630,8 +1458,10 @@ class XrayDriver(BaseCoreDriver):
                     # the legacy catalog resolver reads publicKey back for
                     # share links; the extra key is documented in the bridge
                     # contract (Xray accepts it in the reality settings).
-                    "publicKey": str(raw.get("public_key") or "") or public,
-                    "shortIds": [_secrets.token_hex(8)],
+                    # Derived from the persisted private key — never a
+                    # pasted value that could disagree with the listener.
+                    "publicKey": public,
+                    "shortIds": short_ids,
                 },
             }
         raise CoreError(f"unknown security '{security}' for inbound '{tag}'.")
@@ -717,8 +1547,13 @@ class XrayDriver(BaseCoreDriver):
                 with open(path, encoding="utf-8") as fh:
                     if fh.read() == text:
                         continue  # idempotent — no needless restart ripple
-            with open(path, "w", encoding="utf-8") as fh:
+            # §3 L6: atomic publish (tmp + os.replace) — a direct
+            # truncation killed mid-write left a broken cert/key the
+            # core then refused to start with.
+            _tmp = f"{path}.tmp"
+            with open(_tmp, "w", encoding="utf-8") as fh:
                 fh.write(text)
+            os.replace(_tmp, path)
             os.chmod(path, mode)
         self._set_certificate_trust_marker(tag, cert_path)
         return cert_path, key_path
@@ -755,7 +1590,7 @@ class XrayDriver(BaseCoreDriver):
 
         if account.protocol in {"vless", "vmess"}:
             account.settings.setdefault("id", str(uuid.uuid4()))
-        elif account.protocol in {"trojan", "shadowsocks"}:
+        elif account.protocol in {"trojan", "shadowsocks", "naive", "masque"}:
             account.settings.setdefault("password", secrets.token_urlsafe(24))
         if account.protocol == "shadowsocks":
             account.settings.setdefault("method", "chacha20-ietf-poly1305")
@@ -774,6 +1609,33 @@ class XrayDriver(BaseCoreDriver):
                                  or "chacha20-ietf-poly1305")
         if account.protocol in ("vless", "trojan"):
             cleaned.setdefault("flow", FLOW_NONE)
+        if account.protocol == "naive":
+            # The Basic-auth username defaults to the account EMAIL — the
+            # identity the core stamps on the client (legacy
+            # include_db_users: "<legacy_id>.<username>") and the name the
+            # core's validator falls back to when no username is stored.
+            # The platform account_id ("<legacy_id>.<username>.naive")
+            # carries the protocol suffix and is NOT an authenticable
+            # name: a link presenting it can never log in (live proof,
+            # cores14: 407 with the account_id, success with the email).
+            # Strip the ".<protocol>" suffix to recover the email; an
+            # account_id without the suffix is already the email.
+            username = cleaned.get("username")
+            if not username:
+                base = account.account_id
+                suffix = f".{account.protocol}"
+                if base.endswith(suffix):
+                    base = base[: -len(suffix)]
+                username = base
+            cleaned["username"] = str(username)
+        if account.protocol == "masque":
+            # Basic username == account email in the core. The platform
+            # account_id carries a ".masque" suffix that must never be
+            # presented as a username; strip it (same trap as naive).
+            base = account.account_id
+            if base.endswith(".masque"):
+                base = base[: -len(".masque")]
+            cleaned["username"] = base
         return cleaned
 
     @staticmethod
@@ -785,9 +1647,15 @@ class XrayDriver(BaseCoreDriver):
         if flow:
             network = inbound.get("network", "tcp")
             tls_level = inbound.get("tls", "none")
+            # XDRIVE refuses flow upstream; VLESS Encryption can carry
+            # Vision without TLS (upstream rule), other transports cannot.
+            encrypted = bool(inbound.get("vless_encryption"))
             if (
-                network not in ("tcp", "kcp")
-                or (network in ("tcp", "kcp") and tls_level not in ("tls", "reality"))
+                network == "xdrive"
+                or network not in ("tcp", "kcp")
+                or (network in ("tcp", "kcp")
+                    and tls_level not in ("tls", "reality")
+                    and not encrypted)
                 or inbound.get("header_type", "") == "http"
             ):
                 adjusted["flow"] = FLOW_NONE
@@ -812,8 +1680,27 @@ class XrayDriver(BaseCoreDriver):
             if not port:
                 continue
             network = str(inbound.get("network") or "tcp").lower()
-            transports = ("tcp", "udp") if inbound.get("protocol") in {"shadowsocks", "socks"} else (
-                ("udp",) if network in {"quic", "kcp", "mkcp"} else ("tcp",))
+            if network == "xdrive":
+                # storage transport: no socket is opened, the port is
+                # a formality — claiming it would block real listeners.
+                continue
+            if inbound.get("protocol") == "masque":
+                # one port, up to two wires: h3 = UDP, h2 = TCP
+                mode = str(inbound.get("masque_mode") or "both").lower()
+                transports = (("udp",) if mode == "h3" else
+                              ("tcp",) if mode == "h2" else ("tcp", "udp"))
+            elif inbound.get("protocol") == "naive":
+                # one port, up to two wires: tcp = H2 listener, udp = H3
+                wire = str(inbound.get("naive_network") or "tcp,udp").lower()
+                transports = (("tcp", "udp") if wire == "tcp,udp" else
+                              ("udp",) if wire == "udp" else ("tcp",))
+            else:
+                transports = ("tcp", "udp") if inbound.get("protocol") in {
+                    "shadowsocks", "socks", "tunnel", "mixed",
+                    "dokodemo-door"} else (
+                    ("udp",) if network in {"quic", "kcp", "mkcp", "hysteria"}
+                    or inbound.get("protocol") in {"hysteria", "wireguard"}
+                    else ("tcp",))
             for transport in transports:
                 claims.append(ListenerClaim(
                     core_id=self.metadata.id,
@@ -871,6 +1758,10 @@ class XrayDriver(BaseCoreDriver):
                 "(release pin: %s)", exe, self.settings.get("release_version") or "latest")
             settings = dict(self.settings)
             settings["executable_path"] = exe
+            if _naive_inbound_tags(settings):
+                # self-heal must restore the NAIVE track, not a stock
+                # build the config would reject wholesale.
+                settings["release_track"] = "naive"
             await asyncio.to_thread(_install_xray, settings)
 
     async def status(self) -> CoreStatus:
@@ -912,10 +1803,14 @@ class XrayDriver(BaseCoreDriver):
                 f"No active xray inbound matches protocol '{protocol}' "
                 f"for account '{account.account_id}'."
             )
+        # MASQUE's Basic username is the account email itself; the
+        # platform account_id's ".masque" suffix is not authenticable.
+        email = settings.pop("username", account.account_id) \
+            if protocol == "masque" else account.account_id
         for tag, info in targets.items():
             per_inbound = self._apply_flow_policy(settings, info)
             await asyncio.to_thread(
-                self._backend.add_user, tag, protocol, account.account_id, per_inbound
+                self._backend.add_user, tag, protocol, email, per_inbound
             )
 
     async def update_account(self, account: UserAccount) -> None:
@@ -926,8 +1821,12 @@ class XrayDriver(BaseCoreDriver):
 
     async def delete_account(self, account_id: str) -> None:
         inbounds = await self._inbounds()
-        for tag in inbounds:
-            await asyncio.to_thread(self._backend.remove_user, tag, account_id)
+        for tag, info in inbounds.items():
+            # MASQUE users live under the bare email (see create_account).
+            email = account_id
+            if info.get("protocol") == "masque" and email.endswith(".masque"):
+                email = email[: -len(".masque")]
+            await asyncio.to_thread(self._backend.remove_user, tag, email)
 
     async def suspend_account(self, account_id: str) -> None:
         # xray has no "disabled user" concept — removal *is* suspension.
@@ -937,11 +1836,30 @@ class XrayDriver(BaseCoreDriver):
         await self.create_account(account)
 
     async def sync_accounts(self, accounts: list[UserAccount]) -> None:
-        """Converge the core to the desired set after downtime."""
+        """Converge the core to the desired set after downtime.
+
+        Per-account isolation: one unreconcilable account (e.g. a
+        legacy vmess row whose inbound was deleted) must not abort
+        the sweep — the old delete-all/create-all shape deleted every
+        account first, then died on the bad row, leaving every later
+        account (live proof: MASQUE) permanently absent from the core
+        while hydration retried. Errors are collected and the first
+        is re-raised after every account was attempted, so callers
+        still see the deferral.
+        """
+        first_error: Exception | None = None
         for account in accounts:
-            await self.delete_account(account.account_id)
+            try:
+                await self.delete_account(account.account_id)
+            except Exception as exc:  # noqa: BLE001 — isolate per account
+                first_error = first_error or exc
         for account in accounts:
-            await self.create_account(account)
+            try:
+                await self.create_account(account)
+            except Exception as exc:  # noqa: BLE001 — isolate per account
+                first_error = first_error or exc
+        if first_error is not None:
+            raise first_error
 
     # ------------------------------------------------------------------ #
     # statistics
@@ -1064,6 +1982,10 @@ class XrayDriver(BaseCoreDriver):
             if row is None:
                 return None
             return {
+                # legacy id: ACCOUNT_EMAIL ("<id>.<username>") is the
+                # Basic-auth username for naive/masque delivery — the
+                # platform account_id carries a different id space.
+                "id": row.id,
                 "username": row.username,
                 "status": row.status,
                 "expire": row.expire,
@@ -1088,8 +2010,17 @@ class XrayDriver(BaseCoreDriver):
                 "SERVER_IP": "", "SERVER_IPV6": "", "USERNAME": username,
                 "DATA_USAGE": "0", "DATA_LIMIT": "∞", "DATA_LEFT": "∞",
                 "DAYS_LEFT": "∞", "EXPIRE_DATE": "∞", "JALALI_EXPIRE_DATE": "∞",
-                "TIME_LEFT": "∞", "STATUS_EMOJI": "", "STATUS_TEXT": "",
+                "TIME_LEFT": "∞", "STATUS_EMOJI": "", "STATUS_TEXT": "", "user_id": "", "USER_ID": "",
             })
+
+    @staticmethod
+    def _rotation_pick(host: dict, field: str, values: list) -> str:
+        from app.portal.hostengine import select_rotation
+
+        return select_rotation(
+            list(values), host.get(f"{field}_selection_mode"),
+            host.get(f"{field}_selection_ttl"),
+            f"{host.get('remark')}|{field}")
 
     @staticmethod
     def _render_host_value(value: str | None, variables: Mapping[str, Any],
@@ -1098,7 +2029,11 @@ class XrayDriver(BaseCoreDriver):
             return value
         if wild:
             value = value.replace("*", secrets.token_hex(8))
-        return value.format_map(variables)
+        try:
+            return value.format_map(variables)
+        except Exception:  # noqa: BLE001 — §4 M7: a malformed host template
+            # renders as its raw literal; it must never kill the delivery.
+            return value
 
     @staticmethod
     def _protocol_display(protocol: str) -> str:
@@ -1110,6 +2045,30 @@ class XrayDriver(BaseCoreDriver):
             return ProxyTypes(protocol).name
         except Exception:  # noqa: BLE001 — unknown protocol: honest fallback
             return protocol
+
+    @staticmethod
+    def _basic_username(settings: dict[str, Any],
+                        variables: Mapping[str, Any] | None) -> str:
+        """HTTP Basic username for naive/masque delivery.
+
+        The core authenticates against the legacy account email
+        ("<legacy_id>.<username>", stamped by include_db_users /
+        operations.add_user). The platform account_id lives in a
+        different id space, so a username derived from it can never
+        log in (live proof: 401 with platform id, success with the
+        legacy email). An explicitly stored username wins; otherwise
+        ACCOUNT_EMAIL from the format variables is authoritative.
+        """
+        username = str(settings.get("username") or "")
+        email = str((variables or {}).get("ACCOUNT_EMAIL") or "")
+        if email and email not in ("{ACCOUNT_EMAIL}", "<missing>"):
+            # settings username derived from account_id is exactly the
+            # broken value; only a genuinely custom name differs from
+            # both the email and the "<id>.<name>" shape.
+            if not username or username.rsplit(".", 1)[-1] == email.rsplit(".", 1)[-1] \
+                    and username.split(".", 1)[0].isdigit():
+                return email
+        return username
 
     def _compose_outbound(
         self,
@@ -1135,7 +2094,7 @@ class XrayDriver(BaseCoreDriver):
         force_target = bool(getattr(context, "force_public_host", False))
         if addresses and not force_target:
             server = self._render_host_value(
-                random.choice(addresses), variables, wild=True)
+                self._rotation_pick(host, "address", addresses), variables, wild=True)
         else:
             # Fresh Studio inbounds and node-targeted Application leases use
             # the same public-host resolver. A forced node target intentionally
@@ -1144,7 +2103,7 @@ class XrayDriver(BaseCoreDriver):
 
             server = resolve_delivery_host(None, context, inbound.get("listen")) or None
         sni_list = host.get("sni") or inbound.get("sni") or []
-        sni = (self._render_host_value(random.choice(sni_list), variables, wild=True)
+        sni = (self._render_host_value(self._rotation_pick(host, "sni", sni_list), variables, wild=True)
                if sni_list else None)
         tls_level = host.get("tls") or inbound.get("tls", "none")
 
@@ -1154,10 +2113,81 @@ class XrayDriver(BaseCoreDriver):
             "server": server,
             "server_port": host.get("port") or inbound.get("port"),
         }
+        if protocol == "naive":
+            # sing-box has no naive outbound type — the ONLY honest
+            # delivery is the raw naive+https:// link (the fork does the
+            # same). The fragment carries exactly what
+            # delivery.share_url_for_outbound's naive branch consumes.
+            outbound["username"] = self._basic_username(settings, variables)
+            outbound["password"] = settings.get("password")
+            outbound["tls"] = {
+                "enabled": True,
+                "server_name": sni,
+                "alpn": None,
+                "utls": {"enabled": False, "fingerprint": None},
+                # self-signed wizard certs need the client's opt-in,
+                # exactly like the TLS branch below tracks it.
+                "insecure": bool(host.get("allowinsecure")) or
+                            os.path.exists(self._self_signed_marker(tag)),
+            }
+            # udp-only wires are dialled as naive+quic; tcp and tcp,udp
+            # advertise naive+https (every naive client speaks H2).
+            outbound["network"] = str(inbound.get("naive_network") or "tcp,udp")
+            return outbound
+        if protocol == "masque":
+            # No share link and no sing-box outbound exist for MASQUE —
+            # delivery is the Xray JSON outbound + manual-entry fields
+            # (v2rayNG >= 2.4.5). The fragment carries exactly what
+            # _masque_xray_outbound / the FIELDS artifact consume.
+            mode = str(inbound.get("masque_mode") or "both").lower()
+            outbound["username"] = self._basic_username(settings, variables)
+            outbound["password"] = settings.get("password")
+            outbound["masque_mode"] = mode
+            outbound["path"] = str(
+                inbound.get("path") or "/.well-known/masque/ip/*/*/")
+            # Tunnel pool/MTU: a client profile is incomplete without
+            # them (sing-box MASQUE refuses a bare link for exactly
+            # this), so they ride the fragment into fields/JSON.
+            if inbound.get("masque_address"):
+                outbound["masque_address"] = inbound["masque_address"]
+            if inbound.get("masque_mtu"):
+                outbound["masque_mtu"] = inbound["masque_mtu"]
+            outbound["tls"] = {
+                "enabled": True,
+                "server_name": sni,
+                "alpn": (["h3"] if mode == "h3" else
+                         ["h2"] if mode == "h2" else ["h3", "h2"]),
+                "utls": {"enabled": False, "fingerprint": None},
+                # self-signed wizard certs: Xray removed allowInsecure;
+                # the honest opt-in is pinning the leaf cert hash.
+                "insecure": bool(host.get("allowinsecure")) or
+                            os.path.exists(self._self_signed_marker(tag)),
+                "pinned_peer_cert_sha256": self._cert_pin(tag),
+            }
+            return outbound
+        if protocol == "hysteria":
+            # Xray-native Hysteria 2: the client wire is plain hy2 —
+            # deliver as a hysteria2 outbound so every existing
+            # renderer (hy2:// link, sing-box JSON, clash) works.
+            outbound["type"] = "hysteria2"
+            outbound["password"] = settings.get("password")
+            outbound["tls"] = {
+                "enabled": True,
+                "server_name": sni,
+                "alpn": None,
+                "utls": {"enabled": False, "fingerprint": None},
+                "insecure": bool(host.get("allowinsecure")) or
+                            os.path.exists(self._self_signed_marker(tag)),
+            }
+            return outbound
         if protocol in ("vless", "vmess"):
             outbound["uuid"] = str(settings["id"])
             if settings.get("flow"):
                 outbound["flow"] = settings["flow"]
+            if protocol == "vless" and inbound.get("vless_encryption"):
+                # client mlkem768x25519plus string — share links carry
+                # it as encryption=, Xray JSON as settings.encryption
+                outbound["encryption"] = str(inbound["vless_encryption"])
         elif protocol == "trojan":
             outbound["password"] = settings["password"]
             if settings.get("flow"):
@@ -1204,7 +2234,7 @@ class XrayDriver(BaseCoreDriver):
             # share link (a plain type=tcp link dialled the camouflaged
             # listener with raw VLESS and was refused).
             hostnames = host.get("host") or inbound.get("host") or []
-            req_host = (self._render_host_value(random.choice(hostnames), variables, wild=True)
+            req_host = (self._render_host_value(self._rotation_pick(host, "host", hostnames), variables, wild=True)
                         if hostnames else None)
             if host.get("use_sni_as_host") and sni:
                 req_host = sni
@@ -1216,7 +2246,7 @@ class XrayDriver(BaseCoreDriver):
                               **({"host": [req_host]} if req_host else {})})
         elif network == "ws":
             hostnames = host.get("host") or inbound.get("host") or []
-            req_host = (self._render_host_value(random.choice(hostnames), variables, wild=True)
+            req_host = (self._render_host_value(self._rotation_pick(host, "host", hostnames), variables, wild=True)
                         if hostnames else None)
             if host.get("use_sni_as_host") and sni:
                 req_host = sni
@@ -1227,6 +2257,44 @@ class XrayDriver(BaseCoreDriver):
             transport.update(
                 {"path": path, "headers": {"Host": req_host} if req_host else {}}
             )
+        elif network in ("xhttp", "splithttp", "httpupgrade", "http", "h2"):
+            # Path/Host (and xhttp mode/extra) ARE the endpoint: a
+            # fragment without them produced links dialling the
+            # listener root — dead whenever the inbound differs.
+            hostnames = host.get("host") or inbound.get("host") or []
+            if isinstance(hostnames, str):
+                hostnames = [hostnames]
+            req_host = (self._render_host_value(
+                self._rotation_pick(host, "host", hostnames),
+                variables, wild=True) if hostnames else None)
+            if host.get("use_sni_as_host") and sni:
+                req_host = sni
+            if host.get("path") is not None:
+                path = (host["path"] or "").format_map(variables)
+            else:
+                path = (inbound.get("path") or "/").format_map(variables)
+            transport.update({"path": path or "/"})
+            if req_host:
+                transport["host"] = req_host
+            if network in ("xhttp", "splithttp"):
+                transport["type"] = "xhttp"
+                if inbound.get("mode"):
+                    transport["mode"] = str(inbound["mode"])
+                extra = {}
+                for src, dst in (
+                        ("scMaxEachPostBytes", "scMaxEachPostBytes"),
+                        ("scMaxConcurrentPosts", "scMaxConcurrentPosts"),
+                        ("scMinPostsIntervalMs", "scMinPostsIntervalMs"),
+                        ("xPaddingBytes", "xPaddingBytes"),
+                        ("noGRPCHeader", "noGRPCHeader"),
+                        ("keepAlivePeriod", "keepAlivePeriod"),
+                        ("xmux", "xmux")):
+                    if inbound.get(src) not in (None, "", {}, 0, False):
+                        extra[dst] = inbound[src]
+                if isinstance(inbound.get("extra"), dict):
+                    extra.update(inbound["extra"])
+                if extra:
+                    transport["extra"] = extra
         elif network in ("grpc", "gun"):
             # The legacy catalog stores grpcSettings.serviceName in `path`
             # and authority in the first `host` item. Omitting these from the
@@ -1239,8 +2307,76 @@ class XrayDriver(BaseCoreDriver):
                 )
             transport["type"] = "grpc"
             transport["service_name"] = service_name
+        elif network == "xdrive":
+            # storage transport: the whole xdriveSettings rides the
+            # fragment (share-link extra=/xdrive= + Xray JSON). The
+            # server/port on the fragment are formalities upstream.
+            transport["type"] = "xdrive"
+            transport["xdrive"] = dict(inbound.get("xdrive") or {})
+            outbound["tls"] = {"enabled": False}
         outbound["transport"] = transport
         return outbound
+
+    def _cert_pin(self, tag: str) -> str | None:
+        """Hex SHA-256 of the inbound's leaf certificate (DER) when the
+        wizard materialized it in the cert dir — the
+        ``pinnedPeerCertSha256`` value Xray clients need for a
+        self-signed MASQUE endpoint (allowInsecure was removed
+        upstream). None when no local cert file exists (path-mode
+        certs are the operator's real pair)."""
+        import hashlib
+        import re as _re
+
+        safe_tag = _re.sub(r"[^A-Za-z0-9_.-]+", "_", tag)
+        cert_dir = self.settings.get("cert_dir") or "/var/lib/zagros/cores/xray/certs"
+        cert_path = os.path.join(cert_dir, f"{safe_tag}.crt")
+        try:
+            from cryptography import x509
+            from cryptography.hazmat.primitives.serialization import Encoding
+
+            with open(cert_path, "rb") as fh:
+                cert = x509.load_pem_x509_certificate(fh.read())
+            return hashlib.sha256(
+                cert.public_bytes(Encoding.DER)).hexdigest()
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _masque_xray_outbound(fragment: dict[str, Any]) -> dict[str, Any]:
+        """Native Xray MASQUE outbound from a composed fragment — the
+        JSON-subscription section (no share link exists; none is
+        invented). ALPN picks the wire: h3 = HTTP/3, h2 = HTTP/2; a
+        both-mode inbound delivers h3 first (clients may switch the
+        ALPN to h2 for TCP-only networks)."""
+        tls = fragment.get("tls") or {}
+        alpn = list(tls.get("alpn") or ["h3", "h2"])
+        tls_settings: dict[str, Any] = {
+            "serverName": tls.get("server_name") or fragment.get("server"),
+            "alpn": alpn,
+        }
+        if tls.get("insecure") and tls.get("pinned_peer_cert_sha256"):
+            tls_settings["pinnedPeerCertSha256"] = \
+                tls["pinned_peer_cert_sha256"]
+        return {
+            "tag": "proxy",
+            "protocol": "masque",
+            "settings": {
+                "address": fragment.get("server"),
+                "port": fragment.get("server_port"),
+            },
+            "streamSettings": {
+                "network": "masque",
+                "security": "tls",
+                "masqueSettings": {
+                    "host": tls.get("server_name") or fragment.get("server"),
+                    "path": fragment.get("path")
+                            or "/.well-known/masque/ip/*/*/",
+                    "user": fragment.get("username"),
+                    "pass": fragment.get("password"),
+                },
+                "tlsSettings": tls_settings,
+            },
+        }
 
     async def build_client_config(
         self, account: UserAccount, node: Any | None = None
@@ -1262,6 +2398,75 @@ class XrayDriver(BaseCoreDriver):
         targets = await self._target_inbounds(account)
         variables_base = defaultdict(lambda: "<missing>",
                                      await self._format_variables(account))
+        if protocol == "naive":
+            # No sing-box JSON exists for naive (sing-box has no naive
+            # outbound) — the sealed item IS the raw share link, the
+            # Mieru/TrustTunnel pattern for link-only protocols.
+            from app.cores.delivery import share_url_for_outbound
+
+            naive_items: list[ClientConfig] = []
+            for tag, inbound in targets.items():
+                hosts = await asyncio.to_thread(self._backend.host_options, tag) or [{}]
+                for host in hosts:
+                    variables = defaultdict(lambda: "<missing>", variables_base)
+                    variables["PROTOCOL"] = self._protocol_display(protocol)
+                    variables["TRANSPORT"] = inbound.get("network", "")
+                    outbound = self._compose_outbound(
+                        protocol, dict(settings), tag, inbound, host,
+                        variables, node)
+                    remark = self._render_host_value(
+                        host.get("remark") or f"{protocol} · {tag}", variables)
+                    link = share_url_for_outbound(outbound, remark)
+                    naive_items.append(ClientConfig(
+                        core_id=self.metadata.id,
+                        protocol=protocol,
+                        engine="naive",
+                        payload={"format": "share-url", "url": link,
+                                 "server": outbound.get("server"),
+                                 "port": outbound.get("server_port"),
+                                 "username": outbound.get("username"),
+                                 "password": outbound.get("password")},
+                        display_name=remark,
+                        inbound_tag=tag,
+                    ))
+            return naive_items
+        if protocol == "masque":
+            # Xray-JSON item (no share link, no sing-box form): the
+            # native outbound plus the manual-entry fields v2rayNG
+            # needs. Engine is xray, honestly.
+            masque_items: list[ClientConfig] = []
+            for tag, inbound in targets.items():
+                hosts = await asyncio.to_thread(self._backend.host_options, tag) or [{}]
+                for host in hosts:
+                    variables = defaultdict(lambda: "<missing>", variables_base)
+                    variables["PROTOCOL"] = self._protocol_display(protocol)
+                    variables["TRANSPORT"] = inbound.get("network", "")
+                    outbound = self._compose_outbound(
+                        protocol, dict(settings), tag, inbound, host,
+                        variables, node)
+                    remark = self._render_host_value(
+                        host.get("remark") or f"{protocol} · {tag}", variables)
+                    masque_items.append(ClientConfig(
+                        core_id=self.metadata.id,
+                        protocol=protocol,
+                        engine="xray",
+                        payload={
+                            "format": "xray-json",
+                            "outbounds": [self._masque_xray_outbound(outbound)],
+                            "server": outbound.get("server"),
+                            "port": outbound.get("server_port"),
+                            "username": outbound.get("username"),
+                            "password": outbound.get("password"),
+                            "masque_mode": outbound.get("masque_mode"),
+                            "path": outbound.get("path"),
+                            "sni": (outbound.get("tls") or {}).get("server_name"),
+                            "pinned_peer_cert_sha256": (outbound.get("tls") or {}).get(
+                                "pinned_peer_cert_sha256"),
+                        },
+                        display_name=remark,
+                        inbound_tag=tag,
+                    ))
+            return masque_items
         items: list[ClientConfig] = []
         for tag, inbound in targets.items():
             hosts = await asyncio.to_thread(self._backend.host_options, tag)
@@ -1318,6 +2523,9 @@ class XrayDriver(BaseCoreDriver):
             return DeliveryProfile(core_id=self.metadata.id, sections=[section])
 
         base_variables = await self._format_variables(account)
+        if protocol == "masque":
+            return await self._describe_masque_delivery(
+                account, settings, targets, base_variables, context)
         for tag, inbound in targets.items():
             hosts = await asyncio.to_thread(self._backend.host_options, tag) or [{}]
             # per-(protocol, inbound) variables — same two the legacy
@@ -1337,11 +2545,128 @@ class XrayDriver(BaseCoreDriver):
                     section.artifacts.append(DeliveryArtifact(
                         kind=ArtifactKind.NOTE, label=remark,
                         note=f"Share link unavailable: {exc}",
+                        inbound_tag=tag,
                     ))
                     continue
                 section.artifacts.append(DeliveryArtifact(
                     kind=ArtifactKind.LINK, label=remark, content=link, qr=True,
+                    inbound_tag=tag,
                 ))
+        return DeliveryProfile(core_id=self.metadata.id, sections=[section])
+
+    async def _describe_masque_delivery(
+        self, account, settings, targets, base_variables, context,
+    ) -> "DeliveryProfile":
+        """MASQUE delivery: Xray JSON file + manual-entry fields + an
+        honest note. No share link exists for MASQUE (3x-ui/Rebecca
+        ship JSON only) and none is invented here."""
+        import json as _json
+
+        from app.cores.delivery import (
+            ArtifactKind,
+            DeliveryArtifact,
+            DeliveryField,
+            DeliveryProfile,
+            DeliverySection,
+        )
+
+        section = DeliverySection(
+            protocol="masque",
+            title=f"{self.metadata.name} · MASQUE (CONNECT-IP)",
+            engine="xray",
+        )
+        for tag, inbound in targets.items():
+            hosts = await asyncio.to_thread(self._backend.host_options, tag) or [{}]
+            variables = defaultdict(lambda: "<missing>", base_variables)
+            variables["PROTOCOL"] = self._protocol_display("masque")
+            variables["TRANSPORT"] = inbound.get("network", "")
+            for host in hosts:
+                remark = self._render_host_value(
+                    host.get("remark") or f"masque · {tag}", variables)
+                fragment = self._compose_outbound(
+                    "masque", dict(settings), tag, inbound, host,
+                    variables, context)
+                tls = fragment.get("tls") or {}
+                mode = fragment.get("masque_mode") or "both"
+                alpn_text = {"h3": "h3", "h2": "h2"}.get(mode, "h3,h2")
+                fields = [
+                    DeliveryField(key="protocol", label="Protocol",
+                                  value="MASQUE"),
+                    DeliveryField(key="host", label="Address / host",
+                                  value=str(fragment.get("server") or "")),
+                    DeliveryField(key="port", label="Port",
+                                  value=str(fragment.get("server_port") or "")),
+                    DeliveryField(key="username", label="Username",
+                                  value=str(fragment.get("username") or "")),
+                    DeliveryField(key="password", label="Password",
+                                  value=str(fragment.get("password") or ""),
+                                  secret=True),
+                    DeliveryField(key="transport", label="Transport",
+                                  value="MASQUE (CONNECT-IP)"),
+                    DeliveryField(key="security", label="Security",
+                                  value="TLS"),
+                    DeliveryField(key="sni", label="SNI",
+                                  value=str(tls.get("server_name") or "")),
+                    DeliveryField(key="alpn", label="ALPN",
+                                  value=alpn_text),
+                    DeliveryField(key="path", label="Path",
+                                  value=str(fragment.get("path") or "")),
+                    DeliveryField(key="masque_mode", label="Mode (ALPN wire)",
+                                  value=mode),
+                ]
+                if fragment.get("masque_address"):
+                    addr = fragment["masque_address"]
+                    fields.append(DeliveryField(
+                        key="masque_address", label="Tunnel address pool",
+                        value=",".join(addr) if isinstance(addr, list)
+                        else str(addr)))
+                if fragment.get("masque_mtu"):
+                    fields.append(DeliveryField(
+                        key="masque_mtu", label="MTU",
+                        value=str(fragment["masque_mtu"])))
+                if tls.get("insecure"):
+                    fields.append(DeliveryField(
+                        key="allow_insecure",
+                        label="Allow insecure / skip cert verify",
+                        value="true (self-signed certificate)"))
+                    if tls.get("pinned_peer_cert_sha256"):
+                        fields.append(DeliveryField(
+                            key="pinned_peer_cert_sha256",
+                            label="Pinned cert SHA-256 (pcs)",
+                            value=str(tls["pinned_peer_cert_sha256"])))
+                section.artifacts.append(DeliveryArtifact(
+                    kind=ArtifactKind.FIELDS, label=remark, fields=fields,
+                    inbound_tag=tag,
+                    note=("Manual entry for v2rayNG 2.4.5+ (add a MASQUE "
+                          "profile and type these values). MASQUE has no "
+                          "share link; subscription import of MASQUE is "
+                          "not established in v2rayNG/Hiddify yet."),
+                ))
+                config = {
+                    "remarks": remark,
+                    "inbounds": [{
+                        "tag": "socks", "listen": "127.0.0.1", "port": 10808,
+                        "protocol": "socks", "settings": {"udp": True},
+                    }],
+                    "outbounds": [self._masque_xray_outbound(fragment),
+                                  {"tag": "direct", "protocol": "freedom"}],
+                }
+                section.artifacts.append(DeliveryArtifact(
+                    kind=ArtifactKind.FILE, label=f"{remark} — Xray JSON",
+                    content=_json.dumps(config, ensure_ascii=False, indent=2),
+                    filename=f"masque-{tag}.json",
+                    mime="application/json",
+                    inbound_tag=tag,
+                ))
+        section.artifacts.append(DeliveryArtifact(
+            kind=ArtifactKind.NOTE, label="MASQUE clients",
+            note=("MASQUE (CONNECT-IP) has no standard share link. Use "
+                  "the Xray JSON config, or add the profile manually in "
+                  "v2rayNG 2.4.5+ with the fields above. ALPN h3 = "
+                  "HTTP/3 (UDP, gaming), h2 = HTTP/2 (TCP, works where "
+                  "UDP is blocked); a both-mode server accepts either "
+                  "on the same port."),
+        ))
         return DeliveryProfile(core_id=self.metadata.id, sections=[section])
 
     # ------------------------------------------------------------------ #
@@ -1645,10 +2970,77 @@ _XRAY_ASSETS = {
 _MARKER = ".zagros-installed"
 
 
+def _naive_inbound_tags(settings: dict[str, Any]) -> list[str]:
+    """Tags of ``naive`` inbounds in the core's config document.
+
+    The install path's version-trap guard reads the config FILE (the
+    document the binary will boot), not the live catalog: the guard must
+    hold on a stopped core, on a node agent, and before any process runs.
+    A missing/unreadable document means no naive inbounds are known —
+    the guard's other half (the track marker) still protects a
+    NAIVE-track install in that case.
+    """
+    import json
+
+    config_path = str(settings.get("config_path")
+                      or "/var/lib/zagros/cores/xray/xray_config.json")
+    try:
+        with open(config_path, encoding="utf-8") as fh:
+            document = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    return [
+        str(ib.get("tag") or "?")
+        for ib in (document.get("inbounds") or [])
+        if isinstance(ib, dict) and ib.get("protocol") == "naive"
+    ]
+
+
 def _install_xray(settings: dict[str, Any]) -> str:
     import os
 
+    from app.cores.drivers.xray import naive_track
     from app.cores.github_install import host_arch, host_os, install_from_github
+
+    executable = settings["executable_path"]
+
+    # --- the NAIVE track: Zagros' own pinned patched build ------------- #
+    if naive_track.is_naive_track_request(settings):
+        tag = naive_track.install_naive_track(settings)
+        with open(executable + _MARKER, "w", encoding="utf-8") as fh:
+            fh.write(tag + "\n")
+        return tag
+
+    # --- version-trap guard (stock installs) --------------------------- #
+    # A stock XTLS binary rejects a config containing a `naive` inbound —
+    # and one unknown protocol fails the ENTIRE config, taking every
+    # VLESS/VMess/Trojan/Shadowsocks inbound on this core down with it.
+    # So while any naive inbound exists, installing a stock build is
+    # refused HERE, in the install path itself (not just the picker UI):
+    # every install/update/self-heal route funnels through this function.
+    naive_tags = _naive_inbound_tags(settings)
+    if naive_tags:
+        raise CoreError(
+            "REFUSING to install a stock XTLS Xray build: this core has "
+            f"NaiveProxy inbound(s) [{', '.join(naive_tags)}] that only "
+            f"the NAIVE track ({naive_track.NAIVE_TRACK_VERSION}, Zagros' "
+            "pinned patched build) can serve — a stock binary would "
+            "reject the whole Xray config and take EVERY inbound on this "
+            "core down. Install the NAIVE track instead, or delete the "
+            "naive inbound(s) first."
+        )
+    # The naive track must not be silently overwritten by a routine stock
+    # update either: replacing it is a deliberate act, named in settings.
+    current_track = naive_track.installed_track(executable)
+    if current_track and not settings.get("replace_naive_track"):
+        raise CoreError(
+            f"REFUSING to overwrite the NAIVE-track Xray "
+            f"({current_track}) with a stock XTLS build: the patched "
+            "binary is what serves NaiveProxy on this core, and a routine "
+            "update must not silently drop it. If you really intend to "
+            "leave the NAIVE track (no naive inbounds exist), re-run the "
+            "install with 'replace_naive_track' set."
+        )
 
     system, arch = host_os(), host_arch()
     asset = _XRAY_ASSETS.get((system, arch))
@@ -1678,6 +3070,10 @@ def _install_xray(settings: dict[str, Any]) -> str:
         pinned=pinned,
         extra_members=extras,
     )
+    if current_track:
+        # an explicitly approved departure from the NAIVE track: the
+        # stock binary now in place must not keep claiming the track.
+        naive_track.clear_naive_marker(executable)
     with open(executable + _MARKER, "w", encoding="utf-8") as fh:
         fh.write(tag + "\n")
     return tag
@@ -1695,6 +3091,9 @@ def _uninstall_xray(settings: dict[str, Any], purge: bool) -> None:
         )
     os.remove(executable)
     os.remove(marker)
+    from app.cores.drivers.xray import naive_track
+
+    naive_track.clear_naive_marker(executable)
     if purge and settings.get("assets_path"):
         for name in ("geoip.dat", "geosite.dat"):
             path = os.path.join(settings["assets_path"], name)

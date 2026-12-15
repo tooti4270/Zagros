@@ -15,6 +15,16 @@ Two invariants this module protects:
 2. **No orphan panel authority.** If registration succeeds on the node but
    persistence fails, the freshly issued signing key is revoked remotely
    before the error is reported.
+
+Nova-style onboarding adds one bounded exception to (1): when the panel
+itself minted the node's one-time token (a sudo act, in the create-node
+flow) and that token is still inside its short lifetime,
+:func:`reconnect` may complete the FIRST pairing automatically — the
+token is the operator's authorisation, delivered to the node by the
+operator's own hand via the installer command. The certificate the node
+serves is pinned as the expectation, so every later automatic re-pair
+falls under invariant (1) again. A row whose token is missing, legacy
+(no recorded deadline) or expired is never auto-paired.
 """
 from __future__ import annotations
 
@@ -53,6 +63,7 @@ from app.nodes.models import (
     NodeCreate,
     NodeUpdate,
     NodeView,
+    PairingStatus,
     SyncResult,
 )
 
@@ -109,6 +120,82 @@ def installer_scripts_ref() -> str:
         ref = "main"
     _ref_cache = (ref, now)
     return ref
+
+
+# --------------------------------------------------------------------------- #
+# the fork's own agent build, served by the panel itself
+# --------------------------------------------------------------------------- #
+# The generated install path must deliver THIS fork's agent build: the
+# stock upstream agent (0.3.7, ghcr.io/zagrosgm/zagros-node:latest) rejects
+# this panel's query-bearing signed calls (§1 L2 signature scope) with
+# 401 — pairing succeeds against it, lifecycle-with-wait does not. So the
+# panel serves the installer, the host CLI, the accounting agent and a
+# pinned source tarball of the fork's zagros-node tree from
+# app/nodes/assets (provenance: MANIFEST.md there), the generated
+# commands point at those token-scoped URLs, and the node builds the
+# image locally under a tag pinned to the exact agent commit. Nothing in
+# the generated path is fetched from upstream any more;
+# ``installer_scripts_ref`` above survives only for the legacy manual
+# flow's tests.
+NODE_AGENT_COMMIT = "4dec670a42ac17909f75ed510fd7991ad9d82941"
+NODE_AGENT_IMAGE = "zagros-node:4dec670"
+# Prebuilt pinned agent image (docker save | gzip of NODE_AGENT_IMAGE,
+# built once from the pinned source above): the panel serves it under the
+# same live-token rule and the installer `docker load`s it after a SHA-256
+# check instead of compiling on the node (~7 min -> download + load).
+# The source tarball stays in the generated command as the automatic
+# fallback if the image download/load ever fails. Regenerate + re-pin
+# together (MANIFEST.md has the recipe); tests keep the three agreeing.
+NODE_AGENT_IMAGE_FILE = "zagros-node-image.tar.gz"
+NODE_AGENT_IMAGE_SHA256 = "166c181f945a0ca5119225338a407cb2cbcc10772744f3899c2e7d93801bbb79"
+NODE_ASSETS_DIR = Path(__file__).parent / "assets"
+NODE_ASSETS = {
+    "installer": ("install-node.sh", "text/plain"),
+    "source": ("zagros-node-source.tar.gz", "application/gzip"),
+    "cli": ("zagros-node", "text/plain"),
+    "accounting": ("zagros-ssh-accounting-agent", "text/plain"),
+}
+_asset_cache: dict[str, bytes] = {}
+
+
+def _asset_bytes(kind: str) -> bytes | None:
+    filename = NODE_ASSETS[kind][0]
+    if kind not in _asset_cache:
+        try:
+            _asset_cache[kind] = (NODE_ASSETS_DIR / filename).read_bytes()
+        except OSError:
+            return None
+    return _asset_cache[kind]
+
+
+def _prebuilt_image_path() -> Path | None:
+    """The panel-served prebuilt agent image tarball, when baked in."""
+    path = NODE_ASSETS_DIR / NODE_AGENT_IMAGE_FILE
+    try:
+        return path if path.is_file() and path.stat().st_size > 0 else None
+    except OSError:
+        return None
+
+
+async def _panel_base(runtime, base_url: str | None = None) -> str:
+    """The panel's public base URL, for baking asset URLs into commands.
+
+    An explicit value (the API layer derives one from the request) wins;
+    otherwise the portal's configured public base URL. Empty when neither
+    is known — generated commands then carry relative asset paths, and
+    the dashboard's bootstrap command (always request-derived) remains
+    the reliable one-liner.
+    """
+    if base_url:
+        return base_url.rstrip("/")
+    try:
+        settings = (await runtime.portal_settings
+                    .get_portal_settings()).normalize()
+        return (settings.public_base_url() or "").rstrip("/")
+    except Exception:  # noqa: BLE001 — a command must never fail for this
+        return ""
+
+
 PANEL_ID_PREFIX = "panel-"
 # Cores whose accounts live INSIDE their config document instead of the
 # platform account table (see app/platform/provisioning.py).
@@ -173,7 +260,12 @@ def _view(row) -> NodeView:
         add_as_new_host=bool(getattr(row, "add_as_new_host", False)),
         agent_type=row.agent_type,
         agent_identity=row.agent_identity,
+        registration_token_expires_at=(
+            row.registration_token_expires_at.isoformat()
+            if getattr(row, "registration_token_expires_at", None) else None),
         certificate_fingerprint=row.certificate_fingerprint,
+        expected_certificate_fingerprint=getattr(
+            row, "expected_certificate_fingerprint", None),
         agent_version=getattr(row, "agent_version", None),
         last_seen=row.last_seen.isoformat() if row.last_seen else None,
         last_error=getattr(row, "last_error", None),
@@ -221,6 +313,41 @@ def _unseal_token(runtime, node_identity: str, blob: str) -> str | None:
 
 
 # --------------------------------------------------------------------------- #
+# the bounded mint: how long a panel-issued token authorises auto-pairing
+# --------------------------------------------------------------------------- #
+def _token_ttl() -> _dt.timedelta:
+    """Lifetime of a panel-minted registration token (default 30 minutes)."""
+    try:
+        minutes = int(os.environ.get("ZAGROS_NODE_TOKEN_TTL_MINUTES", "30"))
+    except ValueError:
+        minutes = 30
+    return _dt.timedelta(minutes=max(1, minutes))
+
+
+def _token_deadline() -> _dt.datetime:
+    return _now() + _token_ttl()
+
+
+def _auto_pair_state(row) -> str:
+    """May this row's live token authorise an automatic first pairing?
+
+    ``eligible`` — a panel-minted token with a recorded deadline still in
+    the future. ``expired`` — such a token exists but its window closed
+    (the operator must regenerate the command). ``none`` — no token, or a
+    legacy token minted before deadlines existed: automatic pairing is
+    never authorised, exactly as bug hunt §1 H2 requires.
+    """
+    if not (getattr(row, "registration_token_hash", "") or ""):
+        return "none"
+    expires = getattr(row, "registration_token_expires_at", None)
+    if expires is None:
+        return "none"
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=_dt.timezone.utc)
+    return "eligible" if expires > _now() else "expired"
+
+
+# --------------------------------------------------------------------------- #
 # client construction
 # --------------------------------------------------------------------------- #
 def _client(runtime, row) -> ZagrosNodeClient:
@@ -264,33 +391,68 @@ async def get_node(runtime, node_id: int) -> NodeView | None:
 # create + installer command
 # --------------------------------------------------------------------------- #
 def _installer_command(row, token: str | None, *, rotated: bool = False,
-                       ref: str | None = None) -> InstallerCommand:
+                       base_url: str = "",
+                       expires_at: _dt.datetime | None = None) -> InstallerCommand:
+    shown_token = token or "<TOKEN>"
+    assets = f"{base_url}/node-bootstrap/{shown_token}"
+    prebuilt = _prebuilt_image_path() is not None
+    image_args = (
+        f" --agent-image-url {assets}/agent-image.tar.gz"
+        f" --agent-image-sha256 {NODE_AGENT_IMAGE_SHA256}"
+        if prebuilt else "")
     command = (
-        f"curl -fsSL {SCRIPTS_REPO_RAW}/{ref or installer_scripts_ref()}/"
-        f"{NODE_INSTALLER_SCRIPT} | bash -s --"
+        f"curl -fsSL {assets}/install-node.sh | bash -s --"
+        + image_args
+        + f" --agent-source-url {assets}/agent-source.tar.gz"
+        f" --cli-url {assets}/cli"
+        f" --accounting-url {assets}/accounting-agent"
+        f" --image {NODE_AGENT_IMAGE}"
         f" --panel-id {row.panel_id}"
-        f" --token {token or '<TOKEN>'}"
+        f" --token {shown_token}"
         f" --name {row.name}"
         f" --address {row.address}"
         f" --port {row.port}"
         f" --api-port {getattr(row, 'api_port', 62051)}"
     )
     notes = [
-        "Run it as root on the node server.",
-        "The token is single-use and is not shown again — regenerate it if lost.",
-        "The installer prints the TLS fingerprint; confirm it here to finish pairing.",
+        "۱) اول در فایروال سرور نود (پنل ابری مثل Lightsail/AWS و فایروال "
+        f"خود سرور) این دو پورت TCP را باز کن: {row.port} و "
+        f"{getattr(row, 'api_port', 62051)} — اگر بسته باشند پنل به نود نمی‌رسد.",
+        "۲) همین یک دستور را با کاربر root روی سرور نود اجرا کن؛ چیز دیگری "
+        "لازم نیست.",
+        ("۳) ایمیج آمادهٔ ایجنت از خود پنل دانلود و نصب می‌شود (بدون "
+         "کامپایل روی نود، معمولاً ۱ تا ۳ دقیقه)؛ اگر دانلود ایمیج نشد، "
+         "خودش از سورس می‌سازد." if prebuilt else
+         "۳) ایجنت از سورسِ خود پنل روی نود ساخته می‌شود (چند دقیقه طول "
+         "می‌کشد)."),
+        "۴) بعد از بالا آمدن ایجنت، پنل خودش نود را وصل می‌کند (هر ۱۵ ثانیه "
+        "چک می‌کند)؛ وضعیت زنده را همین‌جا می‌بینی.",
     ]
+    if token:
+        if expires_at is not None:
+            notes.insert(1, "توکن یک‌بارمصرف است و تا "
+                         f"{expires_at.strftime('%H:%M UTC')} اعتبار دارد؛ "
+                         "اگر تمام شد، دستور جدید بساز.")
+        else:
+            notes.insert(1, "توکن یک‌بارمصرف است — اگر گم شد یا تمام شد، "
+                            "دستور جدید بساز.")
     if rotated:
-        notes.insert(0, "A previous token was invalidated by this command.")
-    return InstallerCommand(command=command, panel_id=row.panel_id,
-                            registration_token=token, notes=notes)
+        notes.insert(0, "توکن قبلی با این دستور باطل شد.")
+    return InstallerCommand(
+        command=command, panel_id=row.panel_id, registration_token=token,
+        token_expires_at=expires_at.isoformat() if expires_at else None,
+        notes=notes, agent_image=NODE_AGENT_IMAGE, prebuilt_image=prebuilt,
+        firewall_ports=[int(row.port),
+                        int(getattr(row, "api_port", 62051) or 62051)])
 
 
-async def create_node(runtime, body: NodeCreate) -> tuple[NodeView, InstallerCommand]:
+async def create_node(runtime, body: NodeCreate, *,
+                      base_url: str | None = None) -> tuple[NodeView, InstallerCommand]:
     from app.persistence.models import NodeModel
 
     token = secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    deadline = _token_deadline()
 
     def mutate(session):
         if session.scalar(select(NodeModel).where(NodeModel.name == body.name)):
@@ -307,6 +469,7 @@ async def create_node(runtime, body: NodeCreate) -> tuple[NodeView, InstallerCom
             panel_id=panel_id(runtime),
             registration_token_hash=token_hash,
             registration_token_enc=_seal_token(runtime, f"pending:{body.name}", token),
+            registration_token_expires_at=deadline,
             created_at=_now(),
         )
         session.add(row)
@@ -316,20 +479,22 @@ async def create_node(runtime, body: NodeCreate) -> tuple[NodeView, InstallerCom
         return row
 
     row = await asyncio.to_thread(_persist(runtime, mutate))
-    return _view(row), _installer_command(row, token,
-                                          ref=installer_scripts_ref())
+    return _view(row), _installer_command(
+        row, token, base_url=await _panel_base(runtime, base_url),
+        expires_at=deadline)
 
 
 async def installer_command(runtime, node_id: int, *,
-                            rotate: bool = False) -> InstallerCommand:
+                            rotate: bool = False,
+                            base_url: str | None = None) -> InstallerCommand:
     """Show (or reissue) the installer command for a node."""
     from app.persistence.models import NodeModel
 
     row = await asyncio.to_thread(_get_row, runtime, node_id)
     if row is None:
         raise KeyError(node_id)
+    base = await _panel_base(runtime, base_url)
     if not rotate:
-        ref = await asyncio.to_thread(installer_scripts_ref)
         token = _row_token(runtime, row)
         if row.status == "connected" and token is not None:
             # f-nodetoken-1: the dialog promises "sealed only until pairing
@@ -338,12 +503,14 @@ async def installer_command(runtime, node_id: int, *,
             # a live credential on screen forever. Paired nodes get the
             # command shape only; a re-pair requires delete + re-add or an
             # explicit rotate (which a paired node refuses).
-            command = _installer_command(row, None, ref=ref)
+            command = _installer_command(row, None, base_url=base)
             command.notes.insert(0, "This node is already paired — its "
                                  "one-time token is consumed and is no "
                                  "longer shown.")
             return command
-        return _installer_command(row, token, ref=ref)
+        return _installer_command(
+            row, token, base_url=base,
+            expires_at=getattr(row, "registration_token_expires_at", None))
 
     if row.status == "connected":
         raise PermissionError(
@@ -351,6 +518,7 @@ async def installer_command(runtime, node_id: int, *,
             "delete and re-add the node instead")
 
     token = secrets.token_urlsafe(32)
+    deadline = _token_deadline()
 
     def mutate(session):
         current = session.get(NodeModel, node_id)
@@ -359,6 +527,7 @@ async def installer_command(runtime, node_id: int, *,
         current.registration_token_hash = hashlib.sha256(token.encode()).hexdigest()
         current.registration_token_enc = _seal_token(
             runtime, current.agent_identity or f"pending:{current.name}", token)
+        current.registration_token_expires_at = deadline
         current.status = "pending"
         session.commit()
         session.refresh(current)
@@ -366,21 +535,22 @@ async def installer_command(runtime, node_id: int, *,
         return current
 
     row = await asyncio.to_thread(_persist(runtime, mutate))
-    ref = await asyncio.to_thread(installer_scripts_ref)
-    return _installer_command(row, token, rotated=True, ref=ref)
+    return _installer_command(row, token, rotated=True, base_url=base,
+                              expires_at=deadline)
 
 
 # --------------------------------------------------------------------------- #
 # discovery + pairing
 # --------------------------------------------------------------------------- #
-async def discover(runtime, node_id: int) -> Discovery:
+async def discover(runtime, node_id: int, *, timeout: float = 8.0) -> Discovery:
     """Ask the node's info port who it is (read-only, unauthenticated)."""
     row = await asyncio.to_thread(_get_row, runtime, node_id)
     if row is None:
         raise KeyError(node_id)
     try:
         info = await asyncio.to_thread(
-            fetch_node_info, row.address, getattr(row, "api_port", 62051))
+            fetch_node_info, row.address, getattr(row, "api_port", 62051),
+            timeout=timeout)
     except NodeClientError as exc:
         return Discovery(reachable=False, error=str(exc))
 
@@ -413,12 +583,28 @@ async def discover(runtime, node_id: int) -> Discovery:
 
 async def pair(runtime, node_id: int, *, certificate_fingerprint: str,
                registration_token: str | None = None,
-               node_id_hint: str | None = None) -> NodeView:
+               node_id_hint: str | None = None,
+               operator_confirmed: bool = False,
+               token_authorized: bool = False) -> NodeView:
     """Pin the node's certificate and exchange the signing key.
 
     The fingerprint is verified against the certificate the node *actually*
     serves on the control plane (not merely against what the info port
     claims), then the one-time token is exchanged once.
+
+    ``operator_confirmed`` marks a call where a human compared the
+    fingerprint against the one the installer printed (the manual pair
+    endpoint): the pin is then stored as the node's
+    ``expected_certificate_fingerprint`` — the only fingerprint automatic
+    reconnect is allowed to register against (bug hunt §1 H2).
+
+    ``token_authorized`` marks the Nova-style automatic first pairing: no
+    human compared anything, but the panel itself minted this node's
+    token moments ago and it is still inside its lifetime — the token is
+    the operator's authorisation. The token is verified panel-side
+    (hash-bound to THIS node, unexpired) before it is ever sent, and the
+    served certificate is stored as the expectation, so all later
+    automatic re-pairing is held to the §1 H2 rule again.
     """
     from app.persistence.models import NodeModel
 
@@ -435,6 +621,21 @@ async def pair(runtime, node_id: int, *, certificate_fingerprint: str,
         raise ValueError(
             "no registration token is available — regenerate the installer "
             "command or paste the token manually")
+
+    if token_authorized:
+        # Verify BEFORE the token leaves for the node: it must be the very
+        # token this panel minted for THIS node, still inside its window.
+        # A foreign, stale or already-burned token pairs nothing.
+        stored_hash = getattr(row, "registration_token_hash", "") or ""
+        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        if not stored_hash or not secrets.compare_digest(digest, stored_hash):
+            raise ValueError(
+                "the registration token does not match the one this panel "
+                "minted for this node")
+        if _auto_pair_state(row) != "eligible":
+            raise ValueError(
+                "the registration token has expired — regenerate the "
+                "installer command")
 
     try:
         certificate_pem, pinned = await asyncio.to_thread(
@@ -477,6 +678,11 @@ async def pair(runtime, node_id: int, *, certificate_fingerprint: str,
         current.agent_identity = identity
         current.agent_credentials_enc = sealed
         current.certificate_fingerprint = pinned
+        if operator_confirmed or token_authorized:
+            # The verified pin becomes the expectation automatic reconnect
+            # checks against (§1 H2) — human-verified in the manual flow,
+            # token-authorised in the automatic first pairing.
+            current.expected_certificate_fingerprint = fingerprint
         current.agent_version = str(registration.get("agent_version") or "")
         current.status = "connected"
         current.last_seen = _now()
@@ -484,6 +690,7 @@ async def pair(runtime, node_id: int, *, certificate_fingerprint: str,
         # The token is single-use: destroy every copy the panel holds.
         current.registration_token_hash = ""
         current.registration_token_enc = ""
+        current.registration_token_expires_at = None
         settings = dict(current.settings_json or {})
         settings["certificate_pem"] = certificate_pem
         current.settings_json = settings
@@ -507,6 +714,178 @@ async def pair(runtime, node_id: int, *, certificate_fingerprint: str,
     return _view(row)
 
 
+def _audit_auto_pair(runtime, row) -> None:
+    """Audit-trail entry for a scheduler/button-driven automatic pairing.
+
+    Best-effort like the API layer's ``_audit``: a failed write must never
+    fail the pairing that already succeeded.
+    """
+    try:
+        from app.persistence.models import AuditLogModel
+
+        with runtime.session_factory() as session:
+            session.add(AuditLogModel(
+                actor="system", action="nodes.auto_paired",
+                target=str(getattr(row, "name", "") or "")[:64],
+                detail_json={"node_id": int(row.id),
+                             "via": "registration_token"}))
+            session.commit()
+    except Exception:  # noqa: BLE001 — never mask a completed pairing
+        logger.debug("auto-pair audit write failed for node %s",
+                     getattr(row, "id", "?"))
+
+
+async def _live_node_row(runtime, token: str):
+    """The pending node row a live registration token addresses, or None.
+
+    The token's SHA-256 is the lookup key (the plaintext is never stored
+    for searching). A token is live only while its node has not finished
+    pairing and its auto-pair window is open — one rule shared by the
+    bootstrap script and every bootstrap asset, so an unknown, expired,
+    burned or already-paired token is indistinguishable everywhere.
+    """
+    from app.persistence.models import NodeModel
+
+    if not token or len(token) < 16:
+        return None
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def load():
+        with runtime.session_factory() as session:
+            row = session.execute(select(NodeModel).where(
+                NodeModel.registration_token_hash == digest)).scalars().first()
+            if row is not None:
+                session.expunge(row)
+            return row
+
+    row = await asyncio.to_thread(load)
+    if row is None or row.status == "connected":
+        return None
+    if _auto_pair_state(row) != "eligible":
+        return None
+    return row
+
+
+async def bootstrap_asset(runtime, token: str, kind: str):
+    """One panel-served install asset for a live registration token.
+
+    Returns ``(content, media_type)`` or ``None`` when the token is not
+    live or the asset is missing: the install path fails closed, exactly
+    like the bootstrap script itself.
+    """
+    if kind not in NODE_ASSETS:
+        return None
+    if await _live_node_row(runtime, token) is None:
+        return None
+    content = _asset_bytes(kind)
+    if content is None:
+        return None
+    return content, NODE_ASSETS[kind][1]
+
+
+async def bootstrap_image(runtime, token: str):
+    """Filesystem path of the prebuilt pinned agent image for a live
+    registration token, else ``None`` (same live-token rule; streamed,
+    never cached in RAM — it is hundreds of MB). The installer verifies
+    NODE_AGENT_IMAGE_SHA256 before `docker load`, fail-closed, and falls
+    back to the pinned source build if anything goes wrong."""
+    if await _live_node_row(runtime, token) is None:
+        return None
+    return _prebuilt_image_path()
+
+
+async def bootstrap_naive_core(runtime, token: str):
+    """Filesystem path of the pinned NAIVE-track xray binary for a live
+    registration token, else ``None``.
+
+    The NAIVE track's binary is panel-served like every other onboarding
+    asset (same live-token rule: unknown/expired/burned = not found), so
+    a node install fetches the exact pinned artifact from its panel —
+    the bytes are verified against the track's SHA-256 pin by the
+    installer on the node side, fail-closed. Returned as a path (the
+    binary is ~33 MB; the route streams it, nothing is cached in RAM).
+    """
+    if await _live_node_row(runtime, token) is None:
+        return None
+    from app.cores.drivers.xray.naive_track import naive_asset_path
+
+    return naive_asset_path()
+
+
+async def bootstrap_singbox_core(runtime, token: str):
+    """Filesystem path of the panel-pinned vendored sing-box binary for
+    a live registration token, else ``None`` (same live-token rule and
+    SHA-256-pin verification on the node side as the NAIVE track)."""
+    if await _live_node_row(runtime, token) is None:
+        return None
+    from app.cores.drivers.singbox.vendor_track import (
+        VENDOR_DEFAULT_VERSION, vendor_asset_path)
+
+    return vendor_asset_path(VENDOR_DEFAULT_VERSION)
+
+
+async def bootstrap_script(runtime, token: str,
+                           base_url: str | None = None) -> str | None:
+    """The panel-served bootstrap for one live registration token.
+
+    Addressed by the token itself (its SHA-256 is the lookup key — the
+    plaintext is never stored for searching). Returns the shell script
+    that runs the real installer with the node's arguments baked in, or
+    ``None`` when the token is unknown, expired or already burned: a
+    dead link and a never-existing one are indistinguishable.
+
+    The script fetches the installer AND the pinned agent source from
+    this panel's token-scoped asset URLs and builds the fork's own agent
+    image (NODE_AGENT_IMAGE) on the node — nothing comes from upstream.
+    """
+    row = await _live_node_row(runtime, token)
+    if row is None:
+        return None
+    base = await _panel_base(runtime, base_url)
+    import shlex
+
+    q = shlex.quote
+    expires = row.registration_token_expires_at
+    safe_name = "".join(c if c.isprintable() and c not in "\r\n" else "_"
+                        for c in str(row.name))
+    lines = [
+        "#!/usr/bin/env bash",
+        f"# Zagros node bootstrap for '{safe_name}' — generated by the panel.",
+        "# The registration token below is single-use"
+        + (f" and expires {expires.isoformat()}." if expires else "."),
+        "# Pairing completes automatically once the agent is up.",
+        "# The installer and the pinned agent source are served by the",
+        "# panel itself — nothing is downloaded from upstream.",
+        "set -euo pipefail",
+        f"PANEL_BASE={q(base)}",
+        'if [ -z "$PANEL_BASE" ]; then',
+        '  echo "error: this script carries no panel address — regenerate'
+        ' the command from the panel" >&2; exit 1',
+        "fi",
+        f"ASSETS=\"$PANEL_BASE/node-bootstrap/{token}\"",
+        'TMP="$(mktemp -d)"; trap \'rm -rf "$TMP"\' EXIT',
+        'echo "در حال نصب نود… (یک دستور، بقیه‌اش خودکار است)"',
+        'curl -fsSL --retry 5 --retry-delay 2 "$ASSETS/install-node.sh"'
+        ' -o "$TMP/install-node.sh"',
+        'bash "$TMP/install-node.sh"'
+        + (f' --agent-image-url "$ASSETS/agent-image.tar.gz"'
+           f' --agent-image-sha256 {NODE_AGENT_IMAGE_SHA256}'
+           if _prebuilt_image_path() is not None else '')
+        + ' --agent-source-url "$ASSETS/agent-source.tar.gz"'
+        ' --cli-url "$ASSETS/cli"'
+        ' --accounting-url "$ASSETS/accounting-agent"'
+        f" --image {NODE_AGENT_IMAGE}"
+        f" --panel-id {q(str(row.panel_id or ''))}"
+        f" --token {q(token)}"
+        f" --name {q(str(row.name))}"
+        f" --address {q(str(row.address))}"
+        f" --port {int(row.port)}"
+        f" --api-port {int(getattr(row, 'api_port', 62051) or 62051)}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 async def _mark_error(runtime, node_id: int, message: str) -> None:
     from app.persistence.models import NodeModel
 
@@ -517,6 +896,93 @@ async def _mark_error(runtime, node_id: int, message: str) -> None:
             current.last_error = str(message)[:500]
             session.commit()
     await asyncio.to_thread(_persist(runtime, mutate))
+
+
+# --------------------------------------------------------------------------- #
+# live pairing status, in plain Persian
+# --------------------------------------------------------------------------- #
+def _fa_reason(error: str | None, *, port: int, api_port: int) -> tuple[str, str]:
+    """(message_fa, hint_fa) for a raw node error — plain words, next step."""
+    text = (error or "").lower()
+    fw = (f"پورت‌های {port} و {api_port} (TCP) را در فایروال پنل ابری "
+          "(مثل Lightsail/AWS) و فایروال خود سرور باز کن، بعد «دوباره چک کن» را بزن.")
+    if "expired" in text:
+        return ("توکن نصب تمام شده است.",
+                "دستور جدید بساز (دکمهٔ توکن جدید) و همان یک دستور را دوباره روی نود اجرا کن.")
+    if "different certificate" in text or "fingerprint" in text:
+        return ("سرور نود یک گواهی متفاوت نشان می‌دهد؛ برای امنیت وصل نشدیم.",
+                "اگر نود را تازه نصب کرده‌ای، توکن جدید بساز و دستور را دوباره اجرا کن؛ "
+                "اگر این سرور مال تو نیست، آدرس نود را اصلاح کن.")
+    if "no longer recognises" in text or "freshly installed" in text:
+        return ("ایجنت نود تازه نصب شده و وصل قبلی را نمی‌شناسد.",
+                "توکن جدید بساز و دستور تازه را روی نود اجرا کن.")
+    if "not waiting for a registration" in text or "not waiting" in text:
+        return ("ایجنت بالا آمده ولی منتظر توکن این پنل نیست.",
+                "توکن جدید بساز و دستور تازه را روی نود اجرا کن (نصب دوباره خودکار و بی‌خطر است).")
+    if any(k in text for k in ("timed out", "timeout", "unreachable",
+                               "connection refused", "refused", "connect")):
+        return ("پنل هنوز به ایجنت نود نمی‌رسد؛ یا دستور نصب هنوز روی نود "
+                "اجرا/تمام نشده، یا فایروال راه را بسته است.", fw)
+    if any(k in text for k in ("name or service", "nodename", "dns",
+                               "getaddrinfo", "resolution")):
+        return ("آدرس نود پیدا نمی‌شود (DNS/آدرس اشتباه است).",
+                "آدرس نود را چک کن؛ IP مستقیم مطمئن‌تر است.")
+    if "401" in text or "unauthorized" in text or "signature" in text:
+        return ("ایجنت نود این پنل را قبول نمی‌کند (نسخه/توکن ناهماهنگ).",
+                "توکن جدید بساز و دستور تازه را اجرا کن تا ایجنت هم‌نسخهٔ همین پنل نصب شود.")
+    return ("وصل شدن نود کامل نشد.", fw + " اگر باز هم نشد، دستور را دوباره روی نود اجرا کن.")
+
+
+async def pairing_status(runtime, node_id: int) -> PairingStatus:
+    """One live probe + plain-Persian verdict for the dashboard dialog.
+
+    Read-only: discovers the info port, never pairs/burns anything. The
+    15 s sweep does the actual pairing; this only explains, live, where
+    things stand and what the operator should do next.
+    """
+    row = await asyncio.to_thread(_get_row, runtime, node_id)
+    if row is None:
+        raise KeyError(node_id)
+    port = int(row.port)
+    api_port = int(getattr(row, "api_port", 62051) or 62051)
+    base = dict(node_id=int(row.id), status=row.status,
+                firewall_ports=[port, api_port],
+                token_expires_at=(row.registration_token_expires_at.isoformat()
+                                  if getattr(row, "registration_token_expires_at", None)
+                                  else None),
+                agent_version=getattr(row, "agent_version", None),
+                last_error=getattr(row, "last_error", None),
+                checked_at=_now().isoformat())
+    if row.status == "connected":
+        return PairingStatus(
+            stage="paired", reachable=True,
+            message_fa="نود وصل شد ✅ حالا از صفحهٔ هسته‌ها می‌توانی رویش هسته نصب کنی.",
+            hint_fa="", **base)
+    if _auto_pair_state(row) == "expired":
+        msg, hint = _fa_reason("token expired", port=port, api_port=api_port)
+        return PairingStatus(stage="token_expired", reachable=False,
+                             message_fa=msg, hint_fa=hint, **base)
+    info = await discover(runtime, node_id, timeout=3.0)
+    if not info.reachable:
+        msg, hint = _fa_reason(info.error or getattr(row, "last_error", None),
+                               port=port, api_port=api_port)
+        return PairingStatus(stage="waiting_install", reachable=False,
+                             message_fa=msg, hint_fa=hint, **base)
+    base["agent_version"] = info.agent_version or base["agent_version"]
+    if info.already_paired:
+        return PairingStatus(
+            stage="agent_up", reachable=True,
+            message_fa="ایجنت بالا آمده و این پنل را می‌شناسد؛ وصل نهایی در حال انجام است…",
+            hint_fa="چند ثانیه صبر کن؛ اگر ماند، «دوباره چک کن» را بزن.", **base)
+    if not info.pending_token:
+        msg, hint = _fa_reason("not waiting for a registration token",
+                               port=port, api_port=api_port)
+        return PairingStatus(stage="not_waiting", reachable=True,
+                             message_fa=msg, hint_fa=hint, **base)
+    return PairingStatus(
+        stage="agent_up", reachable=True,
+        message_fa="ایجنت نود بالا آمد ✅ پنل دارد خودش وصلش می‌کند…",
+        hint_fa="کاری لازم نیست؛ معمولاً زیر ۱۵ ثانیه وصل می‌شود.", **base)
 
 
 # --------------------------------------------------------------------------- #
@@ -586,6 +1052,37 @@ async def core_settings(runtime, node_id: int, core_id: str) -> dict:
     return await asyncio.to_thread(_client(runtime, row).core_settings, core_id)
 
 
+async def _flush_usage_before_node_op(runtime) -> None:
+    """Best-effort usage flush before a destructive node operation.
+
+    Interim node coverage for the tail-usage bug: node cores reset
+    their counters on stop/restart/update and on document/account
+    pushes, and node deltas are only collected by the 60 s recorder
+    sweep. Unlike the local flush-and-hold gate this cannot hold the
+    recorder lock across the remote operation (it may take minutes),
+    so it only drains what exists now — bytes generated between the
+    flush and the remote restart can still be lost. Skipped while
+    the gate is disabled (boot reconnect/converge: local trackers
+    have no restored baselines yet, a full pass would double-count)
+    and inside an outer gate/pass (the pass lock is already held;
+    record_once_locked would deadlock).
+    """
+    try:
+        from app.platform.usage_recorder import (
+            flush_gate_depth,
+            flush_gate_enabled,
+            record_once_locked,
+        )
+
+        if not flush_gate_enabled() or flush_gate_depth() > 0:
+            return
+        await record_once_locked(runtime)
+    except Exception:  # noqa: BLE001 — best-effort, op must proceed
+        logger.exception(
+            "usage flush before node operation failed — proceeding "
+            "anyway; uncollected node tail usage may be lost")
+
+
 async def update_core_settings(runtime, node_id: int, core_id: str,
                                settings: dict) -> dict:
     """Patch a core's settings on the node.
@@ -599,6 +1096,7 @@ async def update_core_settings(runtime, node_id: int, core_id: str,
     row = await asyncio.to_thread(_get_row, runtime, node_id)
     if row is None:
         raise KeyError(node_id)
+    await _flush_usage_before_node_op(runtime)
     return await asyncio.to_thread(
         _client(runtime, row).apply_settings, core_id, settings)
 
@@ -622,6 +1120,8 @@ async def core_lifecycle(runtime, node_id: int, core_id: str, *, action: str,
     effective = dict(settings or {})
     if version:
         effective["release_version"] = str(version)
+    if action in ("stop", "restart", "uninstall", "update"):
+        await _flush_usage_before_node_op(runtime)
     result = await asyncio.to_thread(
         _client(runtime, row).lifecycle, core_id, action, settings=effective,
         purge=purge, force=force)
@@ -1024,6 +1524,112 @@ def _store_accounts_digests(runtime, node_id: int, digests: dict[str, str]) -> N
         logger.debug("node accounts: cannot record digests: %s", exc)
 
 
+# --------------------------------------------------------------------------- #
+# node-side listener overrides — never silently revert a working listener
+# --------------------------------------------------------------------------- #
+def _listener_map(rows) -> dict[str, dict]:
+    """{tag: {port, listen}} for inbound/listener rows that expose both."""
+    out: dict[str, dict] = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        tag = str(row.get("tag") or "").strip()
+        port = row.get("port")
+        if not tag or port is None:
+            continue
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            continue
+        listen = row.get("listen")
+        out[tag] = {"port": port,
+                    "listen": str(listen) if listen else None}
+    return out
+
+
+def _document_listeners(document: dict) -> dict[str, dict]:
+    return _listener_map((document or {}).get("inbounds"))
+
+
+def _settings_listeners(settings: dict) -> dict[str, dict]:
+    settings = settings or {}
+    rows = settings.get("listeners") or settings.get("inbounds") or []
+    return _listener_map(rows)
+
+
+def _node_listener_state(row) -> dict[str, dict]:
+    settings = dict(getattr(row, "settings_json", None) or {})
+    stored = settings.get("listener_state") or {}
+    return dict(stored) if isinstance(stored, dict) else {}
+
+
+def _store_node_listener_state(runtime, node_id: int,
+                               states: dict[str, dict]) -> None:
+    """Remember the listener map last pushed to a node, per core.
+
+    This is the baseline that tells a node-side edit (node != baseline
+    and node != master) apart from ordinary convergence (node ==
+    baseline, master moved). Bookkeeping only — never fails a push.
+    """
+    if not states:
+        return
+    from app.persistence.models import NodeModel
+
+    def mutate(session):
+        current = session.get(NodeModel, node_id)
+        if current is None:
+            return
+        settings = dict(current.settings_json or {})
+        merged = dict(settings.get("listener_state") or {})
+        merged.update(states)
+        settings["listener_state"] = merged
+        current.settings_json = settings
+        session.commit()
+
+    try:
+        _persist(runtime, mutate)()
+    except Exception as exc:  # noqa: BLE001 — bookkeeping must never fail a push
+        logger.debug("node listener state: cannot record: %s", exc)
+
+
+def _preserve_node_overrides(core_id: str, document: dict,
+                             node_listeners: dict[str, dict],
+                             baseline: dict[str, dict],
+                             ) -> list[dict]:
+    """Merge node-side port/listen overrides into the pushed document.
+
+    An override is a listener whose node value differs from BOTH the
+    master document and the last-pushed baseline — i.e. someone changed
+    it on the node itself (e.g. OpenVPN bound to node-IP:53 while the
+    master says 53054). Reverting it silently would break a working
+    listener, so the node value is preserved in the pushed copy and
+    reported loudly; the operator reconciles by editing the master
+    document or forcing the sync. Returns the preserved overrides.
+    """
+    master = _document_listeners(document)
+    preserved: list[dict] = []
+    for inbound in document.get("inbounds") or []:
+        if not isinstance(inbound, dict):
+            continue
+        tag = str(inbound.get("tag") or "").strip()
+        node_value = node_listeners.get(tag)
+        master_value = master.get(tag)
+        if not node_value or not master_value:
+            continue
+        if node_value == master_value:
+            continue
+        if node_value == (baseline or {}).get(tag):
+            continue  # ordinary convergence: the master moved, node follows
+        preserved.append({
+            "core_id": core_id, "tag": tag,
+            "node": node_value, "master": master_value,
+        })
+        inbound["port"] = node_value["port"]
+        if node_value.get("listen"):
+            inbound["listen"] = node_value["listen"]
+    return preserved
+
+
 async def push_node_accounts(runtime, node_id: int, *,
                              core_ids: list[str] | None = None,
                              force: bool = False) -> dict:
@@ -1222,11 +1828,17 @@ async def fanout_policy(runtime, node_ids: list[int] | None = None) -> dict[str,
 
 
 async def sync_node(runtime, node_id: int, *,
-                    core_ids: list[str] | None = None) -> SyncResult:
+                    core_ids: list[str] | None = None,
+                    force: bool = False) -> SyncResult:
     """Push this panel's desired inbound state to every core on the node.
 
     ``core_ids`` narrows the pass to a subset (used right after one core was
     installed, so the node converges without waiting for a manual sync).
+
+    Node-side listener edits (port/listen changed on the node itself)
+    are preserved and reported in ``result.notes`` — a sync must never
+    silently revert a working listener. ``force=True`` is the explicit
+    escape hatch: the master document wins and the overwrite is noted.
 
     Two halves, because "a client can connect via the node" needs both:
 
@@ -1243,6 +1855,7 @@ async def sync_node(runtime, node_id: int, *,
     row = await asyncio.to_thread(_get_row, runtime, node_id)
     if row is None:
         raise KeyError(node_id)
+    await _flush_usage_before_node_op(runtime)
     client = _client(runtime, row)
     inventory = await asyncio.to_thread(client.cores)
     installed = dict(inventory.get("installed") or {})
@@ -1252,6 +1865,7 @@ async def sync_node(runtime, node_id: int, *,
 
     result = SyncResult(node_id=node_id)
     _pending_digests: dict[str, str] = {}
+    _pending_listener_states: dict[str, dict] = {}
     wanted = sorted(installed if core_ids is None
                     else [c for c in installed if c in set(core_ids or ())])
     for core_id in wanted:
@@ -1268,6 +1882,77 @@ async def sync_node(runtime, node_id: int, *,
             result.skipped.append({"core_id": core_id,
                                    "reason": "no inbounds configured on the master"})
             continue
+        # Placement: only inbounds targeted at THIS node travel. When
+        # filtering empties the list the empty document is still pushed
+        # (below) so the node removes listeners it used to serve — the
+        # skip above stays reserved for "nothing configured at all".
+        from app.platform import inbound_targets
+
+        document = inbound_targets.filter_document_for(
+            runtime.session_factory, document, core_id, str(node_id))
+        if not (document.get("inbounds") or []):
+            result.notes.append(
+                f"{core_id}: no inbounds placed on this node — pushing an "
+                "empty document so the node removes its listeners")
+        # Pin listener-bound identity (server key, AWG parameters) into
+        # the node-bound document copy: identity material alone cannot
+        # land on a node that has no such listener yet, and a fresh node
+        # would otherwise mint its own identity on first apply.
+        try:
+            driver = runtime.core_manager.get(core_id)
+        except Exception:  # noqa: BLE001 — listed but not loaded: nothing to pin
+            driver = None
+        if driver is not None:
+            try:
+                document = await asyncio.to_thread(
+                    driver.node_sync_document, document)
+            except Exception as exc:  # noqa: BLE001 — per-core isolation
+                result.errors.append(
+                    f"{core_id}: cannot pin identity into the sync "
+                    f"document: {exc}")
+                continue
+        # Node-side listener overrides: read what the node actually
+        # serves before overwriting it. A port/listen changed on the
+        # node itself is preserved (and reported) instead of silently
+        # reverted; force=True makes the master win, also reported.
+        overrides: list[dict] = []
+        try:
+            node_settings = await asyncio.to_thread(
+                client.core_settings, core_id)
+            node_listeners = _settings_listeners(
+                (node_settings or {}).get("settings") or node_settings)
+        except Exception as exc:  # noqa: BLE001 — per-core isolation
+            node_listeners = {}
+            result.notes.append(
+                f"{core_id}: could not read the node's current listeners "
+                f"({exc}); syncing the master document as-is")
+        if node_listeners:
+            baseline = _node_listener_state(row).get(core_id) or {}
+            if force:
+                # Report every differing listener: after a preserved
+                # override the baseline EQUALS the node value, so a
+                # baseline comparison would hide exactly the overwrite
+                # the operator forced.
+                master_listeners = _document_listeners(document)
+                overwritten = [
+                    tag for tag, value in node_listeners.items()
+                    if tag in master_listeners
+                    and value != master_listeners[tag]]
+                for tag in overwritten:
+                    result.notes.append(
+                        f"{core_id} inbound '{tag}': node-side listener "
+                        f"override {node_listeners[tag]} overwritten by "
+                        f"the master document (forced sync)")
+            else:
+                overrides = _preserve_node_overrides(
+                    core_id, document, node_listeners, baseline)
+                for override in overrides:
+                    result.notes.append(
+                        f"{core_id} inbound '{override['tag']}': node-side "
+                        f"listener override preserved "
+                        f"(node {override['node']} vs master "
+                        f"{override['master']}) — edit the master document "
+                        f"to reconcile, or force the sync to overwrite")
         # Identity first: the node must own the master's server material
         # BEFORE it applies listeners, or it would serve a locally generated
         # CA / keypair that no existing profile trusts.
@@ -1292,6 +1977,11 @@ async def sync_node(runtime, node_id: int, *,
         }
         if identity_applied is not None:
             pushed["identity"] = identity_applied
+        if overrides:
+            pushed["overrides_preserved"] = overrides
+        # Baseline for the next pass: exactly what was pushed (post-merge),
+        # so a later node-side edit is distinguishable from convergence.
+        _pending_listener_states[core_id] = _document_listeners(document)
         # Accounts: the other half of "a config that points at the node
         # actually connects". xray carries its users inside the document that
         # was just applied; every other core keeps them in the platform
@@ -1337,6 +2027,9 @@ async def sync_node(runtime, node_id: int, *,
 
     if _pending_digests:
         _store_accounts_digests(runtime, node_id, _pending_digests)
+    if _pending_listener_states:
+        _store_node_listener_state(runtime, node_id,
+                                   _pending_listener_states)
 
     def mutate(session):
         from app.persistence.models import NodeModel
@@ -1352,7 +2045,19 @@ async def sync_node(runtime, node_id: int, *,
 
 
 async def _add_node_hosts(runtime, row, core_ids: list[str]) -> list[str]:
-    """Register the node's address as a Host on every inbound it will serve."""
+    """Register the node's address as a Host on every inbound it will serve.
+
+    Placement-aware: an inbound not targeted at this node gets no Host
+    here — a subscription must never point at a listener the node does
+    not run."""
+    from app.platform import inbound_targets
+
+    placement = inbound_targets.load_mapping(runtime.session_factory)
+
+    def _serves(core_id: str, tag: str) -> bool:
+        targets = placement.get(f"{core_id}:{tag}")
+        return targets is None or str(row.id) in targets
+
     added: list[str] = []
     remark = f"{row.name} ({{USERNAME}}) [{{PROTOCOL}} - {{TRANSPORT}}]"
 
@@ -1364,6 +2069,8 @@ async def _add_node_hosts(runtime, row, core_ids: list[str]) -> list[str]:
 
         with GetDB() as db:
             for tag in _xray.config.inbounds_by_tag:
+                if not _serves("xray", tag):
+                    continue
                 existing = crud.get_hosts(db, tag)
                 if any(host.address == row.address for host in existing):
                     continue
@@ -1382,7 +2089,7 @@ async def _add_node_hosts(runtime, row, core_ids: list[str]) -> list[str]:
         except Exception:  # noqa: BLE001
             continue
         tags = [inbound.get("tag") for inbound in (document.get("inbounds") or [])
-                if inbound.get("tag")]
+                if inbound.get("tag") and _serves(core_id, inbound["tag"])]
         if not tags:
             continue
         from app.portal.hostengine import HostEntry
@@ -1781,9 +2488,13 @@ async def reconnect(runtime, node_id: int) -> NodeView:
 
     1. a paired node only needs a heartbeat (cheapest proof of life);
     2. an unpaired one is discovered on its info port and paired with the
-       one-time token the installer carried — the token is single-use and the
-       fingerprint is verified against the certificate the control plane
-       actually serves, so this is not trust-on-first-use over a new channel;
+       one-time token the installer carried — against the operator-
+       confirmed pin stored on the row when one exists (bug hunt §1 H2),
+       or, for a node whose panel-minted token is still inside its short
+       lifetime, authorised by that token itself (the Nova-style first
+       pairing; the served certificate becomes the stored pin). With
+       neither a matching pin nor a live token, automatic pairing
+       refuses — loudly — until a human pairs the node manually;
     3. anything that just came up is converged (configuration + start).
     """
     row = await asyncio.to_thread(_get_row, runtime, node_id)
@@ -1826,9 +2537,50 @@ async def reconnect(runtime, node_id: int) -> NodeView:
         await _mark_error(runtime, node_id, "the node published no certificate")
         raise NodeClientError("the node published no certificate")
 
-    view = await pair(runtime, node_id,
-                      certificate_fingerprint=info.certificate_sha256,
-                      node_id_hint=info.node_id)
+    # §1 H2: automatic registration is allowed only against the pin an
+    # operator confirmed through the manual pair flow. The fingerprint
+    # above came from the node's own unauthenticated info port — sending
+    # the one-time token to whoever asserts it would pair a rogue/MITM
+    # endpoint and hand it every user credential.
+    expected = _normalize_fingerprint(
+        str(getattr(row, "expected_certificate_fingerprint", None) or ""))
+    served = info.certificate_sha256
+    if expected and served == expected:
+        view = await pair(runtime, node_id,
+                          certificate_fingerprint=expected,
+                          node_id_hint=info.node_id)
+    elif _auto_pair_state(row) == "eligible":
+        # Nova-style first pairing: the panel minted this node's token
+        # (a sudo act) and it is still inside its short lifetime — the
+        # token, not the self-asserted fingerprint, is the authorisation.
+        # pair() re-verifies the token panel-side, pins the certificate
+        # the node actually serves, and stores it as the expectation, so
+        # this exception can never repeat for this node (§1 H2 applies
+        # from the first successful pairing on).
+        view = await pair(runtime, node_id,
+                          certificate_fingerprint=served,
+                          node_id_hint=info.node_id,
+                          token_authorized=True)
+        await asyncio.to_thread(_audit_auto_pair, runtime, row)
+    elif _auto_pair_state(row) == "expired":
+        message = ("the installer token has expired — regenerate the "
+                   "installer command and run the new one on the node")
+        await _mark_error(runtime, node_id, message)
+        raise NodeClientError(message)
+    elif expected:
+        message = ("the node is serving a different certificate than the one "
+                   "an operator confirmed — if the agent was reinstalled, "
+                   "confirm the new fingerprint and pair it manually")
+        await _mark_error(runtime, node_id, message)
+        raise NodeClientError(message)
+    else:
+        message = ("the node's certificate fingerprint has not been confirmed "
+                   "by an operator — compare the fingerprint the installer "
+                   "printed on the node with discovery and pair it manually "
+                   "once; automatic pairing never trusts a fingerprint the "
+                   "node asserts about itself")
+        await _mark_error(runtime, node_id, message)
+        raise NodeClientError(message)
     try:
         await converge_node(runtime, node_id)
     except Exception as exc:  # noqa: BLE001 — pairing already succeeded

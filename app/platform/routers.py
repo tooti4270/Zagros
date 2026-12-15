@@ -55,6 +55,7 @@ from app.clientapi.tokens import TokenError
 from app.cores.exceptions import CoreError
 from app.portal.models import PortalSettings
 from app.portal.render import render_page_html
+from app.utils.online import ONLINE_WINDOW_SECONDS
 from app.studio.jsonpatch import PatchOperation
 from app.studio.service import (
     InboundSpec,
@@ -122,8 +123,10 @@ def _resolve_sudo_deps():
         copying their own users' subscription URL). Now: sudo bypasses,
         everyone else needs (section, level) from the permission matrix
         (NULL document = the historical default: all sections). Unmapped
-        paths stay authenticated-only (fail-open for forward compat, every
-        current route IS mapped).
+        paths FAIL CLOSED: every current route is mapped (pinned by
+        tests/platform/test_critical_perm_matrix.py), and an unmapped
+        route used to let any authenticated admin read/rotate user core
+        credentials (bug hunt §1 C1).
         """
         # f-reseller-2: publish the resolved admin for the ONE endpoint that
         # must scope its response per-admin (dashboard snapshot). The guard
@@ -134,7 +137,7 @@ def _resolve_sudo_deps():
             return admin
         section, need = _perms.classify_request(request.url.path, request.method)
         if section is None:
-            return admin
+            raise HTTPException(403, "You're not allowed")
         if not _perms.allows(admin.permissions, section, need):
             raise HTTPException(403, "You're not allowed")
         return admin
@@ -313,8 +316,18 @@ async def _legacy_sub_user_id(token: str, runtime=None) -> int | None:
             dbuser = crud.get_user(db, sub["username"])
             if not dbuser or dbuser.created_at > sub["created_at"]:
                 return None
+            if getattr(dbuser.status, "value", dbuser.status) == "deleted":
+                return None  # soft-deleted (§2.5): subscription is dead
             if dbuser.sub_revoked_at and dbuser.sub_revoked_at > sub["created_at"]:
                 return None
+            if sub.get("key_id"):
+                # Key subscription token (§2.3): the fingerprint must
+                # match the user's CURRENT credential key.
+                from app.platform.credentials import key_fingerprint
+
+                if not dbuser.credential_key or \
+                        key_fingerprint(dbuser.credential_key) != sub["key_id"]:
+                    return None
             # the self-heal below reads these relationships AFTER the
             # session is gone — load them now (detached rows only answer
             # for what was loaded while attached)
@@ -465,6 +478,19 @@ async def subscription_file_download(token: str, core_id: str, tag: str,
     user_id = await _resolve_sub_user_id(token, runtime)
     if user_id is None:
         raise HTTPException(404, "subscription not found")
+    # §1 M3: the file download serves the actual usable profile — it
+    # must pass the SAME device enrollment as the portal page, or the
+    # device limit is bypassable by fetching files directly.
+    from app.platform.device_enrollment import DeviceEnrollmentError, enforce
+
+    try:
+        await enforce(
+            runtime, user_id, request.headers,
+            request.headers.get("user-agent"),
+            request.client.host if request.client else None,
+        )
+    except DeviceEnrollmentError as exc:
+        raise HTTPException(403, str(exc)) from exc
     found = await runtime.portal.describe_file(
         user_id, core_id, tag, public_host=request.url.hostname)
     if found is None:
@@ -561,6 +587,172 @@ async def subscription_portal_custom_path(sub_path: str, token: str,
         raise HTTPException(404, "subscription not found")
     return await _verify_and_serve(token, request, runtime,
                                    accept_language, user_agent)
+
+
+async def _bootstrap_base(runtime, request: Request) -> str:
+    """The panel base the generated script should call back to.
+
+    Same resolution as the dashboard's installer dialog: the portal's
+    configured public base URL, else the address this request used.
+    """
+    base = ""
+    try:
+        settings = (await runtime.portal_settings
+                    .get_portal_settings()).normalize()
+        base = (settings.public_base_url() or "").rstrip("/")
+    except Exception:  # noqa: BLE001 — fall back to the address in use
+        base = ""
+    if not base and request is not None:
+        base = f"{request.url.scheme}://{request.url.netloc}"
+    return base
+
+
+# Sales panel other-server pairing (spec §1.5): token-authenticated public
+# surface, registered BEFORE the subscription catch-all below whose
+# ``:path`` converter would otherwise swallow these paths.
+@zagros_router.get("/api/zagros/sales-panel/install.sh")
+def sales_install_script_route(token: str = ""):
+    from app.platform import sales_panel
+
+    return sales_panel.sales_install_script(token)
+
+
+@zagros_router.get("/api/zagros/sales-panel/package.tar.gz")
+def sales_package_route(token: str = ""):
+    from app.platform import sales_panel
+
+    return sales_panel.sales_package(token)
+
+
+@zagros_router.post("/api/zagros/sales-panel/pair")
+def sales_pair_route(request: Request, body: dict):
+    from app.platform import sales_panel
+
+    return sales_panel.sales_pair(request, body)
+
+
+@zagros_router.get("/node-bootstrap/{token}", response_class=PlainTextResponse)
+async def node_bootstrap_script(token: str, request: Request,
+                                runtime=Depends(get_runtime)):
+    """Panel-served node bootstrap (Nova-style onboarding).
+
+    The one-time registration token is the credential: while it is live,
+    this serves the generated installer script for its node; an unknown,
+    expired or already-burned token is a plain 404. Registered BEFORE the
+    subscription catch-all below, whose ``:path`` converter would
+    otherwise swallow the path. Fetching never burns the token — only a
+    completed pairing does.
+    """
+    from app.nodes.service import bootstrap_script
+
+    script = await bootstrap_script(
+        runtime, token, base_url=await _bootstrap_base(runtime, request))
+    if script is None:
+        raise HTTPException(404, "installer link not found or expired")
+    return PlainTextResponse(script, media_type="text/plain",
+                             headers={"Cache-Control": "no-store"})
+
+
+async def _node_bootstrap_asset(token: str, runtime, kind: str):
+    """Serve one install asset while the token is live; 404 otherwise.
+
+    The generated install path is served entirely by this panel — the
+    installer, the pinned agent source, the host CLI and the accounting
+    agent — so a node install fetches nothing from upstream (whose stock
+    agent build is incompatible with this panel's signed calls).
+    """
+    from app.nodes.service import bootstrap_asset
+
+    result = await bootstrap_asset(runtime, token, kind)
+    if result is None:
+        raise HTTPException(404, "installer link not found or expired")
+    content, media_type = result
+    return Response(content, media_type=media_type,
+                    headers={"Cache-Control": "no-store"})
+
+
+@zagros_router.get("/node-bootstrap/{token}/install-node.sh",
+                   response_class=PlainTextResponse)
+async def node_bootstrap_installer(token: str, runtime=Depends(get_runtime)):
+    return await _node_bootstrap_asset(token, runtime, "installer")
+
+
+@zagros_router.get("/node-bootstrap/{token}/agent-source.tar.gz")
+async def node_bootstrap_agent_source(token: str,
+                                      runtime=Depends(get_runtime)):
+    return await _node_bootstrap_asset(token, runtime, "source")
+
+
+@zagros_router.get("/node-bootstrap/{token}/cli",
+                   response_class=PlainTextResponse)
+async def node_bootstrap_cli(token: str, runtime=Depends(get_runtime)):
+    return await _node_bootstrap_asset(token, runtime, "cli")
+
+
+@zagros_router.get("/node-bootstrap/{token}/accounting-agent",
+                   response_class=PlainTextResponse)
+async def node_bootstrap_accounting(token: str,
+                                    runtime=Depends(get_runtime)):
+    return await _node_bootstrap_asset(token, runtime, "accounting")
+
+
+@zagros_router.get("/node-bootstrap/{token}/agent-image.tar.gz")
+async def node_bootstrap_agent_image(token: str,
+                                     runtime=Depends(get_runtime)):
+    """The prebuilt pinned agent image, panel-served under the live-token
+    rule (404 unknown/expired/burned). Streamed from disk — hundreds of
+    MB, never loaded into memory. The installer SHA-256-verifies it
+    before `docker load` and falls back to the pinned source build."""
+    from fastapi.responses import FileResponse
+
+    from app.nodes.service import bootstrap_image
+
+    path = await bootstrap_image(runtime, token)
+    if path is None:
+        raise HTTPException(404, "installer link not found or expired")
+    return FileResponse(
+        path, media_type="application/gzip",
+        filename=path.name, headers={"Cache-Control": "no-store"})
+
+
+@zagros_router.get("/node-bootstrap/{token}/xray-naive")
+async def node_bootstrap_xray_naive(token: str,
+                                    runtime=Depends(get_runtime)):
+    """The pinned NAIVE-track xray binary, panel-served under the same
+    live-registration-token rule as the other bootstrap assets (404 for
+    unknown/expired/burned tokens). A node installing the NAIVE track
+    points its ``naive_asset_url`` here; the installer verifies the
+    SHA-256 pin before the binary is placed. Streamed from disk — the
+    binary is ~33 MB and is never loaded into memory."""
+    from fastapi.responses import FileResponse
+
+    from app.nodes.service import bootstrap_naive_core
+
+    path = await bootstrap_naive_core(runtime, token)
+    if path is None:
+        raise HTTPException(404, "installer link not found or expired")
+    return FileResponse(
+        path, media_type="application/octet-stream",
+        filename=path.name, headers={"Cache-Control": "no-store"})
+
+
+@zagros_router.get("/node-bootstrap/{token}/sing-box-vendor")
+async def node_bootstrap_singbox_vendor(token: str,
+                                        runtime=Depends(get_runtime)):
+    """The panel-pinned vendored sing-box binary (1.14 stats-enabled
+    build), panel-served under the live-registration-token rule. A
+    node installing sing-box points its ``singbox_asset_url`` here;
+    the installer verifies the SHA-256 pin before placement."""
+    from fastapi.responses import FileResponse
+
+    from app.nodes.service import bootstrap_singbox_core
+
+    path = await bootstrap_singbox_core(runtime, token)
+    if path is None:
+        raise HTTPException(404, "installer link not found or expired")
+    return FileResponse(
+        path, media_type="application/octet-stream",
+        filename=path.name, headers={"Cache-Control": "no-store"})
 
 
 @zagros_router.get("/{sub_path:path}/{token}", response_class=HTMLResponse)
@@ -692,8 +884,26 @@ async def _serve_subscription(runtime, user_id: int, request: Request,
                 templates_dir = data_dir_for(runtime)
         except Exception:  # noqa: BLE001 — settings read must not break delivery
             template_name, templates_dir = None, None
-        return HTMLResponse(render_page_html(page, template_name,
-                                             templates_dir=templates_dir))
+        page_html = render_page_html(page, template_name,
+                                     templates_dir=templates_dir)
+        # Over-Panel §1: live design editor + per-reseller branding.
+        # Fail-safe: a design problem must never break subscription
+        # delivery; disabled design = byte-identical page.
+        try:
+            from app.platform import overpanel as _op
+
+            def _admin_id():
+                with runtime.session_factory() as _s:
+                    from app.persistence.models import UserModel
+                    _row = _s.get(UserModel, user_id)
+                    return _row.admin_id if _row is not None else None
+
+            _design = await _asyncio.to_thread(
+                lambda: _op.effective_design(runtime, _admin_id()))
+            page_html = _op.inject_design(page_html, _design)
+        except Exception:  # noqa: BLE001
+            pass
+        return HTMLResponse(page_html)
 
     bundle = await runtime.portal.build_links(
         user_id, public_host=request.url.hostname, token=token)
@@ -703,9 +913,23 @@ async def _serve_subscription(runtime, user_id: int, request: Request,
 
     # Client-specific formats (spec §8): ONE merged multi-core link set,
     # rendered for whatever is fetching. ``?format=`` overrides UA sniffing.
-    from app.platform.sub_formats import dedupe_links, to_clash_meta, to_sing_box
+    from app.platform.sub_formats import (
+        dedupe_links, to_clash_meta, to_sing_box, to_xray_json)
 
     fmt = explicit_fmt or _format_for_ua(ua)
+    if fmt in ("v2ray-json", "xray-json"):
+        # Xray JSON array — primary delivery for XDRIVE (no standard
+        # share link) and native VLESS Encryption carrier.
+        body, _fmt_notes = to_xray_json(links, notes)
+        return PlainTextResponse(
+            body, media_type="application/json; charset=utf-8",
+            headers={
+                "profile-update-interval": "6",
+                "subscription-userinfo": userinfo_header,
+                "content-disposition":
+                    "attachment; filename=\"zagros-xray.json\"",
+            },
+        )
     if fmt in ("clash", "clash-meta", "meta", "stash", "yaml"):
         body, _fmt_notes = to_clash_meta(links, notes)
         return PlainTextResponse(
@@ -761,6 +985,35 @@ def _format_for_ua(ua: str) -> str:
     return ""
 
 
+def _assert_platform_user_owner(runtime, row,
+                                detail: str = "user not found") -> None:
+    """Bug hunt §1 H1: cross-admin ownership for platform user endpoints.
+
+    Same contract as §1 C1's ``_platform_user_or_404`` (admin_api): a
+    non-sudo caller reaches only their OWN users; a foreign user raises
+    the endpoint's own missing-user 404 — no existence leak. No caller
+    context (internal calls) stays allowed, matching the C1 guard.
+    §1.4.2: ownership resolves by username — the platform row's
+    ``admin_id`` and the caller's legacy ``id`` are different id spaces.
+    """
+    admin = _current_admin.get()
+    if admin is not None and not getattr(admin, "is_sudo", True):
+        from app.platform import provisioning
+
+        if not provisioning.caller_owns_platform_user(runtime, admin, row):
+            raise HTTPException(404, detail)
+
+
+async def _owned_platform_user(runtime, user_id: int,
+                               detail: str = "user not found"):
+    """Fetch a platform user by id, enforcing §1 H1 ownership."""
+    row = await asyncio.to_thread(runtime.users.get_user, user_id)
+    if row is None:
+        raise HTTPException(404, detail)
+    _assert_platform_user_owner(runtime, row, detail)
+    return row
+
+
 @zagros_admin_router.get("/users/by-username/{username}/devices")
 async def enrolled_subscription_devices(username: str,
                                          runtime=Depends(get_runtime)):
@@ -769,6 +1022,7 @@ async def enrolled_subscription_devices(username: str,
     row = await asyncio.to_thread(runtime.users.get_user_by_username, username)
     if row is None:
         raise HTTPException(404, "user not found")
+    _assert_platform_user_owner(runtime, row)
     devices = await asyncio.to_thread(list_devices, runtime, row.id)
     return {"username": username, "device_limit": row.device_limit,
             "devices": devices}
@@ -782,6 +1036,7 @@ async def remove_enrolled_subscription_device(username: str, device_id: int,
     row = await asyncio.to_thread(runtime.users.get_user_by_username, username)
     if row is None:
         raise HTTPException(404, "user not found")
+    _assert_platform_user_owner(runtime, row)
     removed = await asyncio.to_thread(remove_device, runtime, row.id, device_id)
     if not removed:
         raise HTTPException(404, "device not found")
@@ -796,6 +1051,7 @@ async def clear_enrolled_subscription_devices(username: str,
     row = await asyncio.to_thread(runtime.users.get_user_by_username, username)
     if row is None:
         raise HTTPException(404, "user not found")
+    _assert_platform_user_owner(runtime, row)
     removed = await asyncio.to_thread(remove_device, runtime, row.id, None)
     return {"removed": removed}
 
@@ -803,6 +1059,9 @@ async def clear_enrolled_subscription_devices(username: str,
 @zagros_admin_router.post("/users/{user_id}/subscription-token")
 async def issue_subscription_token(user_id: int, runtime=Depends(get_runtime)):
     """Issue (rotate) the user's portal URL token; older links die at once."""
+    # §1 H1: rotating a token kills the victim's live link and hands the
+    # new one to the caller — ownership is checked before anything issues.
+    await _owned_platform_user(runtime, user_id)
     token, _ = runtime.tokens.issue(user_id, ttl_seconds=10 * 365 * 24 * 3600,
                                     token_type="sub")
     payload = runtime.tokens.verify(token, expected_type="sub")
@@ -845,6 +1104,7 @@ async def canonical_subscription_url_by_username(
     row = await _asyncio.to_thread(runtime.users.get_user_by_username, username)
     if row is None:
         raise HTTPException(404, f"user '{username}' not found")
+    _assert_platform_user_owner(runtime, row, f"user '{username}' not found")
     settings = (await runtime.portal_settings.get_portal_settings()).normalize()
     token = create_subscription_token(username)
     path = settings.canonical_path(token)
@@ -875,34 +1135,46 @@ async def dashboard_snapshot(runtime=Depends(get_runtime)):
     from app.persistence.models import UserModel, UserUsageModel
 
     def _scoped():
-        cutoff = datetime.now(timezone.utc) - timedelta(seconds=90)
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=ONLINE_WINDOW_SECONDS)
         with runtime.session_factory() as s:
-            own = UserModel.admin_id == admin.id
-            total = s.scalar(select(func.count(UserModel.id)).where(own)) or 0
-            active = s.scalar(select(func.count(UserModel.id)).where(
-                own, UserModel.status == "active")) or 0
+            from app.platform import provisioning
+
+            own = UserModel.admin_id == provisioning.platform_admin_id_for_username(
+                runtime, admin.username)
+            alive = UserModel.status != "deleted"
+            by_status = dict(s.execute(
+                select(UserModel.status, func.count(UserModel.id))
+                .where(own, alive).group_by(UserModel.status)).all())
+            total = sum(by_status.values())
             online = s.scalar(select(func.count(UserModel.id)).where(
-                own, UserModel.online_at >= cutoff)) or 0
-            used = 0
+                own, alive, UserModel.online_at >= cutoff)) or 0
+            up = down = 0
             own_names: set[str] = set()
             if total:
                 ids = list(s.execute(
-                    select(UserModel.id).where(own)).scalars())
+                    select(UserModel.id).where(own, alive)).scalars())
                 row = s.execute(select(
                     func.coalesce(func.sum(UserUsageModel.uplink_bytes), 0),
                     func.coalesce(func.sum(UserUsageModel.downlink_bytes), 0),
                 ).where(UserUsageModel.user_id.in_(ids))).one()
-                used = int(row[0] or 0) + int(row[1] or 0)
+                up, down = int(row[0] or 0), int(row[1] or 0)
                 own_names = set(s.execute(
-                    select(UserModel.username).where(own)).scalars())
-            return int(total), int(active), int(online), used, own_names
+                    select(UserModel.username).where(own, alive)).scalars())
+            return by_status, int(total), int(online), up, down, own_names
 
-    total, active, online, used, own_names = await asyncio.to_thread(_scoped)
+    by_status, total, online, up, down, own_names = (
+        await asyncio.to_thread(_scoped))
     return snapshot.model_copy(update={
         "users_total": total,
-        "users_active": active,
+        "users_active": by_status.get("active", 0),
+        "users_on_hold": by_status.get("on_hold", 0),
+        "users_limited": by_status.get("limited", 0),
+        "users_expired": by_status.get("expired", 0),
+        "users_disabled": by_status.get("disabled", 0),
         "users_online": online,
-        "usage_total_bytes": used,
+        "usage_total_bytes": up + down,
+        "usage_upload_bytes": up,
+        "usage_download_bytes": down,
         "usage_by_core": [],
         "cores": [],
         "nodes": [],
@@ -912,6 +1184,22 @@ async def dashboard_snapshot(runtime=Depends(get_runtime)):
         # name other admins' users — keep only the reseller's own
         "alerts": [a for a in snapshot.alerts if a.target in own_names],
     })
+
+
+@zagros_admin_router.get("/dashboard/resources-history")
+async def dashboard_resources_history(hours: float = 24,
+                                      runtime=Depends(get_runtime)):
+    """CPU/RAM/disk history chart data (Rebecca-parity item 5).
+
+    Samples land every 30 s from the sampler job; this read only
+    downsamples them.  Same overview-section permission as the snapshot
+    (``/dashboard`` prefix), so a reseller with overview access sees the
+    host gauges exactly as ``/api/system`` already exposes CPU/RAM.
+    """
+    from app.platform.resource_history import read_history
+
+    return await asyncio.to_thread(
+        read_history, runtime.session_factory, hours)
 
 
 @zagros_admin_router.get("/studio/{core_id}/raw")
@@ -970,7 +1258,30 @@ async def studio_preview(core_id: str, body: StudioPatchBody,
     return await runtime.studio.preview(driver, body.operations)
 
 
-async def _materialize_studio(runtime, core_id: str, driver, doc) -> str | None:
+def _master_document_copy(runtime, core_id: str, doc,
+                          targets_override: dict | None = None):
+    """The copy of a studio document the MASTER core should serve:
+    inbounds placed only on nodes are filtered out (placement lives in
+    app.platform.inbound_targets, never in the document itself).
+    ``targets_override`` carries a not-yet-persisted placement for the
+    inbound being created/edited, so its first materialization already
+    honours where the operator put it. No session factory (bare test
+    runtimes) = no placements known = document unchanged."""
+    session_factory = getattr(runtime, "session_factory", None)
+    if session_factory is None or not isinstance(doc, dict):
+        return doc
+    from app.platform import inbound_targets
+
+    mapping = inbound_targets.load_mapping(session_factory)
+    if targets_override:
+        mapping = {**mapping, **targets_override}
+    if not mapping:
+        return doc
+    return inbound_targets.filter_document(doc, core_id, "master", mapping)
+
+
+async def _materialize_studio(runtime, core_id: str, driver, doc,
+                              targets_override: dict | None = None) -> str | None:
     """Push the CANDIDATE studio document INTO the core (every driver
     implements apply_studio_document) — BEFORE it is
     persisted (: stage → materialize → persist, so a core
@@ -992,7 +1303,9 @@ async def _materialize_studio(runtime, core_id: str, driver, doc) -> str | None:
         # service driver derives from this document (port, PSK, endpoint,
         # listener set). Direct driver calls here raced start/restart and lost
         # settings on panel reboot.
-        await runtime.core_manager.apply_studio_document(core_id, doc)
+        await runtime.core_manager.apply_studio_document(
+            core_id, _master_document_copy(runtime, core_id, doc,
+                                           targets_override))
         connections = getattr(runtime, "application_connections", None)
         if connections is not None:
             await connections.reconcile_local_core(core_id)
@@ -1044,13 +1357,77 @@ async def _commit_staged(runtime, core_id: str, driver, result) -> dict:
     return {**result.model_dump(), "materialized": warning is None, "notice": warning}
 
 
-def _materialize_hook(runtime, core_id: str, driver):
+def _materialize_hook(runtime, core_id: str, driver,
+                      targets_override: dict | None = None):
     """The callback the service transactions invoke INSIDE the lock — maps
     engine refusals to 422 before anything persists."""
     async def _run(doc):
-        return await _materialize_studio(runtime, core_id, driver, doc)
+        return await _materialize_studio(runtime, core_id, driver, doc,
+                                         targets_override)
 
     return _run
+
+
+def _validate_spec_targets(runtime, spec: InboundSpec) -> None:
+    """Placement gate for wizard create/update: shape is enforced by the
+    spec model; here every named node must actually exist (422, before
+    anything materializes or persists)."""
+    if spec.targets is None:
+        return
+    node_ids = [t for t in spec.targets if t != "master"]
+    if not node_ids:
+        return
+    from app.persistence.models import NodeModel
+
+    with runtime.session_factory() as session:
+        known = {str(row_id) for (row_id,) in
+                 session.query(NodeModel.id).all()}
+    unknown = [t for t in node_ids if t not in known]
+    if unknown:
+        raise HTTPException(
+            422, f"inbound target node(s) {', '.join(unknown)} do not exist")
+
+
+def _targets_override(core_id: str, spec: InboundSpec) -> dict | None:
+    if spec.targets is None:
+        return None
+    return {f"{core_id}:{spec.tag}": list(spec.targets)}
+
+
+async def _save_spec_targets(runtime, core_id: str, driver, spec: InboundSpec,
+                             result, *, previous_tag: str | None = None) -> None:
+    """Persist placement AFTER a successful wizard commit.
+
+    Covers the placement-only edit: when the inbound entry itself is
+    unchanged (idempotent replay, ``changed=False``) but the placement
+    moved, the master copy is re-materialized so the listener appears /
+    disappears immediately instead of at the next unrelated apply. A
+    rename carries the stored placement to the new tag when the spec
+    does not name targets explicitly.
+    """
+    from app.platform import inbound_targets
+
+    session_factory = runtime.session_factory
+    if spec.targets is None:
+        if previous_tag and previous_tag != spec.tag:
+            carried = inbound_targets.get_targets(
+                session_factory, core_id, previous_tag)
+            if carried is not None:
+                inbound_targets.set_targets(
+                    session_factory, core_id, spec.tag, carried)
+                inbound_targets.delete_targets(
+                    session_factory, core_id, previous_tag)
+        return
+    before = inbound_targets.get_targets(session_factory, core_id, spec.tag)
+    inbound_targets.set_targets(session_factory, core_id, spec.tag,
+                                spec.targets)
+    if previous_tag and previous_tag != spec.tag:
+        inbound_targets.delete_targets(session_factory, core_id, previous_tag)
+    if not result.changed and before != list(spec.targets):
+        doc = result.document
+        if doc is None:
+            doc = await runtime.studio.get_document(core_id, driver)
+        await _materialize_studio(runtime, core_id, driver, doc)
 
 
 async def _respond_committed(runtime, core_id: str, result, *, warning=None) -> dict:
@@ -1072,10 +1449,66 @@ async def _respond_committed(runtime, core_id: str, result, *, warning=None) -> 
             "notice": warning}
 
 
+# help-batch2: studio history — every apply snapshots the PREVIOUS
+# document (kv, last 20 per core) so undo/restore actually exists.
+def _studio_history_key(core_id: str) -> str:
+    return f"studio.history.{core_id}.v1"
+
+
+async def _studio_snapshot(runtime, core_id: str, driver,
+                           note: str) -> None:
+    import secrets as _secrets
+    from datetime import datetime, timezone
+    try:
+        doc = await runtime.studio.get_document(core_id, driver)
+    except Exception:  # noqa: BLE001 — history must not block apply
+        return
+    raw = await runtime.kv.get_value(_studio_history_key(core_id)) or []
+    entries = list(raw) if isinstance(raw, list) else []
+    entries.append({
+        "id": _secrets.token_hex(6),
+        "at": datetime.now(timezone.utc).isoformat(),
+        "note": note, "document": doc,
+    })
+    await runtime.kv.set_value(_studio_history_key(core_id), entries[-20:])
+
+
+@zagros_admin_router.get("/studio/{core_id}/history")
+async def studio_history(core_id: str, runtime=Depends(get_runtime)):
+    _driver_or_404(runtime, core_id)
+    raw = await runtime.kv.get_value(_studio_history_key(core_id)) or []
+    entries = list(raw) if isinstance(raw, list) else []
+    return {"core_id": core_id, "history": [
+        {"id": e.get("id"), "at": e.get("at"), "note": e.get("note")}
+        for e in reversed(entries)]}
+
+
+@zagros_admin_router.post("/studio/{core_id}/history/{entry_id}/restore")
+async def studio_history_restore(core_id: str, entry_id: str,
+                                 runtime=Depends(get_runtime)):
+    """Restore a snapshot (current document is snapshotted first)."""
+    driver = _driver_or_404(runtime, core_id)
+    raw = await runtime.kv.get_value(_studio_history_key(core_id)) or []
+    entries = list(raw) if isinstance(raw, list) else []
+    entry = next((e for e in entries if e.get("id") == entry_id), None)
+    if entry is None:
+        raise HTTPException(404, "history entry not found")
+    await _studio_snapshot(runtime, core_id, driver,
+                           "قبل از بازگردانی تاریخچه")
+    ops = [PatchOperation(op="replace", path="",
+                          value=entry.get("document") or {})]
+    result = await runtime.studio.apply_operations(
+        driver, ops, _materialize_hook(runtime, core_id, driver))
+    if not result.valid:
+        raise HTTPException(422, {"errors": result.errors})
+    return await _respond_committed(runtime, core_id, result)
+
+
 @zagros_admin_router.post("/studio/{core_id}/apply")
 async def studio_apply(core_id: str, body: StudioPatchBody,
                        runtime=Depends(get_runtime)):
     driver = _driver_or_404(runtime, core_id)
+    await _studio_snapshot(runtime, core_id, driver, "قبل از اعمال")
     result = await runtime.studio.apply_operations(
         driver, body.operations, _materialize_hook(runtime, core_id, driver))
     if not result.valid:
@@ -1136,13 +1569,17 @@ async def studio_wizard_inbound(core_id: str, spec: InboundSpec,
     success without a duplicate; a conflicting tag is a 409."""
     driver = _driver_or_404(runtime, core_id)
     _resolve_certificate_ref(runtime, spec)
+    _validate_spec_targets(runtime, spec)
     try:
         result = await runtime.studio.wizard_create(
-            driver, spec, _materialize_hook(runtime, core_id, driver))
+            driver, spec,
+            _materialize_hook(runtime, core_id, driver,
+                              _targets_override(core_id, spec)))
     except StudioError as exc:
         raise _studio_error(exc) from exc
     if not result.valid:
         raise HTTPException(422, {"errors": result.errors})
+    await _save_spec_targets(runtime, core_id, driver, spec, result)
     return await _respond_committed(runtime, core_id, result)
 
 
@@ -1153,13 +1590,18 @@ async def studio_wizard_update_inbound(core_id: str, tag: str, spec: InboundSpec
     (staged → materialized → persisted, atomically)."""
     driver = _driver_or_404(runtime, core_id)
     _resolve_certificate_ref(runtime, spec)
+    _validate_spec_targets(runtime, spec)
     try:
         result = await runtime.studio.wizard_update(
-            driver, tag, spec, _materialize_hook(runtime, core_id, driver))
+            driver, tag, spec,
+            _materialize_hook(runtime, core_id, driver,
+                              _targets_override(core_id, spec)))
     except StudioError as exc:
         raise _studio_error(exc) from exc
     if not result.valid:
         raise HTTPException(422, {"errors": result.errors})
+    await _save_spec_targets(runtime, core_id, driver, spec, result,
+                             previous_tag=tag)
     return await _respond_committed(runtime, core_id, result)
 
 
@@ -1178,6 +1620,11 @@ async def studio_wizard_delete_inbound(core_id: str, tag: str,
         raise _studio_error(exc) from exc
     if not result.valid:
         raise HTTPException(422, {"errors": result.errors})
+    # placement dies with the inbound (also on an already-absent replay,
+    # so a stale mapping can never resurrect onto a future same-tag create)
+    from app.platform import inbound_targets
+
+    inbound_targets.delete_targets(runtime.session_factory, core_id, tag)
     if not result.changed:
         return {"ok": True, "deleted": None, "materialized": None,
                 "notice": result.detail or "already absent"}
@@ -1228,6 +1675,19 @@ async def studio_wizard_preview(core_id: str, spec: InboundSpec,
     except StudioError as exc:
         raise HTTPException(422, str(exc)) from exc
     return result
+
+
+@zagros_admin_router.get("/studio/{core_id}/inbound-targets")
+async def studio_inbound_targets(core_id: str, runtime=Depends(get_runtime)):
+    """Placement map for one core: ``{tag: ["master", "<node id>", ...]}``.
+    Only inbounds with an explicit placement appear — an absent tag runs
+    on the master and every node."""
+    _driver_or_404(runtime, core_id)
+    from app.platform import inbound_targets
+
+    return {"core_id": core_id,
+            "targets": inbound_targets.mapping_for_core(
+                runtime.session_factory, core_id)}
 
 
 def _driver_or_404(runtime, core_id: str):
@@ -1457,6 +1917,67 @@ async def set_application_access_mode(application_id: str,
     if row is None:
         raise HTTPException(404, "application not found")
     return row
+
+
+class ApplicationUpdateBody(BaseModel):
+    # help-batch2: name / API base URL / language are editable after
+    # creation (identity and keys never change).
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    api_base_url: str | None = Field(default=None, max_length=2048)
+    default_lang: str | None = Field(default=None, max_length=16)
+
+
+@zagros_admin_router.put("/applications/{application_id}")
+async def update_application(application_id: str,
+                             body: ApplicationUpdateBody,
+                             runtime=Depends(get_runtime)):
+    if body.api_base_url is not None:
+        from urllib.parse import urlsplit
+        import ipaddress as _ip
+        parsed = urlsplit(body.api_base_url.strip())
+        loopback = parsed.hostname == "localhost"
+        if parsed.hostname and not loopback:
+            try:
+                loopback = _ip.ip_address(parsed.hostname).is_loopback
+            except ValueError:
+                loopback = False
+        if (not parsed.hostname
+                or parsed.scheme not in ({"http", "https"} if loopback
+                                         else {"https"})):
+            raise HTTPException(
+                422, "api_base_url must use HTTPS (HTTP only on loopback)")
+    try:
+        result = await asyncio.to_thread(
+            runtime.application_auth_repository.update_application,
+            application_public_id=application_id, name=body.name,
+            api_base_url=body.api_base_url,
+            default_lang=body.default_lang)
+    except ApplicationApiError as exc:
+        raise _application_admin_error(exc) from exc
+    row = await asyncio.to_thread(
+        runtime.application_auth_repository.get_application, application_id)
+    return {**result, "application": row}
+
+
+@zagros_admin_router.delete("/applications/{application_id}")
+async def delete_application(application_id: str,
+                             runtime=Depends(get_runtime)):
+    """help-batch2: delete (not just revoke) — builds, keys, grants,
+    tickets and connections go with it; devices are detached."""
+    try:
+        result = await asyncio.to_thread(
+            runtime.application_auth_repository.delete_application,
+            application_public_id=application_id)
+    except ApplicationApiError as exc:
+        raise _application_admin_error(exc) from exc
+    # icon file cleanup is best-effort; the row is already gone
+    try:
+        from app.applicationapi.icons import delete_icon_file
+        await asyncio.to_thread(
+            delete_icon_file, _app_icons_dir(runtime), application_id)
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True, **result}
 
 
 @zagros_admin_router.get("/applications",
@@ -1815,6 +2336,8 @@ async def admin_revoke_application_device(
 @zagros_admin_router.post("/users/{user_id}/app-credentials",
                     response_model=AppCredentials)
 async def issue_app_credentials(user_id: int, runtime=Depends(get_runtime)):
+    # §1 H1: app credentials are a login — never mint them cross-admin.
+    await _owned_platform_user(runtime, user_id)
     try:
         return await runtime.client_api.issue_app_credentials(user_id)
     except ClientApiError as exc:
@@ -1834,6 +2357,8 @@ async def set_user_access_mode(user_id: int, body: AccessModeBody,
     if requested not in ("default", "subscription", "application"):
         raise HTTPException(
             422, "mode must be 'default', 'subscription' or 'application'")
+    # §1 H1: switching modes revokes app authorities — owner-only.
+    await _owned_platform_user(runtime, user_id)
     # 'default' clears both per-user columns so the row follows the
     # panel-wide setting again; the hint lets the repository evaluate the
     # revoke-on-leave rule against the mode the user effectively has now.
@@ -1891,7 +2416,17 @@ async def migrate_legacy(body: MigrationBody, runtime=Depends(get_runtime)):
     from app.persistence.legacy_reader import read_legacy_sqlite
     from app.persistence.migration import LegacyImportService
 
-    path = Path(body.legacy_path)
+    # §1 M6: the legacy DB must be a file the panel itself staged
+    # (via the restore upload), never an arbitrary local path.
+    from app.platform import restore_service
+
+    data_dir = (str(Path(runtime.database_url[10:]).parent)
+                if str(getattr(runtime, "database_url", "")).startswith("sqlite:///")
+                else None)
+    try:
+        path = restore_service.resolve_staged_file(body.legacy_path, data_dir)
+    except restore_service.RestoreError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if not path.is_file():
         raise HTTPException(404, f"legacy database not found: {body.legacy_path}")
     service = LegacyImportService(runtime.session_factory, runtime.users,

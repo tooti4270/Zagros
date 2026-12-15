@@ -41,6 +41,7 @@ from app.models.user import (
 )
 from app.models.user_template import UserTemplateCreate, UserTemplateModify
 from app.utils.helpers import calculate_expiration_days, calculate_usage_percent
+from app.utils.online import ONLINE_WINDOW_SECONDS
 from config import NOTIFY_DAYS_LEFT, NOTIFY_REACHED_USAGE_PERCENT, USERS_AUTODELETE_DAYS
 
 
@@ -191,6 +192,12 @@ def update_hosts(db: Session, inbound_tag: str, modified_hosts: List[ProxyHostMo
             noise_setting=host.noise_setting,
             random_user_agent=host.random_user_agent,
             use_sni_as_host=host.use_sni_as_host,
+            address_selection_mode=getattr(host, "address_selection_mode", None) or "random",
+            address_selection_ttl=getattr(host, "address_selection_ttl", None),
+            sni_selection_mode=getattr(host, "sni_selection_mode", None) or "random",
+            sni_selection_ttl=getattr(host, "sni_selection_ttl", None),
+            host_selection_mode=getattr(host, "host_selection_mode", None) or "random",
+            host_selection_ttl=getattr(host, "host_selection_ttl", None),
         ) for host in modified_hosts
     ]
     db.commit()
@@ -208,7 +215,7 @@ def get_user_queryset(db: Session) -> Query:
     Returns:
         Query: Base user query.
     """
-    return db.query(User).options(joinedload(User.admin)).options(joinedload(User.next_plan))
+    return db.query(User).options(joinedload(User.admin)).options(joinedload(User.next_plans))
 
 
 def get_user(db: Session, username: str) -> Optional[User]:
@@ -264,7 +271,8 @@ def get_users(db: Session,
               admins: Optional[List[str]] = None,
               template_id: Optional[int] = None,
               reset_strategy: Optional[Union[UserDataLimitResetStrategy, list]] = None,
-              return_with_count: bool = False) -> Union[List[User], Tuple[List[User], int]]:
+              return_with_count: bool = False,
+              include_deleted: bool = False) -> Union[List[User], Tuple[List[User], int]]:
     """
     Retrieves users based on various filters and options.
 
@@ -297,6 +305,11 @@ def get_users(db: Session,
             query = query.filter(User.status.in_(status))
         else:
             query = query.filter(User.status == status)
+    elif not include_deleted:
+        # Soft-deleted users (§2.5) are invisible to ordinary listings;
+        # only an explicit status=deleted query (or include_deleted for
+        # accounting readers) surfaces them.
+        query = query.filter(User.status != UserStatus.deleted)
 
     if reset_strategy:
         if isinstance(reset_strategy, list):
@@ -393,6 +406,9 @@ def get_users_count(db: Session, status: UserStatus = None, admin: Admin = None)
         query = query.filter(User.admin == admin)
     if status:
         query = query.filter(User.status == status)
+    else:
+        # "Total users" never counts soft-deleted rows (§2.5).
+        query = query.filter(User.status != UserStatus.deleted)
     return query.count()
 
 
@@ -622,7 +638,8 @@ def _admin_user_count(db: Session, admin_id: int) -> int:
     return int(db.query(func.count(User.id)).filter(User.admin_id == admin_id).scalar() or 0)
 
 
-def _check_user_create_limits(db: Session, admin: Optional[Admin], new_data_limit: Optional[int]) -> None:
+def _check_user_create_limits(db: Session, admin: Optional[Admin], new_data_limit: Optional[int],
+                              service_id: Optional[int] = None) -> None:
     """max_users + allocation budget, evaluated while the admin row is
     locked (see _lock_admin_row): the check and the insert below are one
     serialized unit on every supported database."""
@@ -636,6 +653,13 @@ def _check_user_create_limits(db: Session, admin: Optional[Admin], new_data_limi
             "max_users",
             f"admin '{admin.username}' reached the user cap "
             f"({admin.max_users}); delete a user or raise the cap first.")
+    # §1.3 precedence: with use_service_limits on, a user created INTO a
+    # service is governed on the allocation axis by the link's
+    # created_traffic cap (§1.4) — the global alloc budget steps back for
+    # this user. The consumption axis never steps back (P-2); max_users
+    # above always applies.
+    if service_id is not None and getattr(admin, "use_service_limits", False):
+        return
     if admin.traffic_alloc_limit is not None:
         # f-allocgap-1: a falsy data_limit (None/0 = UNLIMITED) used to skip
         # the budget entirely — a reseller with a 100 GB cap could mint any
@@ -665,6 +689,11 @@ def _check_user_update_limits(db: Session, dbuser: User, new_data_limit: Optiona
     admin = db.query(Admin).get(dbuser.admin_id)
     if admin is None or admin.traffic_alloc_limit is None:
         return
+    # §1.3 precedence (the _service_limits_govern predicate): in-service
+    # users of a service-limits admin are governed on the allocation
+    # axis by their link, not by the global budget.
+    if _service_limits_govern(dbuser, admin):
+        return
     # f-allocgap-1: same rule as creation — an allocation-capped admin
     # cannot EDIT a user into unlimitedness (0/None) either.
     if not new_data_limit:
@@ -685,6 +714,20 @@ def _check_user_update_limits(db: Session, dbuser: User, new_data_limit: Optiona
             f"the {admin.traffic_alloc_limit} byte cap.")
 
 
+def _status_after_cap_revive(dbuser: User) -> UserStatus:
+    """The status a cap-suspended user should land on when revived
+    (§2 M9): expired beats limited beats active, judged on the user's
+    CURRENT expiry/usage — not on how they looked at suspension."""
+    from datetime import timezone
+
+    now_ts = datetime.now(timezone.utc).timestamp()
+    if dbuser.expire and dbuser.expire <= now_ts:
+        return UserStatus.expired
+    if dbuser.data_limit and dbuser.used_traffic >= dbuser.data_limit:
+        return UserStatus.limited
+    return UserStatus.active
+
+
 def enforce_admin_consumption(db: Session, dbadmin: Admin) -> Dict[str, List[User]]:
     """Reconcile users against the admin's consumption cap (idempotent).
 
@@ -692,6 +735,15 @@ def enforce_admin_consumption(db: Session, dbadmin: Admin) -> Dict[str, List[Use
     (``admin_limit_disabled=True``) so they — and only they — are revived
     once usage falls back under the cap (typically after the cap is
     raised). Users an operator disabled manually are never touched.
+
+    Seam map §1.3 composition: this is the CONSUMPTION axis, and it never
+    steps back — not even for in-service users of a service-limits admin
+    (P-2: spent money is spent; a link can never revive past it). The
+    allocation axis lives in ``_check_user_create_limits`` /
+    ``_check_user_update_limits`` and steps back there, per-user, under
+    the ``_service_limits_govern`` predicate. The two disable markers are
+    disjoint (§0.3): this function never reads or writes
+    ``service_limit_disabled_at``.
     """
     limit = dbadmin.traffic_consume_limit
     over = limit is not None and admin_lifetime_usage(db, dbadmin.id) >= limit
@@ -705,8 +757,13 @@ def enforce_admin_consumption(db: Session, dbadmin: Admin) -> Dict[str, List[Use
             dbuser.last_status_change = datetime.utcnow()
             suspended.append(dbuser)
         elif not over and dbuser.admin_limit_disabled:
-            dbuser.status = UserStatus.active
+            # §2 M9: revive to the status the user SHOULD have now —
+            # while flagged, their expiry may have passed or their own
+            # data limit been blown; the old branch flipped everyone
+            # straight to active and served traffic until the next
+            # review tick noticed.
             dbuser.admin_limit_disabled = False
+            dbuser.status = _status_after_cap_revive(dbuser)
             dbuser.last_status_change = datetime.utcnow()
             reactivated.append(dbuser)
     if suspended or reactivated:
@@ -726,13 +783,25 @@ def create_user(db: Session, user: UserCreate, admin: Admin = None) -> User:
     Returns:
         User: The created user object.
     """
+    # Seam §2.5 corollary: a soft-deleted namesake must not block reuse
+    # of the username. Before Block B, remove_user hard-deleted, so
+    # recreate-after-delete always worked (bots, shops and the admin
+    # API rely on that cycle); the funnel now keeps the row, so create
+    # purges the deleted namesake first. The deleted-usage credit was
+    # already written by the funnel at deletion time — purging here
+    # never credits twice.
+    _namesake = get_user(db, user.username)
+    if _namesake is not None and _namesake.status == UserStatus.deleted:
+        purge_user(db, _namesake)
+
     # f-reseller-policy-1: template lock / duration cap / expiry clamp run
     # first — they may MUTATE the request (template's quota wins), and the
     # budget below must validate the final values.
     _enforce_reseller_user_policy(db, admin, user)
     # Governance gate FIRST (under the admin row lock) — never insert a
     # user that violates the admin's caps, never partially apply one.
-    _check_user_create_limits(db, admin, user.data_limit or None)
+    _check_user_create_limits(db, admin, user.data_limit or None,
+                              service_id=getattr(user, "service_id", None))
 
     excluded_inbounds_tags = user.excluded_inbounds
     proxies = []
@@ -746,6 +815,13 @@ def create_user(db: Session, user: UserCreate, admin: Admin = None) -> User:
                   excluded_inbounds=excluded_inbounds)
         )
 
+    # C-2 write projection: an explicit kbps value collapses the Mbps
+    # pair symmetrically (ceil to whole Mbps on both directions).
+    download_mbps = int(user.download_limit_mbps or 0)
+    upload_mbps = int(user.upload_limit_mbps or 0)
+    if getattr(user, "speed_limit_kbps", None) is not None:
+        download_mbps = upload_mbps = -(-int(user.speed_limit_kbps) // 1000)
+
     dbuser = User(
         username=user.username,
         proxies=proxies,
@@ -753,8 +829,8 @@ def create_user(db: Session, user: UserCreate, admin: Admin = None) -> User:
         data_limit=(user.data_limit or None),
         ip_limit=(user.ip_limit or None),
         device_limit=(user.device_limit or None),
-        download_limit_mbps=int(user.download_limit_mbps or 0),
-        upload_limit_mbps=int(user.upload_limit_mbps or 0),
+        download_limit_mbps=download_mbps,
+        upload_limit_mbps=upload_mbps,
         expire=(user.expire or None),
         admin=admin,
         data_limit_reset_strategy=user.data_limit_reset_strategy,
@@ -764,46 +840,223 @@ def create_user(db: Session, user: UserCreate, admin: Admin = None) -> User:
         auto_delete_in_days=user.auto_delete_in_days,
         # f-templink-1: remember the creation template (enforced or not)
         template_id=(getattr(user, "template_id", None) or None),
-        next_plan=NextPlan(
-            data_limit=user.next_plan.data_limit,
-            expire=user.next_plan.expire,
-            add_remaining_traffic=user.next_plan.add_remaining_traffic,
-            fire_on_either=user.next_plan.fire_on_either,
-        ) if user.next_plan else None
+        # Rebecca Clients (C-3/C-7/C-6): key + contacts + label group.
+        credential_key=(getattr(user, "credential_key", None) or None),
+        telegram_id=(getattr(user, "telegram_id", None) or None),
+        contact_number=(getattr(user, "contact_number", None) or None),
+        group_id=(getattr(user, "group_id", None) or None),
+        next_plans=_next_plan_rows(user),
     )
     db.add(dbuser)
+    db.flush()
+    _replace_user_tags(db, dbuser, getattr(user, "tags", None))
+    _apply_flow(dbuser, getattr(user, "flow", None))
     db.commit()
     db.refresh(dbuser)
     return dbuser
 
 
-def remove_user(db: Session, dbuser: User) -> User:
-    """
-    Removes a user from the database.
+def _next_plan_rows(user) -> List["NextPlan"]:
+    """Build NextPlan rows from a create/modify payload (C-1): the
+    ``next_plans`` list wins verbatim (positions re-stamped in order);
+    the legacy singular field becomes the single head rule."""
+    plans = getattr(user, "next_plans", None)
+    if plans is not None:
+        return [
+            NextPlan(
+                data_limit=p.data_limit,
+                expire=p.expire,
+                add_remaining_traffic=p.add_remaining_traffic,
+                fire_on_either=p.fire_on_either,
+                increase_data_limit=p.increase_data_limit,
+                start_on_first_connect=p.start_on_first_connect,
+                trigger_on=(p.trigger_on or "either"),
+                position=i,
+            )
+            for i, p in enumerate(plans)
+        ]
+    single = getattr(user, "next_plan", None)
+    if single is not None:
+        return [NextPlan(
+            data_limit=single.data_limit,
+            expire=single.expire,
+            add_remaining_traffic=single.add_remaining_traffic,
+            fire_on_either=single.fire_on_either,
+            increase_data_limit=single.increase_data_limit,
+            start_on_first_connect=single.start_on_first_connect,
+            trigger_on=(single.trigger_on or "either"),
+            position=0,
+        )]
+    return []
 
-    Args:
-        db (Session): Database session.
-        dbuser (User): The user object to be removed.
 
-    Returns:
-        User: The removed user object.
-    """
+def _replace_user_tags(db: Session, dbuser: User,
+                       tags: Optional[List[str]]) -> None:
+    """Replace a user's label tags (None = leave untouched). Tag names
+    are normalized like Rebecca's: trimmed, de-duplicated, case kept."""
+    if tags is None:
+        return
+    from app.db.models import UserTag
+
+    wanted: List[str] = []
+    for raw in tags:
+        tag = str(raw).strip()
+        if tag and tag not in wanted:
+            wanted.append(tag)
+    db.query(UserTag).filter(UserTag.user_id == dbuser.id).delete(
+        synchronize_session=False)
+    for tag in wanted:
+        db.add(UserTag(user_id=dbuser.id, tag=tag))
+    db.flush()
+
+
+def _apply_flow(dbuser: User, flow: Optional[str]) -> None:
+    """C-4 write side: a top-level ``flow`` lands in the VLESS proxy
+    settings (the one storage); None leaves the stored value alone."""
+    if flow is None:
+        return
+    for proxy in dbuser.proxies:
+        if getattr(proxy.type, "value", proxy.type) == "vless":
+            settings = dict(proxy.settings or {})
+            if flow:
+                settings["flow"] = flow
+            else:
+                settings.pop("flow", None)
+            proxy.settings = settings
+
+
+class DeleteCapError(Exception):
+    """The delete funnel refused: the owner's service link has the
+    delete-usage cap enabled and this user's lifetime credit would push
+    ``deleted_users_usage`` past it (Rebecca's canDeleteUserByTrafficCap,
+    seam map §2.5 step 1)."""
+
+
+def delete_user_funnel(db: Session, dbuser: User, *, actor=None,
+                       runtime=None) -> bool:
+    """THE only deletion entry (seam map §2.5). Soft delete: the legacy
+    row STAYS with status ``deleted``; revocation is the deletion event
+    for the engine. Returns True when this call performed the deletion,
+    False when the user was already deleted (a no-op — that guard is
+    what makes the deleted-usage credit exactly-once a property of the
+    funnel, not of its callers).
+
+    Steps: (1) delete-usage cap gate on the owner's link; (2) the status
+    flip commits FIRST — it is the exactly-once guard; the credit write
+    (3) runs only in the call that flipped, so a retry can never credit
+    twice (the two stores cannot share one transaction; the flip-first
+    order makes the failure direction under-credit, never double);
+    (4) revocation across the bridge: the platform projection is
+    REMOVED (driver delete per account + account rows + mirror row,
+    ``provisioning.remove_user``) — the pre-Block-B engine contract
+    for deletion, which the admin-API tests pin; the tombstone lives
+    in the legacy store only, and node payloads drop the user because
+    no account rows remain (R-DP3). The legacy Xray client removal
+    stays with the callers that own an xray handle (routers/jobs),
+    exactly as before."""
+    if dbuser.status == UserStatus.deleted:
+        return False
+
+    from app.platform import services as _services
+
+    if runtime is None:
+        runtime = _services.platform_runtime()
+    sf = None if runtime is None else runtime.session_factory
+
+    credit = int(dbuser.lifetime_used_traffic or 0)
+    if (sf is not None and dbuser.admin_id is not None
+            and dbuser.service_id is not None):
+        link = _services.get_link(sf, dbuser.admin_id, dbuser.service_id)
+        if (link is not None and link["delete_user_usage_limit_enabled"]
+                and link["delete_user_usage_limit"] is not None
+                and int(link["deleted_users_usage"] or 0) + credit
+                > int(link["delete_user_usage_limit"])):
+            raise DeleteCapError(
+                f"Deleting '{dbuser.username}' would exceed the "
+                f"delete-usage cap for this service "
+                f"({link['delete_user_usage_limit']} bytes).")
+
+    dbuser.status = UserStatus.deleted
+    dbuser.last_status_change = datetime.utcnow()
+    # A deleted user has no bandwidth to shape: zero the Mbps pair in
+    # the same commit, so the platform mirror converges to (0, 0)
+    # during revocation and the host limiter's desired set (platform
+    # UserModel rows, app/platform/bandwidth.py _desired) never
+    # engages tc for a deleted account.
+    dbuser.download_limit_mbps = 0
+    dbuser.upload_limit_mbps = 0
+    db.commit()
+    db.refresh(dbuser)
+
+    if sf is not None:
+        _services.record_deleted_user_credit(
+            sf, admin_id=dbuser.admin_id, service_id=dbuser.service_id,
+            credit=credit)
+
+    if runtime is not None:
+        from app.platform import provisioning
+        from app.utils import job_loop
+
+        job_loop.run(provisioning.remove_user(runtime, dbuser.username))
+    return True
+
+
+def purge_user(db: Session, dbuser: User, *, runtime=None) -> None:
+    """The ONLY hard delete (seam map §2.5 step 5): physically removes a
+    (soft-deleted) user's platform projection + accounts and the legacy
+    row. Called by the autodelete job past the retention window and by
+    the create-rollback path for a user that was never announced.
+    Nothing else hard-deletes a user."""
+    from app.db.models import UserTag
+    from app.platform import services as _services
+
+    if runtime is None:
+        runtime = _services.platform_runtime()
+    if runtime is not None:
+        from app.platform import provisioning
+        from app.utils import job_loop
+
+        job_loop.run(provisioning.remove_user(runtime, dbuser.username))
+    # Label tags are plain-integer rows (§2.7): the funnel owns cleanup.
+    db.query(UserTag).filter(UserTag.user_id == dbuser.id).delete(
+        synchronize_session=False)
     db.delete(dbuser)
     db.commit()
+
+
+def purge_deleted_users(db: Session) -> List[User]:
+    """Retention purge for the autodelete job: ``deleted`` rows whose
+    per-user (or global) auto-delete window has passed since the status
+    flip are physically removed via :func:`purge_user`. Negative window
+    = never purge."""
+    from app.db.models import User as _User
+
+    auto_delete = coalesce(_User.auto_delete_in_days, USERS_AUTODELETE_DAYS)
+    rows = db.query(_User, auto_delete).filter(
+        auto_delete >= 0,
+        _User.status == UserStatus.deleted,
+        _User.last_status_change.isnot(None),
+    ).options(joinedload(_User.admin)).all()
+    now = datetime.utcnow()
+    doomed = [user for (user, days) in rows
+              if user.last_status_change + timedelta(days=days) <= now]
+    for user in doomed:
+        purge_user(db, user)
+    return doomed
+
+
+def remove_user(db: Session, dbuser: User) -> User:
+    """Legacy name, funnel semantics (seam map §2.5): soft-deletes the
+    user through :func:`delete_user_funnel`. Hard removal lives in
+    :func:`purge_user` and nowhere else."""
+    delete_user_funnel(db, dbuser)
     return dbuser
 
 
 def remove_users(db: Session, dbusers: List[User]):
-    """
-    Removes multiple users from the database.
-
-    Args:
-        db (Session): Database session.
-        dbusers (List[User]): List of user objects to be removed.
-    """
+    """Bulk legacy name — every user goes through the delete funnel."""
     for dbuser in dbusers:
-        db.delete(dbuser)
-    db.commit()
+        delete_user_funnel(db, dbuser)
     return
 
 
@@ -860,6 +1113,11 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
 
     if modify.status is not None:
         dbuser.status = modify.status
+        # §2 M9: an operator's explicit status decision supersedes the
+        # consumption-cap flag — otherwise the next cap revive would
+        # silently undo a deliberate disable of a flagged user (and a
+        # deliberate reactivation would never be re-suspended).
+        dbuser.admin_limit_disabled = False
 
     # Limit updates: None (field absent) = keep; 0 = explicit unlimited.
     if modify.ip_limit is not None:
@@ -896,7 +1154,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
         _enforce_reseller_update_policy(db, dbuser, modify)
         dbuser.expire = (modify.expire or None)
         if dbuser.status in (UserStatus.active, UserStatus.expired):
-            if not dbuser.expire or dbuser.expire > datetime.utcnow().timestamp():
+            if not dbuser.expire or dbuser.expire > datetime.now(timezone.utc).timestamp():
                 dbuser.status = UserStatus.active
                 for days_left in sorted(NOTIFY_DAYS_LEFT):
                     if not dbuser.expire or (calculate_expiration_days(
@@ -920,15 +1178,44 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
     if modify.on_hold_expire_duration is not None:
         dbuser.on_hold_expire_duration = modify.on_hold_expire_duration
 
-    if modify.next_plan is not None:
-        dbuser.next_plan = NextPlan(
+    # C-1 next plans (seam §2.6): an explicit list replaces the queue
+    # whole (an empty list is the operator editing the plans away); the
+    # legacy singular field replaces the HEAD rule only, leaving queued
+    # rules untouched; both absent = plans untouched. A plan row is
+    # otherwise deleted only when it is APPLIED (reset_user_by_next).
+    if getattr(modify, "next_plans", None) is not None:
+        dbuser.next_plans = _next_plan_rows(modify)
+    elif modify.next_plan is not None:
+        head = NextPlan(
             data_limit=modify.next_plan.data_limit,
             expire=modify.next_plan.expire,
             add_remaining_traffic=modify.next_plan.add_remaining_traffic,
             fire_on_either=modify.next_plan.fire_on_either,
+            increase_data_limit=modify.next_plan.increase_data_limit,
+            start_on_first_connect=modify.next_plan.start_on_first_connect,
+            trigger_on=(modify.next_plan.trigger_on or "either"),
+            position=0,
         )
-    elif dbuser.next_plan is not None:
-        db.delete(dbuser.next_plan)
+        tail = [p for p in list(dbuser.next_plans)[1:]]
+        for i, plan in enumerate(tail):
+            plan.position = i + 1
+        dbuser.next_plans = [head, *tail]
+
+    # Rebecca Clients fields (C-3/C-7/C-6/C-4/C-2): None = no change.
+    if getattr(modify, "credential_key", None) is not None:
+        dbuser.credential_key = modify.credential_key or None
+    if getattr(modify, "telegram_id", None) is not None:
+        dbuser.telegram_id = modify.telegram_id or None
+    if getattr(modify, "contact_number", None) is not None:
+        dbuser.contact_number = modify.contact_number or None
+    if getattr(modify, "group_id", None) is not None:
+        dbuser.group_id = modify.group_id or None
+    _replace_user_tags(db, dbuser, getattr(modify, "tags", None))
+    _apply_flow(dbuser, getattr(modify, "flow", None))
+    if getattr(modify, "speed_limit_kbps", None) is not None:
+        collapsed = -(-int(modify.speed_limit_kbps) // 1000)
+        dbuser.download_limit_mbps = collapsed
+        dbuser.upload_limit_mbps = collapsed
 
     dbuser.edit_at = datetime.utcnow()
 
@@ -937,9 +1224,305 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
     return dbuser
 
 
+class ServiceAssignmentError(Exception):
+    """A service assignment was refused or its grant translation failed
+    (seam map §1.2) — surfaced loudly at write time, never drifted past."""
+
+
+def _service_limits_govern(dbuser: Optional[User], admin: Optional[Admin]) -> bool:
+    """§1.3 predicate: per-service link caps govern this user when the
+    owning admin opted in (``use_service_limits``) AND the user is in a
+    service. Used by the allocation-axis skip below."""
+    return bool(
+        admin is not None
+        and getattr(admin, "use_service_limits", False)
+        and dbuser is not None
+        and getattr(dbuser, "service_id", None) is not None
+    )
+
+
+def _rebuild_legacy_service_proxies(db: Session, dbuser: User,
+                                    legacy_tags: List[str]) -> None:
+    """§1.2 step 2 (legacy Xray side): the user's proxy rows become
+    exactly the protocols present among the service's legacy-core
+    rhosts, and each row's excluded_inbounds becomes every legacy
+    inbound tag of that protocol NOT in the service — so the legacy
+    ``User.inbounds`` property yields exactly the service's Xray set.
+    Existing rows keep their settings (credentials never rotate here);
+    a service with no legacy rhost removes all proxy rows."""
+    from app import xray as _xray
+
+    by_protocol: Dict[str, List[str]] = {}
+    for protocol, inbounds in (_xray.config.inbounds_by_protocol or {}).items():
+        tags = [i["tag"] for i in inbounds if i["tag"] in legacy_tags]
+        if tags:
+            by_protocol[getattr(protocol, "value", protocol)] = tags
+
+    wanted = set(by_protocol)
+    for proxy in list(dbuser.proxies):
+        ptype = getattr(proxy.type, "value", proxy.type)
+        if ptype not in wanted:
+            db.delete(proxy)
+            dbuser.proxies.remove(proxy)
+    present = {getattr(p.type, "value", p.type) for p in dbuser.proxies}
+    for protocol, tags in by_protocol.items():
+        if protocol not in present:
+            settings = ProxyTypes(protocol).settings_model().dict(no_obj=True)
+            if getattr(dbuser, "credential_key", None):
+                # Key-managed user: new rows materialize from the key,
+                # never random (service-only gate made this the only
+                # creation path, so derivation must hold here too).
+                from app.platform import credentials as _credentials
+                if protocol in _credentials.XRAY_FAMILY:
+                    settings = _credentials.materialize_settings(
+                        dbuser.credential_key, dbuser.username, protocol,
+                        base=settings)
+            dbuser.proxies.append(Proxy(type=protocol, settings=settings))
+    db.flush()
+    for proxy in dbuser.proxies:
+        ptype = getattr(proxy.type, "value", proxy.type)
+        all_tags = [i["tag"] for i in
+                    (_xray.config.inbounds_by_protocol or {}).get(ptype, [])]
+        excluded = [t for t in all_tags if t not in by_protocol.get(ptype, [])]
+        proxy.excluded_inbounds = [
+            get_or_create_inbound(db, tag) for tag in excluded]
+
+
+def push_legacy_xray_user(dbuser: User) -> None:
+    """Best-effort hot-push of one user onto the RUNNING legacy Xray core.
+
+    The provisioning bridge deliberately skips the legacy xray driver
+    (legacy membership lives in the proxy rows), so whoever rebuilds
+    those rows must also tell the live core — otherwise a service edit
+    delivers the new link while the core keeps serving the old inbound
+    set until a manual restart (and a removal never revokes live).
+    Enabled per the §0.3 decision → ``update_user`` (alter on the
+    current inbound set + remove from every other); disabled →
+    ``remove_user``. A core that is absent/unreachable never undoes
+    the DB-side change: log and move on (the next core restart
+    re-derives membership from the DB via ``include_db_users``)."""
+    try:
+        from app import xray as _xray
+        from app.platform import provisioning
+
+        # on_hold users live in the core config too (include_db_users
+        # includes them; first connect activates) — a service edit must
+        # not evict them, only refresh their inbound set. Markers still
+        # cut them, exactly like active users.
+        status = getattr(getattr(dbuser, "status", None), "value",
+                         getattr(dbuser, "status", None))
+        on_hold_live = (
+            status == "on_hold"
+            and not bool(getattr(dbuser, "admin_limit_disabled", False))
+            and getattr(dbuser, "service_limit_disabled_at", None) is None
+        )
+        if provisioning.account_enabled(dbuser) or on_hold_live:
+            _xray.operations.update_user(dbuser)
+        else:
+            _xray.operations.remove_user(dbuser)
+    except Exception:  # noqa: BLE001 — xray core may be absent (tests)
+        from app import logger
+
+        logger.warning("legacy xray hot-push failed for %s",
+                       dbuser.username, exc_info=True)
+
+
+def set_user_service(db: Session, dbuser: User, service_id: Optional[int],
+                     runtime=None) -> User:
+    """The ONLY writer of ``users.service_id`` (seam map §1.2).
+
+    Dashboard, bots, bulk ``change_service`` and service delete-transfer
+    all call this. Per call: (1) write the legacy column; (2) rebuild
+    the legacy Xray side; (3) cross the bridge in FULL-STATE mode
+    (O-4); (4) assert the resulting grants equal the derivation —
+    a partial translation raises here instead of drifting (R-DP1).
+    Finally the old and new links reconcile (§1.4 trigger (d)) and
+    the user is hot-pushed onto the running legacy Xray core — the
+    bridge skips the legacy driver, so without this the live core
+    serves the pre-edit inbound set until a manual restart.
+
+    ``service_id=None`` ends service management: the membership column
+    clears and the mirror re-syncs, but the current access shape is
+    left untouched (grants become operator-managed again, C-9)."""
+    from app.platform import services as _services
+
+    if runtime is None:
+        runtime = _services.platform_runtime()
+    sf = None if runtime is None else runtime.session_factory
+
+    old_service_id = dbuser.service_id
+    old_admin_id = dbuser.admin_id
+
+    if service_id is not None and sf is not None:
+        if _services.get_service(sf, service_id) is None:
+            raise ServiceAssignmentError(
+                f"service {service_id} does not exist")
+        # users_limit gate (§1.3): refused at write time, never a
+        # reconcile action. Only when the owner's flag is on.
+        admin = db.query(Admin).get(dbuser.admin_id) if dbuser.admin_id else None
+        if admin is not None and admin.use_service_limits:
+            link = _services.get_link(sf, admin.id, service_id)
+            if link is not None and link["users_limit"] is not None:
+                count = db.query(func.count(User.id)).filter(
+                    User.service_id == service_id,
+                    User.admin_id == admin.id,
+                    User.id != dbuser.id,
+                ).scalar() or 0
+                # status != deleted counted too while the enum lacks the
+                # member (Block B adds it); deleted rows are excluded by
+                # the funnel keeping service_id only on live rows.
+                if int(count) >= int(link["users_limit"]):
+                    raise AdminLimitError(
+                        "users_limit",
+                        f"admin '{admin.username}' reached the user cap "
+                        f"({link['users_limit']}) for this service.")
+
+    dbuser.service_id = service_id
+
+    legacy_tags: List[str] = []
+    if service_id is not None and sf is not None:
+        for member in _services.service_rhosts(sf, service_id):
+            rhost = member["rhost"]
+            if rhost["core_id"] != _services.LEGACY_CORE_ID:
+                continue
+            if _services.rhost_effective_disabled(sf, rhost):
+                continue
+            legacy_tags.append(rhost["inbound_tag"])
+        _rebuild_legacy_service_proxies(db, dbuser, legacy_tags)
+    db.commit()
+    db.refresh(dbuser)
+    # The bridge runs on the job loop (another thread): eagerly load the
+    # relationships provisioning reads (admin, proxies + their excluded
+    # inbounds) while this session is alive — a lazy load after the
+    # commit-expiry would detach-fail across the thread boundary.
+    _ = dbuser.admin
+    for _proxy in dbuser.proxies:
+        _ = _proxy.excluded_inbounds
+
+    if runtime is not None:
+        from app.platform import provisioning
+        from app.utils import job_loop
+
+        grants = provisioning.derive_service_grants(runtime, dbuser)
+        if grants is None:
+            job_loop.run(provisioning.sync_user(runtime, dbuser, None))
+        else:
+            job_loop.run(provisioning.sync_user(
+                runtime, dbuser, grants, revoke_missing=True))
+            # §1.2 step 4 — completeness assertion (R-DP1).
+            actual = job_loop.run(provisioning.grants_of(runtime, dbuser.username))
+            expected = {c: sorted(set(t)) for c, t in grants.items() if t}
+            got = {c: sorted(set(t)) for c, t in actual.items() if t}
+            if got != expected:
+                raise ServiceAssignmentError(
+                    f"service grant translation incomplete for "
+                    f"'{dbuser.username}': derived {expected}, "
+                    f"provisioned {got}")
+        # §1.4 trigger (d): reconcile the old and the new link.
+        pairs = {(old_admin_id, old_service_id),
+                 (dbuser.admin_id, service_id)}
+        for admin_id, svc_id in pairs:
+            if admin_id is not None and svc_id is not None:
+                job_loop.run(_services.reconcile_service_link(
+                    runtime, admin_id, svc_id))
+    # Hot-push onto the running legacy core (best-effort). The
+    # reconcile above may have flipped the §0.3 markers in another
+    # session — expire them so the enablement decision reads the
+    # post-reconcile state, never re-adding a just-suspended member.
+    try:
+        db.expire(dbuser, ["status", "admin_limit_disabled",
+                           "service_limit_disabled_at"])
+    except Exception:  # noqa: BLE001 — detached row: push as-is
+        pass
+    push_legacy_xray_user(dbuser)
+    return dbuser
+
+
+def bridge_platform_status(dbuser: User) -> None:
+    """Converge one user's legacy status onto the platform projection.
+
+    Bug hunt §2 H3: governance transitions (consumption-cap suspend /
+    revive) used to restart only the legacy Xray core — the platform
+    account ``enabled`` flags that platform cores and nodes enforce were
+    never updated, so a suspended reseller's users kept working on every
+    non-Xray core indefinitely (and revived users stayed dead there).
+    Every status-changing path must push the user through
+    ``provisioning.sync_user``; this is the shared helper for the ones
+    that live outside the reset funnel. Best-effort by design: no
+    runtime (bare legacy stack) = legacy-only behaviour, and a bridge
+    failure never undoes the governance change itself."""
+    from app.platform import services as _services
+
+    runtime = _services.platform_runtime()
+    if runtime is None:
+        return
+    try:
+        from app.platform import provisioning
+        from app.utils import job_loop
+
+        _ = dbuser.admin
+        for _proxy in dbuser.proxies:
+            _ = _proxy.excluded_inbounds
+
+        job_loop.run(provisioning.sync_user(runtime, dbuser, None))
+    except Exception:  # noqa: BLE001 — a bridge failure never undoes governance
+        from app import logger
+
+        logger.warning("platform status bridge failed for %s",
+                       dbuser.username, exc_info=True)
+
+
+def _after_reset_bridge(dbuser: User) -> None:
+    """The reset funnel's cross-store half (seam map §2.6 (i)/(ii)).
+
+    §2 M2 absorbed: a reset zeroes BOTH stores in one pass — the legacy
+    ``used_traffic`` (the caller's job, already committed) plus the
+    platform quota ledger — and re-syncs the projection, so the legacy
+    API, the bots and the jobs (which all enter here, not at the router)
+    can no longer leave the platform side counting the old period.
+    §1.5: a member user's reset also accrues ``created_traffic`` on the
+    owner's link (+= the data_limit at reset time). Best-effort by
+    design: no runtime (bare legacy stack) = legacy-only reset, exactly
+    the pre-platform behaviour."""
+    from app.platform import services as _services
+
+    runtime = _services.platform_runtime()
+    if runtime is None:
+        return
+    if (dbuser.service_id is not None and dbuser.admin_id is not None
+            and dbuser.data_limit):
+        _services.accrue_created_traffic(
+            runtime.session_factory, dbuser.admin_id, dbuser.service_id,
+            int(dbuser.data_limit))
+    try:
+        from app.platform import provisioning
+        from app.utils import job_loop
+
+        _ = dbuser.admin
+        for _proxy in dbuser.proxies:
+            _ = _proxy.excluded_inbounds
+
+        async def _converge():
+            platform_id = await provisioning.sync_user(runtime, dbuser, None)
+            await runtime.quota.reset(platform_id)
+
+        job_loop.run(_converge())
+    except Exception:  # noqa: BLE001 — a bridge failure never undoes a reset
+        from app import logger
+
+        logger.warning("reset bridge failed for %s", dbuser.username,
+                       exc_info=True)
+
+
 def reset_user_data_usage(db: Session, dbuser: User) -> User:
     """
     Resets the data usage of a user and logs the reset.
+
+    The shared reset funnel (seam map §2.6): manual reset, the periodic
+    job and bulk reset all pass through here. R-4: queued next plans
+    SURVIVE a reset — plan rows are deleted only when applied
+    (:func:`reset_user_by_next`) or explicitly edited away. (This fixes
+    bug hunt §2 M3, whose deletion lived exactly here.)
 
     Args:
         db (Session): Database session.
@@ -956,33 +1539,49 @@ def reset_user_data_usage(db: Session, dbuser: User) -> User:
 
     dbuser.used_traffic = 0
     dbuser.node_usages.clear()
-    if dbuser.status not in (UserStatus.expired or UserStatus.disabled):
+    # Bug hunt §2 H4: this guard used to read ``(UserStatus.expired or
+    # UserStatus.disabled)`` — a one-element expression that only ever
+    # named ``expired``, so a usage reset silently reactivated DISABLED
+    # users (an operator's deliberate disable undone by a routine reset).
+    # Item 6: ON_HOLD was still missing — resetting usage silently
+    # started an on-hold user's clock (Rebecca keeps on-hold across a
+    # reset; only a limited/active user reactivates). Deleted rows are
+    # never resurrected either.
+    if dbuser.status not in (UserStatus.expired, UserStatus.disabled,
+                             UserStatus.on_hold, UserStatus.deleted):
         dbuser.status = UserStatus.active.value
 
-    if dbuser.next_plan:
-        db.delete(dbuser.next_plan)
-        dbuser.next_plan = None
     db.add(dbuser)
 
     db.commit()
     db.refresh(dbuser)
+    _after_reset_bridge(dbuser)
     return dbuser
 
 
-def reset_user_by_next(db: Session, dbuser: User) -> User:
+def reset_user_by_next(db: Session, dbuser: User) -> Optional[User]:
     """
-    Resets the data usage of a user based on next user.
+    Applies the HEAD next-plan rule (seam map §2.6, C-1): writes a usage
+    reset log, zeroes usage, sets the plan's data_limit/expire,
+    reactivates, and consumes exactly the head row — the rest of the
+    queue shifts up. Returns None when the user has no queued plan.
 
-    Args:
-        db (Session): Database session.
-        dbuser (User): The user object whose data usage is to be reset.
-
-    Returns:
-        User: The updated user object.
+    Data-limit arithmetic (guards fix the §2 M5 None-arithmetic crash):
+      * ``increase_data_limit``: new = current + plan (an unlimited
+        current limit stays unlimited);
+      * ``add_remaining_traffic``: new = plan's limit (legacy semantics —
+        the plan's figure is the whole new allowance);
+      * otherwise: new = plan + remaining (current − used), where an
+        unlimited current limit contributes no remaining.
+    A next-plan application is also a usage reset for §1.5 purposes:
+    ``created_traffic`` accrues the NEW data_limit via the shared
+    after-reset bridge, which also zeroes the platform quota (§2 M2).
     """
 
-    if (dbuser.next_plan is None):
-        return
+    plans = list(dbuser.next_plans)
+    if not plans:
+        return None
+    plan = plans[0]
 
     usage_log = UserUsageResetLogs(
         user=dbuser,
@@ -993,17 +1592,28 @@ def reset_user_by_next(db: Session, dbuser: User) -> User:
     dbuser.node_usages.clear()
     dbuser.status = UserStatus.active.value
 
-    dbuser.data_limit = dbuser.next_plan.data_limit + \
-        (0 if dbuser.next_plan.add_remaining_traffic else dbuser.data_limit - dbuser.used_traffic)
-    dbuser.expire = dbuser.next_plan.expire
+    if plan.increase_data_limit:
+        if dbuser.data_limit is not None and plan.data_limit is not None:
+            dbuser.data_limit = dbuser.data_limit + plan.data_limit
+    elif plan.add_remaining_traffic:
+        dbuser.data_limit = plan.data_limit
+    elif dbuser.data_limit is None:
+        dbuser.data_limit = plan.data_limit
+    else:
+        dbuser.data_limit = plan.data_limit + \
+            (dbuser.data_limit - dbuser.used_traffic)
+    dbuser.expire = plan.expire
 
     dbuser.used_traffic = 0
-    db.delete(dbuser.next_plan)
-    dbuser.next_plan = None
+    remaining = plans[1:]
+    for i, queued in enumerate(remaining):
+        queued.position = i
+    dbuser.next_plans = remaining
     db.add(dbuser)
 
     db.commit()
     db.refresh(dbuser)
+    _after_reset_bridge(dbuser)
     return dbuser
 
 
@@ -1019,6 +1629,26 @@ def revoke_user_sub(db: Session, dbuser: User) -> User:
         User: The updated user object.
     """
     dbuser.sub_revoked_at = datetime.utcnow()
+
+    if dbuser.credential_key:
+        # Key-managed user (§2.3): rotate the KEY — every derived
+        # Xray-family credential and the key subscription URL die with
+        # the old key and are re-materialized from the new one in the
+        # same operation. (Non-Xray account secrets are re-issued by the
+        # per-core revoke path, exactly as before.)
+        from app.platform import credentials as _credentials
+
+        dbuser.credential_key = _credentials.generate_credential_key()
+        db.commit()
+        for proxy in dbuser.proxies:
+            ptype = getattr(proxy.type, "value", proxy.type)
+            if ptype in _credentials.XRAY_FAMILY:
+                proxy.settings = _credentials.materialize_settings(
+                    dbuser.credential_key, dbuser.username, ptype,
+                    base=dict(proxy.settings or {}))
+        db.commit()
+        db.refresh(dbuser)
+        return dbuser
 
     user = UserResponse.model_validate(dbuser)
     for proxy_type, settings in user.proxies.copy().items():
@@ -1070,12 +1700,29 @@ def reset_all_users_data_usage(db: Session, admin: Optional[Admin] = None):
             dbuser.status = UserStatus.active
         dbuser.usage_logs.clear()
         dbuser.node_usages.clear()
-        if dbuser.next_plan:
-            db.delete(dbuser.next_plan)
-            dbuser.next_plan = None
+        # R-4: bulk reset never touches plan rows either (§2.6).
         db.add(dbuser)
 
     db.commit()
+
+    # §2 M2: the platform quota ledger zeroes too (best-effort, as in
+    # the per-user funnel — no runtime means a legacy-only panel).
+    from app.platform import services as _services
+
+    runtime = _services.platform_runtime()
+    if runtime is not None:
+        try:
+            from app.utils import job_loop
+
+            async def _reset_all_quotas():
+                for row in runtime.users.list_users(limit=100000):
+                    await runtime.quota.reset(row.id)
+
+            job_loop.run(_reset_all_quotas())
+        except Exception:  # noqa: BLE001
+            from app import logger
+
+            logger.warning("bulk reset platform pass failed", exc_info=True)
 
 
 def disable_all_active_users(db: Session, admin: Optional[Admin] = None):
@@ -1154,11 +1801,17 @@ def autodelete_expired_users(db: Session,
     # comparison into SQL is deferred because sqlite/MySQL/PostgreSQL
     # disagree on datetime arithmetic — a wrong cross-dialect port would
     # silently delete users at the wrong time.
-    expired_users = [
-        user
-        for (user, auto_delete) in query
-        if user.last_status_change + timedelta(days=auto_delete) <= datetime.utcnow()
-    ]
+    expired_users = []
+    for (user, auto_delete) in query:
+        # §2 L8: last_status_change is nullable (imported/migrated
+        # rows) — one NULL used to raise TypeError and kill the whole
+        # auto-delete job for every user, every run. Fall back to
+        # created_at; a row with neither is skipped, never fatal.
+        since = user.last_status_change or user.created_at
+        if since is None:
+            continue
+        if since + timedelta(days=auto_delete) <= datetime.utcnow():
+            expired_users.append(user)
 
     if expired_users:
         remove_users(db, expired_users)
@@ -1198,7 +1851,10 @@ def get_all_users_usages(
             used_traffic=0
         )
 
-    admin_users = set(user.id for user in get_users(db=db, admins=admin))
+    # Accounting read: a soft-deleted user's historical node usage still
+    # belongs to the owner's totals until the row is purged.
+    admin_users = set(user.id for user in get_users(
+        db=db, admins=admin, include_deleted=True))
 
     cond = and_(
         NodeUserUsage.created_at >= start,
@@ -1263,7 +1919,9 @@ def start_user_expire(db: Session, dbuser: User) -> User:
     Returns:
         User: The updated user object.
     """
-    expire = int(datetime.utcnow().timestamp()) + dbuser.on_hold_expire_duration
+    # §2 M10: true epoch — utcnow().timestamp() would read the naive
+    # wall time as local time and shift the start by the TZ offset.
+    expire = int(datetime.now(timezone.utc).timestamp()) + dbuser.on_hold_expire_duration
     dbuser.expire = expire
     dbuser.on_hold_expire_duration = None
     dbuser.on_hold_timeout = None
@@ -1362,10 +2020,12 @@ def create_admin(db: Session, admin: AdminCreate) -> Admin:
             int(admin.max_user_duration_days)
             if getattr(admin, "max_user_duration_days", None) else None),
         clamp_user_expiry=getattr(admin, "clamp_user_expiry", None),
+        use_service_limits=bool(getattr(admin, "use_service_limits", False)),
     )
     db.add(dbadmin)
     db.commit()
     db.refresh(dbadmin)
+    _sync_admin_service_limits(dbadmin, admin)
     return dbadmin
 
 
@@ -1396,6 +2056,92 @@ def _apply_governance_fields(dbadmin: Admin, modified_admin) -> None:
         dbadmin.clamp_user_expiry = (
             bool(modified_admin.clamp_user_expiry)
             if modified_admin.clamp_user_expiry is not None else None)
+    # Rebecca Services (§1.3): the per-service-limits gate — present =
+    # replace (the column is NOT NULL; there is no "cleared" state).
+    if "use_service_limits" in fields_set:
+        dbadmin.use_service_limits = bool(
+            getattr(modified_admin, "use_service_limits", False))
+
+
+def _attach_service_limits(dbadmin: Admin) -> None:
+    """Populate the transient ``service_limits`` response attribute from
+    the platform store (no-op when the platform layer is disabled)."""
+    from app.platform import services as _services
+
+    sf = _services.platform_session_factory()
+    if sf is None:
+        return
+    links = []
+    for service_id in _services.admin_service_ids(sf, dbadmin.id):
+        link = _services.get_link(sf, dbadmin.id, service_id)
+        if link is not None:
+            links.append(link)
+    dbadmin.service_limits = links
+
+
+def _sync_admin_service_limits(dbadmin: Admin, modified_admin) -> None:
+    """``syncAdminServiceLimits`` (§1.7): diff-sync the payload's
+    ``service_limits`` rows into platform links. UPSERTS ONLY — links
+    are removed exclusively by the service-side ``admin_ids`` re-sync
+    (endpoint #4), so the two edit directions can never delete each
+    other's rows. Runs AFTER the legacy admin row commits (O-1); a
+    platform failure raises (the admin save answers 500) and upserts
+    are idempotent, so a retry converges."""
+    fields_set = getattr(modified_admin, "model_fields_set", set()) or set()
+    if "service_limits" not in fields_set:
+        _attach_service_limits(dbadmin)
+        return
+    rows = getattr(modified_admin, "service_limits", None) or []
+    if not rows:
+        _attach_service_limits(dbadmin)
+        return
+    from app.platform import services as _services
+
+    sf = _services.platform_session_factory()
+    if sf is None:
+        raise _services.ServiceError(
+            503, "Zagros platform runtime is not initialized; "
+                 "service limits cannot be saved")
+    runtime = _services.platform_runtime()
+    touched: list[int] = []
+    for row in rows:
+        data = row.model_dump() if hasattr(row, "model_dump") else dict(row)
+        provided = getattr(row, "model_fields_set", None)
+        if provided is None:
+            provided = {k for k, v in data.items() if v is not None}
+        service_id = data["service_id"]
+        if _services.get_service(sf, service_id) is None:
+            raise _services.ServiceError(
+                400, f"service {service_id} does not exist")
+        # Only fields the caller actually provided are applied (explicit
+        # nulls on the nullable limit fields mean "clear", exactly like
+        # endpoint #7); counters are read-only and never sync back.
+        fields = {k: data[k] for k in provided
+                  if k != "service_id" and k not in (
+                      "used_traffic", "lifetime_used_traffic",
+                      "created_traffic", "deleted_users_usage")}
+        validated = _services.validate_link_fields(
+            fields, target_admin=dbadmin)
+        _services.upsert_link(sf, dbadmin.id, service_id, validated)
+        touched.append(service_id)
+    _attach_service_limits(dbadmin)
+    # Limits writes are a §1.4 reconcile trigger (b).
+    if runtime is not None:
+        from app.utils import job_loop
+
+        for service_id in touched:
+            job_loop.run(_services.reconcile_service_link(
+                runtime, dbadmin.id, service_id))
+
+
+def bump_admin_token_epoch(db: Session, dbadmin: Admin) -> Admin:
+    """Revoke every outstanding token of a DB admin (§1 M8): the epoch
+    embedded at issuance no longer matches, so get_admin rejects them
+    all — no password change required."""
+    dbadmin.token_epoch = int(getattr(dbadmin, "token_epoch", 0) or 0) + 1
+    db.commit()
+    db.refresh(dbadmin)
+    return dbadmin
 
 
 def update_admin(db: Session, dbadmin: Admin, modified_admin: AdminModify) -> Admin:
@@ -1426,6 +2172,7 @@ def update_admin(db: Session, dbadmin: Admin, modified_admin: AdminModify) -> Ad
 
     db.commit()
     db.refresh(dbadmin)
+    _sync_admin_service_limits(dbadmin, modified_admin)
     return dbadmin
 
 
@@ -1454,6 +2201,7 @@ def partial_update_admin(db: Session, dbadmin: Admin, modified_admin: AdminParti
 
     db.commit()
     db.refresh(dbadmin)
+    _sync_admin_service_limits(dbadmin, modified_admin)
     return dbadmin
 
 
@@ -1539,6 +2287,7 @@ def get_admins(db: Session,
         dbadmin.users_count = int(counts[0] or 0)
         dbadmin.users_allocated_traffic = int(counts[1] or 0)
         dbadmin.users_lifetime_usage = int(counts[2] or 0) + int(past or 0)
+        _attach_service_limits(dbadmin)
     return admins
 
 
@@ -1798,10 +2547,10 @@ def delete_notification_reminder(db: Session, dbreminder: NotificationReminder) 
     return
 
 
-def count_online_users(db: Session, within_seconds: int = 90):
+def count_online_users(db: Session, within_seconds: int = ONLINE_WINDOW_SECONDS):
     """Users whose ``online_at`` falls inside the presence window.
 
-    The window is SECONDS, not hours, and defaults to the same 90s the rest
+    The window is SECONDS, not hours, and defaults to the same window the rest
     of the panel uses (platform totals and the multi-core presence
     endpoint). A 24h window answered "who connected today", which the
     Overview then displayed under the label "Online now".
