@@ -152,6 +152,22 @@ real.
 > [ZagrosGM/Zagros](https://github.com/ZagrosGM/Zagros) project installs the
 > upstream image, not this fork.
 
+
+### Optional: sales panel (separate install)
+
+Zagros works fully on its own. If you also want to **sell** subscriptions through a
+Telegram shop, install the optional sales panel (an AmoBot fork with a native Zagros
+driver) **after** Zagros, as its own isolated Docker project — it never touches the
+panel, its cores or its customers:
+
+```bash
+bash scripts/install-sales-panel.sh
+```
+
+You enter the shop domain, Telegram bot token, Zagros URL and a limited rep API key
+(read+write, scoped to the service you sell — never the owner key) yourself during
+setup. Full Persian guide: [docs/sales-panel-fa.md](docs/sales-panel-fa.md).
+
 ---
 
 ## Everyday commands

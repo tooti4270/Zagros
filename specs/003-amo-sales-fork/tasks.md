@@ -1,0 +1,11 @@
+# Tasks
+- [x] Parity audit old sales vs AmoBot
+- [x] Zagros API map
+- [x] AmoBot driver architecture map
+- [x] Ali explicit go-ahead to fork/build/test AmoBot code in isolation (18 Dec, after execution-risk warning)
+- [x] Native Zagros driver + connector test + nine colour themes, local fork commit 0452d2c; GitHub fork/push pending approval (fork API 403, create-repo approval expired)
+- [ ] Close parity gaps: once-per-device-ever trial, tiered invite commission with settlement, app backend (Gmail registration, encrypted config delivery, in-app/differential update) — or report any gap plainly, none silently dropped
+- [ ] MirzaBot-like colourful, showy panel beauty (Ali, 18 Dec: «خوشکلی پنل رو مث میرزا خوشکل کن عین همون که گفتی پر زرق و برق رنگی بشه») while keeping AmoBot tidiness; show preview/samples to Ali and get his verdict before finalising the theme
+- [x] Install script + Persian guide in Zagros repo (local, push pending approval) (separate optional install after Zagros panel)
+- [x] Real test-user proof on live Zagros through native driver (create/edit/disable/enable/reset/revoke/delete, 13 detail links, soft-delete absent)
+- [ ] Gated old-sales removal (backup + app migration + Ali timing)
