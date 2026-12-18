@@ -7,26 +7,15 @@
 A multi-core VPN control panel that runs your cores on this host — and on as many nodes as you add.
 
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
+[![Docker](https://img.shields.io/badge/docker-ghcr.io%2Fzagrosgm%2Fzagros-2496ED?logo=docker&logoColor=white)](https://github.com/ZagrosGM/Zagros/pkgs/container/zagros)
 [![Docs](https://img.shields.io/badge/docs-zagros--docs-success)](https://github.com/ZagrosGM/zagros-docs)
-[![Cores](https://img.shields.io/badge/cores-16-orange)](#supported-cores)
+[![Cores](https://img.shields.io/badge/cores-7-orange)](#supported-cores)
 
 ### 📖 [**مستندات فارسی**](README_FA.md) &nbsp;·&nbsp; [**Documentation**](https://zagrosgm.github.io/zagros-docs) &nbsp;·&nbsp; [**Installation**](#installation)
 
 </div>
 
 ---
-
-> **About this fork:** this repository is a fork of
-> [ZagrosGM/Zagros](https://github.com/ZagrosGM/Zagros) (itself a fork of
-> [Marzban](https://github.com/Gozargah/Marzban)), extended with additional
-> cores, a sales panel and a companion-app API. It is free software under the
-> **GNU AGPL-3.0** — see [LICENSE](LICENSE) and
-> [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Original copyright and
-> attribution notices are preserved.
->
-> Large prebuilt core binaries are not stored in git; cores download their
-> pinned official upstream binaries at install time (see each core's
-> `MANIFEST.md` for provenance and checksums).
 
 ## What Zagros is
 
@@ -53,18 +42,9 @@ binary is baked into the image.
 | Core | Protocols | Managed by |
 | --- | --- | --- |
 | **Xray-core** | VLESS · VMess · Trojan · Shadowsocks | built-in, protected platform core |
-| **sing-box** | Hysteria2 · TUIC v5 · AnyTLS · ShadowTLS · Naive · MASQUE · and the Xray protocol family | self-installing driver |
-| **Hysteria2 (standalone)** | Hysteria2, official apernet engine | self-installing driver |
-| **WireGuard / AmneziaWG** | WireGuard · AmneziaWG | self-installing driver |
-| **Veilway** | WireGuard over obfuscated transports | self-installing driver |
+| **sing-box** | Hysteria2 · TUIC v5 · and the Xray protocol family | self-installing driver |
 | **OpenVPN** | UDP · TCP, multi-inbound | self-installing driver |
-| **OpenConnect** | OpenConnect / AnyConnect | self-installing driver |
-| **IPsec (strongSwan)** | IKEv2 | self-installing driver |
-| **Mieru** | Mieru | self-installing driver |
-| **TrustTunnel** | TrustTunnel | self-installing driver |
-| **Web Proxy** | HTTP · SOCKS5, per-user port and credentials | self-installing driver |
-| **MTProto** | Telegram MTProto proxy | self-installing driver |
-| **Telegram Web Proxy** | Telegram web proxy, per-customer secret | self-installing driver |
+| **WireGuard** | WireGuard | self-installing driver |
 | **SoftEther VPN** | SSTP · L2TP/IPsec · SoftEther native | self-installing driver |
 | **SSH** | SSH tunnelling, with bidirectional accounting | OS-managed |
 | **PPTP** | PPTP + MPPE *(legacy — insecure by design)* | bundled ACCEL-PPP runtime |
@@ -135,30 +115,70 @@ start, meter and uninstall mean the same thing regardless of the engine undernea
 
 ## Installation
 
-Build from source (Docker required):
+One command. Pick the line that matches the database you want — everything else is provisioned for
+you, including Docker if it is missing.
+
+> **Requirements:** a fresh 64-bit Linux VPS (Ubuntu 22.04+ / Debian 12+ recommended), root access,
+> and 1 GB RAM or more.
+
+### SQLite — the default, best for small deployments
 
 ```bash
-git clone https://github.com/tooti4270/Zagros.git
-cd Zagros
-cp .env.example .env   # edit .env first
-docker compose up -d --build
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/main/zagros.sh)" -- install
 ```
 
-Then open **`http://<server-ip>:8000/dashboard/`** and create your first admin
-inside the container. Put the panel behind TLS before using it for anything
-real.
+### MySQL
 
-> The one-command installer in the upstream
-> [ZagrosGM/Zagros](https://github.com/ZagrosGM/Zagros) project installs the
-> upstream image, not this fork.
+```bash
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/main/zagros.sh)" -- install --database mysql
+```
 
+### MariaDB
+
+```bash
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/main/zagros.sh)" -- install --database mariadb
+```
+
+### PostgreSQL
+
+```bash
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/main/zagros.sh)" -- install --database postgresql
+```
+
+When it finishes, open **`http://<server-ip>:8000/dashboard/`** and create your first admin:
+
+```bash
+sudo zagros advanced create-admin --sudo
+```
+
+> Put the panel behind TLS before you use it for anything real — see
+> [TLS for the panel](https://github.com/ZagrosGM/zagros-docs/blob/main/examples/panel-tls.md).
+
+### Adding a node
+
+On the new server:
+
+```bash
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/main/install-node.sh)"
+```
+
+Then in the panel: **Nodes → the node you created → Connect**, and confirm the fingerprint the
+installer printed.
+
+### Updating
+
+```bash
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/main/zagros.sh)" -- update
+```
+
+The update takes a backup first and rolls itself back if the health check fails.
 
 ### Optional: sales panel (separate install)
 
 Zagros works fully on its own. If you also want to **sell** subscriptions through a
 Telegram shop, install the optional sales panel (an AmoBot fork with a native Zagros
-driver) **after** Zagros, as its own isolated Docker project — it never touches the
-panel, its cores or its customers:
+driver: https://github.com/tooti4270/amo-bot) **after** Zagros, as its own isolated
+Docker project — it never touches the panel, its cores or its customers:
 
 ```bash
 bash scripts/install-sales-panel.sh
